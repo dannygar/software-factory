@@ -1,0 +1,140 @@
+# Set up a project
+
+This guide is for a person or a coding agent setting up the software factory in a repository. If you're an agent: do
+the steps in order, change only the files named here, and ask before committing.
+
+## Steps
+
+1. Run `factory init` in the repository. It writes the files below, and keeps any that exist.
+2. Write `factory/project.md`: what the project is, how it's laid out, and what must never go wrong. Every agent reads
+   it, so a few accurate paragraphs matter more than any other setting.
+3. Fix `checks` in `factory/config.json`. `init` guesses them; the truth is in the CI workflows and the README. Use the
+   same commands CI uses. They must not change files or wait for input.
+4. Fix `human_required.paths`: the files where a wrong merge would hurt. `init` lists common names; look for the real
+   ones.
+5. Describe deployment in `deploy`, or leave it empty.
+6. Run `factory doctor`, then `factory check`. The second one runs setup and every check on a fresh checkout of the
+   base branch. If it fails there, no job can ever pass.
+7. Commit the new files. Start with one small, low-risk issue: `/factory 12`.
+
+| File | What it's for |
+|------|---------------|
+| `factory/config.json` | Settings. Everything has a default |
+| `factory/project.md` | About the project, for every agent |
+| `factory/agents/<role>.md` | Optional extra rules for one agent, added to its built-in brief |
+| `factory/jobs/` | Job state and logs. Ignored by git |
+| `.github/skills/factory/SKILL.md` | The `/factory` command in Copilot |
+
+Roles: `intake`, `spec`, `builder`, `reviewer-code`, `reviewer-ux`, `reviewer-ui`, `reviewer-security`, `approver`.
+
+## Path patterns
+
+Patterns such as `api/*` or `*secret*` match the whole path from the repository root. `*` also matches `/`, so `api/*`
+covers every folder below `api`. Case matters. `factory doctor` lists guarded patterns that match no file.
+
+## Commands
+
+A command is a string, `"npm test"`, or a list of arguments, `["npm", "test"]`. A string is split into arguments like a
+shell would, but no shell runs it: `&&`, pipes and variables don't work. Use a list for Windows backslashes, or call a
+script.
+
+In `checks` and `setup`, `run` takes one command string or a list of commands. There, a command written as a list goes
+inside that list: `"run": [["npm", "test"]]`.
+
+| Placeholder | Where | Becomes |
+|-------------|-------|---------|
+| `{python}` | everywhere | The Python in the virtual environment that `python` names, `.venv` by default. A job's own checkout is searched first, then your main one |
+| `{main}` | everywhere | The main checkout, where ignored files live |
+| `{files}` | checks | The changed files the check covers, one argument each |
+| `{file}` | checks | The command runs once for each changed file |
+| `{env}`, `{target}`, `{commit}` | deploys | What is being deployed |
+| `{anything}` | deploys | A value from the environment's `vars` |
+
+## Checks and setup
+
+```json
+"setup": [{ "run": "npm ci" }],
+"checks": [
+  { "name": "web", "paths": ["web/*"], "cwd": "web", "run": ["npm run lint", "npm test"] },
+  { "name": "api", "paths": ["api/*", "shared/*"], "python": "api/.venv", "run": "{python} -m pytest api" },
+  { "name": "syntax", "paths": ["*.js"], "run": "node --check {file}" }
+]
+```
+
+A check runs when a job changes a file that matches its `paths`. `setup` runs once in each new checkout, and again when
+the base branch is merged in. Both run without your GitHub and cloud sign-ins. `timeout_minutes` is 60 unless you set it.
+
+### Python
+
+A virtual environment in your main checkout is fine when it holds only the project's dependencies. If the project itself
+is installed in it in editable mode, checks would test the main checkout's code instead of the branch's, so the factory
+refuses. Give each checkout its own environment instead:
+
+```json
+"setup": [{ "run": ["uv venv --quiet --clear", "uv pip install --quiet -e .[dev]"] }],
+"checks": [{ "name": "python", "paths": ["*"], "run": "{python} -m pytest -q" }]
+```
+
+With a `uv.lock`, `uv run pytest` does this by itself.
+
+## Merging
+
+```json
+"merge": { "auto": false, "admin": false, "method": "merge" },
+"human_required": { "paths": ["api/auth/*", "*migrations/*"], "max_changed_lines": 1500 }
+```
+
+- `auto: false` means you approve every pull request in the dashboard. That's the default, and the right start.
+- `auto: true` lets the factory merge work its approver accepts, unless a rule needs you: high risk, the security
+  surface, a guarded path, too many changed lines, or nothing having tested it. `factory/`, `.github/` and agent
+  instruction files such as `AGENTS.md` and `CLAUDE.md` are always guarded.
+- `admin: true` merges past branch protection, such as a required review. It needs an admin account. Leave it off unless
+  you want exactly that.
+- `method` is `merge`, `squash` or `rebase`.
+
+## Deploying
+
+```json
+"deploy": {
+  "environments": [
+    { "name": "staging", "vars": { "app": "shop-staging" } },
+    { "name": "production", "confirm": "PRODUCTION", "note": "Avoid Friday afternoons.", "vars": { "app": "shop" } }
+  ],
+  "targets": [
+    { "name": "api", "paths": ["api/*", "shared/*"], "run": "az webapp up -n {app}-api", "after": "curl -fsS https://{app}.example.com/health" }
+  ],
+  "manual_paths": { "infra/*": "Infrastructure changed. Apply it first." }
+}
+```
+
+- Environments deploy in the order listed, and a failure stops the rest.
+- An environment with `confirm` never deploys until someone types that word in the dashboard. Give production one.
+- A target deploys when a job changed a file in its `paths`. Targets deploy in the order listed.
+- `before` runs for every target before any of them deploys, so a refusal stops everything. `after` checks one target.
+- Commands run in a clean checkout of the latest merged code, with your real sign-ins.
+- `links` names ignored folders of the main checkout that a deploy needs, such as `.azure`. They're linked in while it
+  runs.
+- `unset_env` hides environment variables from deploys, such as `SKIP_*` switches you may have set in your shell.
+- `ignore_paths` lists files that never cause a deploy. `manual_paths` shows an instruction when a job touches them.
+- `default` is what a job does after its merge unless you say otherwise: `ask`, `none`, `all` or environment names.
+
+## Agents and models
+
+- `models` sets the model for each role. Every role except `intake` can use one model, or one for each risk level:
+  `"builder": {"low": "...", "medium": "...", "high": "..."}`. The dashboard's **Models** button overrides them on one
+  machine.
+- `surface_reviewers` maps what intake can flag to the reviewers it brings in. To add a reviewer named `data`, add it
+  here, give `reviewer-data` a model, write its whole brief in `factory/agents/reviewer-data.md`, and explain in
+  `factory/agents/intake.md` when to flag its surface.
+- `agent_timeout_minutes` and `agent_max_credits` cap each run, by role or `default`.
+- `blocked_commands` and `hidden_env` add to what agents may not run and which environment variables they and the checks
+  can't see. The defaults cover pushing, `gh`, cloud tools, and names such as `AWS_*` and `*_TOKEN`. To lift one, name it
+  in `allowed_commands` or `visible_env`; for example, `"visible_env": ["NPM_TOKEN"]` for a private registry.
+
+## The rest
+
+`concurrency` (2 jobs at once), `max_rounds` (3 builds before a person is asked), `base_branch`, `labels`, `ci`
+(timeouts for GitHub checks), `worktree_root` (job checkouts, `../<folder>-factory`), `port` (each project gets its own),
+`name` and `repo` (read from the origin remote).
+
+Restart the factory after you change its settings: `factory stop`, then `factory serve`.

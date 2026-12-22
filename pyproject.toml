@@ -1,0 +1,26 @@
+[project]
+name = "software-factory"
+description = "Turn GitHub issues into tested, reviewed, merged and deployed changes with GitHub Copilot agents."
+readme = "README.md"
+requires-python = ">=3.12"
+dynamic = ["version"]
+dependencies = []
+
+[project.scripts]
+factory = "software_factory.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "flake8>=7"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/software_factory/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/software_factory"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,325 @@
+"""The ``factory`` command."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import webbrowser
+from pathlib import Path
+
+from . import __version__, client
+from .core import FINISHED, FactoryError, InstanceLock, Models, Store, matches
+from .demo import DEMO, DemoWorld
+from .deploy import Deployer
+from .engine import Engine
+from .project import PACKAGE, Project, deploy_choice, find_root, git_output, load_briefs, placeholders
+from .server import Server
+from .setup import init as init_project
+from .tools import (Agents, Checks, Git, GitHub, Processes, copilot_command, die_with_us, list_models, program,
+                    venv_python)
+
+DEMO_PORT = 8699
+HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
+
+  factory init              set up the project in this folder
+  factory doctor            check this machine and the settings
+  factory check             run setup and every check on a fresh checkout
+  factory serve             open the dashboard (starts nothing by itself)
+  factory serve --demo      try it with pretend work, in any folder
+  factory add --issue 53    build an issue, starting the factory if needed
+  factory status            list the jobs
+  factory stop              stop a factory that runs in the background
+  factory guide             print the setup guide, for you or a coding agent
+"""
+
+
+def project() -> Project:
+    return Project.load(Path.cwd())
+
+
+def build(found: Project) -> Engine:
+    config, processes = found.config, Processes()
+    git, agents = Git(processes, config["base_branch"], found.root), Agents(processes, config)
+    return Engine(
+        config, Store(found.state), briefs=load_briefs(found.folder), processes=processes, git=git,
+        github=GitHub(processes, config, found.root), agents=agents,
+        checks=Checks(processes, config, agents.sealed_env, found.root, found.main),
+        deployer=Deployer(processes, config, git, found.worktrees, found.root, found.main),
+        worktree_root=found.worktrees)
+
+
+def build_demo() -> tuple[Engine, Path]:
+    root = Path(tempfile.mkdtemp(prefix="software-factory-demo-"))
+    world = DemoWorld(DEMO, delay=2.5)
+    engine = Engine(DEMO, Store(root), briefs=load_briefs(None), processes=world.processes, git=world, github=world,
+                    agents=world, checks=world, deployer=world, worktree_root=root / "worktrees", demo=True)
+    engine.poll_seconds = 3.0
+    return engine, root
+
+
+def serve(args) -> int:
+    lock = scratch = None
+    if args.demo:
+        engine, scratch = build_demo()
+        port = DEMO_PORT
+    else:
+        found = project()
+        lock = InstanceLock(found.state)
+        lock.acquire()
+        engine, port = build(found), found.config["port"]
+    try:
+        server = Server(engine, port if args.port is None else args.port)
+    except OSError as error:
+        raise FactoryError(f"Could not open the dashboard's port: {error}. Pass --port to use another.") from error
+    address = f"http://localhost:{server.port}/"
+    print(f"Dashboard: {address}{' (demo)' if args.demo else ''}\nPress Ctrl+C to stop.", flush=True)
+    if not args.no_browser:
+        webbrowser.open(address)
+    die_with_us()  # after the browser opens, so it isn't one of ours
+    threading.Thread(target=engine.loop, name="engine", daemon=True).start()
+    try:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        print("Stopping. A deploy in progress finishes first; press Ctrl+C again to abandon it.", flush=True)
+        try:
+            engine.close()
+        except KeyboardInterrupt:
+            print("Abandoned the deploy. Check that environment before you deploy again.", flush=True)
+            engine.processes.stop_all()
+    finally:
+        server.server_close()
+        if lock:
+            lock.release()
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
+    return 0
+
+
+def add(args) -> int:
+    found = project()
+    if args.issue is None and not (args.title and args.body_file):
+        raise FactoryError("Give --issue, or --title with --body-file.")
+    if args.issue is not None and (args.title or args.body_file):
+        raise FactoryError("Give --issue or a new description, not both.")
+    body = args.body_file.read_text(encoding="utf-8-sig") if args.body_file else ""
+    deploy = deploy_choice(found.config, args.deploy or found.config["deploy"]["default"])
+    factory = client.connect(found) or client.start(found)
+    if args.issue is not None:
+        job_id = factory.act("run-issue", number=args.issue, deploy=deploy)
+    else:
+        job_id = factory.act("new-feature", title=args.title, body=body, deploy=deploy)
+    state = factory.state()
+    job = next(job for job in state["jobs"] if job["id"] == job_id)
+    print(f"Added: {job['title']}\nIssue: {job['url']}\nJob: {job_id}")
+    if state["environments"]:
+        print(f"After the merge: {deploy}")
+    print(f"Dashboard: {factory.address}")
+    ahead = sum(1 for other in state["jobs"] if other["live"] and other["id"] != job_id)
+    if ahead >= state["concurrency"] and not job["live"]:
+        print(f"It starts when one of the {ahead} running jobs frees a slot.")
+    return 0
+
+
+def stop(_args) -> int:
+    factory = client.connect(project())
+    if not factory:
+        print(client.NOT_RUNNING)
+        return 0
+    factory.act("quit")
+    print("Stopping. Jobs keep their progress; a deploy in progress finishes first.")
+    return 0
+
+
+def status(_args) -> int:
+    found = project()
+    factory = client.connect(found)
+    print(f"Dashboard: {factory.address}" if factory else client.NOT_RUNNING)
+    for job in Store(found.state).jobs():
+        credits = sum(run["credits"] for run in job["agents"])
+        note = job["error"] or job["waiting"] or ("" if job["stage"] in FINISHED else "in progress")
+        line = f"{job['id']:<46} {job['stage']:<14} round {job['round']}  {credits:7.1f} credits  {note}"
+        print(line.splitlines()[0])
+    return 0
+
+
+def init(_args) -> int:
+    print("\n".join(init_project(find_root(Path.cwd()))))
+    print("\nNext:\n  1. Describe the project in factory/project.md. Every agent reads it.\n"
+          "  2. Review checks and human_required in factory/config.json. `factory guide` explains every setting.\n"
+          "  3. Run `factory doctor`, then `factory check`.\n"
+          "  4. Commit the new files. In Copilot chat, type /factory and what you want built.")
+    return 0
+
+
+def guide(_args) -> int:
+    print((PACKAGE / "guide.md").read_text(encoding="utf-8"))
+    return 0
+
+
+def check(_args) -> int:
+    """Prove that a fresh checkout of the base branch passes, before any agent is judged by it."""
+    found = project()
+    processes = Processes()
+    git, agents = Git(processes, found.config["base_branch"], found.root), Agents(processes, found.config)
+    checks = Checks(processes, found.config, agents.sealed_env, found.root, found.main)
+    folder, log = found.worktrees / "_check", found.state / "check.log"
+    commit = git.fetch()
+    git("worktree", "remove", "--force", str(folder), check=False)
+    git("worktree", "prune")
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    git("worktree", "add", "--detach", str(folder), commit)
+    print(f"Checking {git.upstream} at {commit[:8]} in a fresh checkout. Output: {log}", flush=True)
+    log.unlink(missing_ok=True)
+    try:
+        checks.setup(job_id="check", worktree=folder, log=log)
+        files = [name for name in git("ls-files", "-z", cwd=folder).split("\0") if name]
+        results = checks.run(job_id="check", worktree=folder, files=files, log=log)
+        dirty = git.dirty(folder)
+    finally:
+        git("worktree", "remove", "--force", str(folder), check=False)
+    for result in results:
+        print(f"{'ok  ' if result['ok'] else 'FAIL'}  {result['name']} ({result['seconds']}s)")
+        if not result["ok"]:
+            print("\n".join(f"      {line}" for line in result["tail"].splitlines()[-15:]))
+    if dirty:
+        print(f"FAIL  The checks changed or left files. Fix the command, or ignore them in git:\n{dirty[:600]}")
+    if not results:
+        print("There are no checks. Without them only CI and the reviewers judge the work.")
+    return 1 if dirty or not all(result["ok"] for result in results) else 0
+
+
+def doctor(_args) -> int:
+    def version(*command):
+        done = subprocess.run([shutil.which(command[0]) or command[0], *command[1:]], capture_output=True, text=True,
+                              timeout=60, stdin=subprocess.DEVNULL)
+        if done.returncode != 0:
+            raise FactoryError(((done.stderr or done.stdout).strip().splitlines() or ["it failed"])[0])
+        return (done.stdout or done.stderr).strip().splitlines()[0]
+
+    failed = _report([
+        ("Copilot CLI", lambda: version(*copilot_command(), "--version")),
+        ("GitHub CLI", lambda: version("gh", "--version")), ("git", lambda: version("git", "--version"))])
+    try:
+        found = project()
+    except FactoryError as error:
+        print(f"FAIL  Settings: {error}")
+        return 1
+    config = found.config
+
+    def access():
+        permissions = json.loads(version("gh", "api", f"repos/{config['repo']}", "--jq", ".permissions"))
+        if not permissions["push"]:
+            raise FactoryError(f"The signed-in gh account can't push to {config['repo']}.")
+        if config["merge"]["admin"] and not permissions["admin"]:
+            raise FactoryError("merge.admin is on, but the signed-in gh account isn't an admin.")
+        return f"{config['repo']}, {'admin' if permissions['admin'] else 'write'}"
+
+    def base():
+        done = subprocess.run(["git", "ls-remote", "--exit-code", "--heads", "origin", config["base_branch"]],
+                              cwd=found.root, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        if done.returncode != 0:
+            raise FactoryError(f"origin has no branch {config['base_branch']}. Set base_branch.")
+        return config["base_branch"]
+
+    def models():
+        used = {setting["model"] for setting in Models(config, found.state / "models.json").settings()}
+        missing = used - {model["id"] for model in list_models()}
+        if missing:
+            raise FactoryError(f"Copilot doesn't offer {', '.join(sorted(missing))} to this account.")
+        return ", ".join(sorted(used))
+
+    def locate(first, cwd, python):
+        if first == "{python}":
+            return venv_python(python, found.root, found.main)
+        if placeholders([first]):
+            return "can't tell until it runs"
+        path = program([first], found.root / cwd, None)[0]
+        if not Path(path).is_file():
+            raise FactoryError("not found on PATH")
+        return path
+
+    def folder(path):
+        if not path.is_dir():
+            raise FactoryError(f"{path} isn't a folder.")
+        return path
+
+    settings = [("Settings", lambda: found.folder / "config.json"), ("GitHub access", access), ("Base branch", base),
+                ("Models", models)]
+    steps = [(step["run"], step["cwd"], step["python"]) for step in config["setup"] + config["checks"]]
+    steps += [([target[key] for key in ("before", "run", "after") if key in target], ".", target["python"])
+              for target in config["deploy"]["targets"]]
+    programs = {}
+    for runs, cwd, python in steps:
+        for command in runs:
+            first = command[0]
+            name = f"Python in {python}" if first == "{python}" else first
+            programs[name] = lambda first=first, cwd=cwd, python=python: locate(first, cwd, python)
+    settings += programs.items()
+    settings += [(f"Linked folder {link}", lambda link=link: folder(found.main / link))
+                 for link in config["deploy"]["links"]]
+    failed += _report(settings)
+    about = found.folder / "project.md"
+    if not about.is_file() or "Replace this" in about.read_text(encoding="utf-8"):
+        print("todo  factory/project.md doesn't describe the project yet. Agents judge the work by it.")
+    tracked = git_output(found.root, "ls-files", "-z").split("\0")
+    idle = [pattern for pattern in config["human_required"]["paths"]
+            if not any(matches(name, [pattern]) for name in tracked)]
+    if idle:
+        print(f"note  No file matches these guarded paths yet: {', '.join(idle)}. Check them for typos.")
+    if not config["checks"]:
+        print("todo  There are no checks. Add your lint and test commands.")
+    if config["merge"]["auto"] and not config["human_required"]["paths"]:
+        print("todo  merge.auto is on, but no files are guarded in human_required.paths.")
+    print(f"\nMerging: {'automatic unless a rule needs you' if config['merge']['auto'] else 'you approve every PR'}. "
+          f"Dashboard port: {config['port']}. Jobs: {found.state}")
+    return 1 if failed else 0
+
+
+def _report(checks) -> int:
+    failed = 0
+    for name, look in checks:
+        try:
+            print(f"ok    {name}: {look()}")
+        except (FactoryError, OSError, subprocess.TimeoutExpired) as error:
+            failed += 1
+            print(f"FAIL  {name}: {error}")
+    return failed
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="factory", description=HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=f"software-factory {__version__}")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+    server = commands.add_parser("serve", help="open the dashboard")
+    server.add_argument("--demo", action="store_true", help="pretend work; touches nothing outside a temp folder")
+    server.add_argument("--port", type=int)
+    server.add_argument("--no-browser", action="store_true")
+    server.set_defaults(run=serve)
+    adder = commands.add_parser("add", help="build an issue or a new feature")
+    adder.add_argument("--issue", type=int, help="an existing GitHub issue")
+    adder.add_argument("--title", help="title for a new issue")
+    adder.add_argument("--body-file", type=Path, help="UTF-8 file that describes the new issue")
+    adder.add_argument("--deploy", help="ask, none, all, or environment names separated by commas")
+    adder.set_defaults(run=add)
+    for name, run, text in (("init", init, "set up this project"), ("doctor", doctor, "check this machine"),
+                            ("check", check, "run every check on a fresh checkout"),
+                            ("status", status, "list the jobs"),
+                            ("stop", stop, "stop a background factory"), ("guide", guide, "print the setup guide")):
+        commands.add_parser(name, help=text).set_defaults(run=run)
+    # Windows consoles and pipes may not be UTF-8, and issue titles can hold anything.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    args = parser.parse_args()
+    try:
+        return args.run(args)
+    except FactoryError as error:
+        print(f"factory: {error}", file=sys.stderr)
+        return 1

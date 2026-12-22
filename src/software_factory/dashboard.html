@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="factory-token" content="__TOKEN__">
+<meta name="factory-name" content="__NAME__">
+<title>__NAME__ factory</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M2 16h28' stroke='%23f5c11e' stroke-width='4'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23131311' stroke='%23f5c11e' stroke-width='4'/%3E%3C/svg%3E">
+<style nonce="__NONCE__">
+:root{
+  color-scheme:dark light;
+  --bg:light-dark(#f4f3ee,#131311); --surface:light-dark(#fffefa,#1c1c18); --raised:light-dark(#ebe9e0,#26261f);
+  --line:light-dark(#d5d2c4,#3b3a32); --text:light-dark(#1d1b13,#f5f3ea); --soft:light-dark(#57544a,#b9b5a5);
+  --amber:#f5c11e; --amber-text:light-dark(#7a5900,#f5c11e); --good:light-dark(#1d7044,#6fcf97); --bad:light-dark(#b3261e,#ff8a7a);
+  --left:minmax(15rem,21rem); --gap:1.5rem;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:400 1rem/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+button,input,textarea,select{font:inherit;color:inherit}
+h1,h2,h3,p{margin:0}
+a{color:var(--amber-text);text-underline-offset:.2em}
+:focus-visible{outline:3px solid var(--amber);outline-offset:2px}
+[hidden]{display:none!important}
+
+.top{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem 1.25rem;padding:1.25rem clamp(1rem,3vw,2.5rem)}
+.top h1{font:650 1.5rem/1.2 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;letter-spacing:-.015em}
+.top .state{color:var(--soft);flex:1 1 16rem}
+.button{border:1px solid var(--line);background:var(--surface);border-radius:.4rem;padding:.5rem .95rem;cursor:pointer;font-weight:550}
+.button:hover{background:var(--raised)}
+.button.primary{background:var(--amber);border-color:var(--amber);color:#171408}
+.button.primary:hover{background:#ffd23f}
+.button.danger{color:var(--bad)}
+.button:disabled{opacity:.5;cursor:not-allowed}
+.notice{margin:0 clamp(1rem,3vw,2.5rem) 1rem;padding:.7rem 1rem;background:var(--surface);border-left:4px solid var(--bad);white-space:pre-line}
+.notice.demo{border-color:var(--amber)}
+
+main{padding:0 clamp(1rem,3vw,2.5rem) 4rem}
+.stations,.job{display:grid;grid-template-columns:var(--left) minmax(0,1fr);gap:0 var(--gap)}
+.stations{position:sticky;top:0;z-index:2;background:var(--bg);padding:.6rem 1rem;border-bottom:1px solid var(--line);color:var(--soft);font-size:.875rem}
+.track{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
+.stations .track span{text-align:center}
+section{margin-top:2rem}
+section>h2{font-size:1.125rem;font-weight:650;margin:0 1rem .5rem}
+section>h2 span{color:var(--soft);font-weight:400}
+
+.job{width:100%;text-align:left;border:0;background:none;padding:.9rem 1rem;border-radius:.5rem;cursor:pointer;align-items:center}
+.job:hover{background:var(--surface)}
+.job+.job{box-shadow:0 -1px var(--line)}
+.needs .job{background:var(--surface);box-shadow:none;margin-bottom:.5rem}
+.needs .job:hover{background:var(--raised)}
+.name{font-weight:600;line-height:1.35;overflow-wrap:anywhere}
+.meta{color:var(--soft);font-size:.875rem;overflow-wrap:anywhere}
+.ask{grid-column:1/-1;margin-top:.6rem;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;max-width:80ch;white-space:pre-line}
+.ask b{color:var(--amber-text)} .ask b.bad{color:var(--bad)}
+
+.stop{position:relative;display:grid;justify-items:center;min-height:2.9rem;align-content:start;font-size:.8125rem;color:var(--soft);text-align:center}
+.stop::before{content:"";position:absolute;top:.6rem;left:-50%;width:100%;height:3px;background:var(--line)}
+.stop:first-child::before{display:none}
+.stop i{position:relative;z-index:1;width:1.35rem;height:1.35rem;border-radius:50%;background:var(--bg);border:3px solid var(--line);display:grid;place-items:center;font:700 .75rem/1 system-ui;font-style:normal}
+.stop.done::before,.stop.now::before,.stop.hold::before,.stop.bad::before{background:var(--soft)}
+.stop.done i{background:var(--soft);border-color:var(--soft);color:var(--bg)}
+.stop.now i{border-color:var(--amber);background:var(--amber);animation:pulse 1.8s ease-in-out infinite}
+.stop.hold i{border-color:var(--amber)}
+.stop.bad i{border-color:var(--bad);color:var(--bad)}
+.stop.live i{background:var(--good);border-color:var(--good);color:var(--bg)}
+.stop.skip i{border-style:dotted}
+.stop em{font-style:normal;padding:.2rem .15rem 0;line-height:1.25}
+@keyframes pulse{50%{box-shadow:0 0 0 .4rem color-mix(in srgb,var(--amber) 25%,transparent)}}
+@media (prefers-reduced-motion:reduce){.stop.now i{animation:none;box-shadow:0 0 0 .25rem color-mix(in srgb,var(--amber) 30%,transparent)}}
+
+.queue{list-style:none;margin:0;padding:0}
+.queue li{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center;padding:.6rem 1rem}
+.queue li+li{border-top:1px solid var(--line)}
+.queue a{flex:1 1 18rem}
+.empty{margin:3rem 1rem;max-width:60ch}
+.empty h2{font-size:1.375rem;margin-bottom:.4rem}
+.empty p{color:var(--soft)}
+details.finished>summary{cursor:pointer;font-size:1.125rem;font-weight:650;padding:.25rem 1rem}
+
+dialog{border:0;color:var(--text);background:var(--surface);padding:0}
+dialog::backdrop{background:rgb(0 0 0/.55)}
+#sheet{margin:0 0 0 auto;width:min(56rem,100vw);max-width:none;height:100dvh;max-height:none;overflow:auto}
+#compose,#models{width:min(38rem,calc(100vw - 2rem));border-radius:.7rem;padding:1.5rem}
+.sheet-head{position:sticky;top:0;z-index:1;background:var(--surface);display:flex;gap:1rem;align-items:start;padding:1.25rem 1.5rem .9rem;border-bottom:1px solid var(--line)}
+.sheet-head div{flex:1} .sheet-head h2,#compose h2,#models h2{font-size:1.3125rem;line-height:1.3}
+.sheet-body{padding:1.25rem 1.5rem 3rem;display:grid;gap:1.75rem}
+.panel{background:var(--raised);border-radius:.6rem;padding:1.1rem 1.25rem;display:grid;gap:.9rem}
+.panel h3{font-size:1.0625rem}
+.panel .why{white-space:pre-line;max-width:75ch}
+.row{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}
+label{display:grid;gap:.3rem;font-weight:550}
+textarea,input,select{width:100%;background:var(--bg);border:1px solid var(--soft);border-radius:.35rem;padding:.5rem .65rem;font-weight:400}
+textarea{min-height:6.5rem;resize:vertical}
+fieldset{border:0;padding:0;margin:0;display:grid;gap:.5rem}
+legend{font-weight:550;padding:0;margin-bottom:.4rem}
+.choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:.6rem}
+.choice{display:grid;grid-template-columns:auto 1fr;gap:.1rem .6rem;align-content:start;border:1px solid var(--soft);border-radius:.45rem;padding:.7rem .85rem;cursor:pointer;background:var(--surface)}
+.choice:has(:checked){border-color:var(--amber);box-shadow:inset 0 0 0 1px var(--amber)}
+.choice:has(:disabled){opacity:.55;cursor:not-allowed}
+.choice input{width:1.1rem;height:1.1rem;margin:.2rem 0 0;accent-color:var(--amber)}
+.choice small{grid-column:2;font-weight:400;color:var(--soft);font-size:.875rem}
+.extra{display:grid;gap:.6rem}
+.warn{border-left:4px solid var(--amber);padding-left:.8rem;white-space:pre-line}
+.fail{color:var(--bad)}
+.files{display:grid;grid-template-columns:13rem minmax(0,1fr);gap:1.25rem}
+.files nav{display:grid;align-content:start;gap:.1rem}
+.files nav button{border:0;background:none;text-align:left;padding:.4rem .6rem;border-radius:.35rem;cursor:pointer;overflow-wrap:anywhere;font-size:.9375rem}
+.files nav button:hover{background:var(--raised)}
+.files nav button[aria-current=true]{background:var(--raised);font-weight:650}
+.doc{min-width:0;max-width:75ch;overflow-wrap:anywhere}
+.doc h1,.doc h2,.doc h3{font-size:1.0625rem;margin:1.2rem 0 .35rem}.doc>:first-child{margin-top:0}
+.doc ul,.doc ol{margin:.3rem 0;padding-left:1.4rem}.doc p{margin:.4rem 0}
+.doc blockquote{margin:.3rem 0;padding-left:.8rem;border-left:3px solid var(--line);color:var(--soft)}
+pre,code{font:.875rem/1.5 "Cascadia Code",Consolas,monospace}
+pre{background:var(--bg);padding:.8rem 1rem;border-radius:.4rem;overflow:auto;max-height:36rem;white-space:pre-wrap;overflow-wrap:anywhere;margin:.5rem 0}
+table{border-collapse:collapse;width:100%;font-size:.9375rem}
+th,td{text-align:left;padding:.35rem .75rem .35rem 0;border-bottom:1px solid var(--line)}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+#compose form,#models form{display:grid;gap:1rem;margin-top:1rem}
+.settings{display:grid;gap:.75rem}
+.setting{grid-template-columns:minmax(0,12rem) minmax(0,1fr);align-items:center;gap:.2rem 1rem}
+.setting small{grid-column:2;font-weight:400;color:var(--amber-text);font-size:.875rem}
+#toast{position:fixed;inset:auto auto 1.25rem 50%;translate:-50% 0;margin:0;background:var(--text);color:var(--bg);padding:.7rem 1.1rem;border:0;border-radius:.5rem;max-width:min(40rem,calc(100vw - 2rem));white-space:pre-line}
+
+@media (max-width:60rem){
+  .stations{display:none}
+  .job{grid-template-columns:minmax(0,1fr);row-gap:.7rem}
+  .stop em{display:none}.stop{min-height:1.4rem}
+  .files{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:34rem){
+  .setting{grid-template-columns:minmax(0,1fr)}
+  .setting small{grid-column:1}
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>__NAME__ factory</h1>
+  <p class="state" id="state">Connecting…</p>
+  <button class="button" id="open-models" type="button">Models</button>
+  <button class="button" id="open-compose" type="button">Add work</button>
+  <button class="button primary" id="toggle" type="button" disabled>Start the queue</button>
+</header>
+<div id="notices"></div>
+<main id="board"></main>
+
+<dialog id="sheet" aria-labelledby="sheet-title"></dialog>
+
+<dialog id="compose" aria-labelledby="compose-title">
+  <h2 id="compose-title">Add work</h2>
+  <form id="compose-form">
+    <fieldset>
+      <legend>Where is it described?</legend>
+      <div class="choices">
+        <label class="choice"><input type="radio" name="kind" value="issue" checked>An existing issue<small>Adds the factory label to it</small></label>
+        <label class="choice"><input type="radio" name="kind" value="new">Describe it here<small>Creates a GitHub issue</small></label>
+      </div>
+    </fieldset>
+    <label data-kind="issue">Issue number<input name="number" type="number" min="1" inputmode="numeric" required></label>
+    <label data-kind="new" hidden>Title<input name="title" maxlength="200" required disabled></label>
+    <label data-kind="new" hidden>What should change, and why?<textarea name="body" required disabled></textarea></label>
+    <label id="compose-deploy">After the merge<select name="deploy"></select></label>
+    <div class="row"><button class="button primary" type="submit">Build it</button><button class="button" type="button" id="compose-close">Cancel</button></div>
+  </form>
+</dialog>
+
+<dialog id="models" aria-labelledby="models-title">
+  <h2 id="models-title">Models</h2>
+  <form id="models-form">
+    <p class="meta">A change applies to the next agent that starts, on jobs already under way too. It’s saved on this computer. The defaults come from <code>factory/config.json</code>.</p>
+    <p class="warn" id="models-problem" hidden></p>
+    <div class="settings" id="models-list"></div>
+    <div class="row"><button class="button primary" type="submit">Save models</button><button class="button" type="button" id="models-reset">Use the defaults</button><button class="button" type="button" id="models-close">Cancel</button></div>
+  </form>
+</dialog>
+
+<div id="toast" popover="manual" role="status"></div>
+
+<script nonce="__NONCE__">
+const token = document.querySelector('meta[name=factory-token]').content;
+const $ = id => document.getElementById(id);
+const project = document.querySelector('meta[name=factory-name]').content;
+const LINE = ['Intake','Spec','Build','Tests','Review','Decision','Merge'];
+const stations = () => [...LINE, ...data.environments.map(env => env.label)];
+const envLabel = name => data.environments.find(env => env.name === name)?.label || name;
+const AT = {intake:0,'needs-info':0,spec:1,build:2,gate:3,review:4,approve:5,merging:6};
+function deployChoices() {
+  const envs = data.environments, open = envs.filter(env => !env.confirm);
+  const say = env => env.confirm ? `Ask me about ${env.label}` : `Deploy to ${env.label}`;
+  const choices = {ask:'Ask me where to deploy', ...Object.fromEntries(envs.map(env => [env.name, say(env)]))};
+  if (envs.length > 1) {
+    const all = envs.map(env => env.name).join(',');
+    choices[all] = !open.length ? 'Ask me about each environment' : open.length === envs.length ? 'Deploy everywhere, in order' : `${say(envs[0])}, then ${envs.slice(1).map(env => env.confirm ? `ask about ${env.label}` : env.label).join(', then ')}`;
+  }
+  return {...choices, none:"Don't deploy"};
+}
+const deployOptions = current => {
+  const choices = deployChoices();
+  if (!(current in choices)) choices[current] = `Deploy to ${current.split(',').map(envLabel).join(' and ')}`;
+  return Object.entries(choices).map(([value, label]) => h('option', {value, selected:value === current}, label));
+};
+let data = null, openJob = null, openFile = null, sheetKey = '', boardKey = '', preview = null, toastTimer;
+
+const h = (tag, props = {}, ...kids) => {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else if (key in node && typeof value !== 'string') node[key] = value;
+    else if (value !== null && value !== undefined) node.setAttribute(key, value);
+  }
+  node.append(...kids.flat().filter(kid => kid !== null && kid !== undefined && kid !== false));
+  return node;
+};
+const link = (href, text) => h('a', {href, target:'_blank', rel:'noreferrer'}, text);
+const say = text => {
+  const toast = $('toast');
+  toast.textContent = text;
+  if (!toast.matches(':popover-open')) toast.showPopover();
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.hidePopover(), 7000);
+};
+async function get(path) {
+  const response = await fetch(path);
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error);
+  return body;
+}
+async function act(action, body = {}, done = '') {
+  try {
+    const response = await fetch('/api/' + action, {method:'POST', headers:{'Content-Type':'application/json','X-Factory-Token':token}, body:JSON.stringify(body)});
+    const reply = await response.json();
+    if (!response.ok) throw new Error(reply.error);
+    if (done) say(done);
+    await refresh();
+    return true;
+  } catch (error) { say(error.message); return false; }
+}
+// Runs an action once per click: the button stays disabled until the factory answers.
+const button = (text, run, kind = '') => h('button', {type:'button', class:'button ' + kind, onclick: async event => {
+  const target = event.currentTarget;
+  target.disabled = true;
+  try { await run(); } finally { target.disabled = false; }
+}}, text);
+
+const ago = stamp => {
+  const seconds = Math.max(0, (Date.now() - new Date(stamp)) / 1000);
+  return seconds < 60 ? 'under a minute' : seconds < 3600 ? `${Math.floor(seconds / 60)} min` : seconds < 86400 ? `${Math.floor(seconds / 3600)} h` : `${Math.floor(seconds / 86400)} d`;
+};
+const minutes = seconds => seconds < 60 ? `${seconds} s` : `${Math.round(seconds / 60)} min`;
+const credits = job => job.agents.reduce((sum, run) => sum + run.credits, 0);
+const finished = job => ['done','rejected'].includes(job.stage);
+const needsYou = job => !finished(job) && (job.error || ['needs-info','needs-human','deploy','deploy-failed'].includes(job.stage));
+const idle = job => job.stage in AT && job.stage !== 'needs-info' && !job.live && !job.error;
+
+function lastStation(job) {
+  if (job.stage in AT) return AT[job.stage];
+  if (job.stage === 'needs-human' || job.stage === 'rejected') {
+    const before = [...job.history].reverse().find(step => step.stage in AT);
+    return before ? AT[before.stage] : 0;
+  }
+  return LINE.length;
+}
+function track(job) {
+  const at = lastStation(job), merged = Boolean(job.deploy.merge_commit);
+  return h('div', {class:'track', 'aria-hidden':'true'}, stations().map((name, index) => {
+    let kind = '', mark = '', note = '';
+    if (index >= LINE.length) {
+      const env = data.environments[index - LINE.length].name, result = job.deploy.results[env];
+      if (result?.status === 'ok') [kind, mark, note] = ['live', '✓', 'Live'];
+      else if (result?.status === 'failed' || result?.status === 'unknown') [kind, mark, note] = ['bad', '!', result.status === 'failed' ? 'Failed' : 'Unknown'];
+      else if (result?.status === 'running') [kind, note] = ['now', 'Deploying'];
+      else if (result?.status === 'queued') [kind, note] = ['hold', 'Next'];
+      else if (merged && (finished(job) || !job.deploy.environments.includes(env))) kind = 'skip';
+      else if (merged) kind = 'hold';
+    } else if (merged || index < at) {
+      [kind, mark] = ['done', '✓'];
+    } else if (index === at) {
+      if (job.stage === 'rejected' || job.error) [kind, mark, note] = ['bad', '!', job.error ? 'Stopped' : 'Dropped'];
+      else if (job.live) [kind, note] = ['now', Object.keys(job.activity).map(role => role.replace('reviewer-', '')).join(', ')];
+      else [kind, note] = ['hold', job.stage === 'needs-human' || job.stage === 'needs-info' ? 'Waiting' : job.wanted ? 'Next' : 'Paused'];
+    }
+    if (index === 2 && job.round > 1 && !note) note = `Round ${job.round}`;
+    return h('div', {class:'stop ' + kind}, h('i', {}, mark), note && h('em', {}, note));
+  }));
+}
+function headline(job) {
+  if (job.error) return ['Stopped. ', job.error, true];
+  return {'needs-info':['It has a question. ', job.waiting], 'needs-human':['It needs your decision. ', job.waiting],
+    deploy:['Ready to deploy. ', job.waiting], 'deploy-failed':['Deploy problem. ', job.waiting, true]}[job.stage];
+}
+function stageText(job) {
+  if (job.stage === 'done') return job.history.at(-1).note || 'Finished';
+  if (job.stage === 'rejected') return 'Dropped';
+  if (job.stage === 'deploying') return 'Deploying';
+  if (needsYou(job)) return 'Waiting for you';
+  return `${stations()[lastStation(job)]}${idle(job) ? job.wanted ? ', waiting for a free slot' : ', paused' : ''}`;
+}
+function row(job) {
+  const ask = needsYou(job) && headline(job);
+  const spent = credits(job);
+  return h('button', {type:'button', class:'job', id:'job-' + job.id, onclick:() => show(job.id)},
+    h('span', {}, h('span', {class:'name'}, job.title), h('br'),
+      h('span', {class:'meta'}, `#${job.issue}, ${stageText(job).replace(/\.$/, '')}, ${ago(job.history.at(-1).at)}` + (spent ? `, ${spent.toFixed(0)} credits` : ''))),
+    track(job),
+    ask && h('span', {class:'ask'}, h('b', {class: ask[2] ? 'bad' : ''}, ask[0]), ask[1] || ''));
+}
+function group(title, jobs, kind = '') {
+  return jobs.length ? h('section', {class:kind}, h('h2', {}, title + ' ', h('span', {}, String(jobs.length))), jobs.map(row)) : null;
+}
+
+function drawBoard() {
+  // Minutes are part of the key so elapsed times stay fresh without redrawing on every poll.
+  const key = JSON.stringify([data.jobs, data.queue, data.running, data.notice, Math.floor(Date.now() / 60000)]);
+  if (key === boardKey) return;
+  boardKey = key;
+  const focused = document.activeElement?.id, wasOpen = document.querySelector('.finished')?.open;
+  const {jobs} = data, waiting = jobs.filter(needsYou), done = jobs.filter(finished).reverse();
+  const moving = jobs.filter(job => !needsYou(job) && !finished(job));
+  const active = jobs.filter(job => job.live).length;
+  $('state').textContent = `${data.repo}. ` + (data.running ? `Taking issues, up to ${data.concurrency} at once.` : active ? 'Queue paused. Jobs already moving will finish.' : 'Queue paused.');
+  $('toggle').textContent = data.running ? 'Pause the queue' : 'Start the queue';
+  $('toggle').disabled = false;
+  document.title = (waiting.length ? `(${waiting.length}) ` : '') + `${project} factory`;
+  $('notices').replaceChildren(...[
+    data.demo && h('p', {class:'notice demo'}, 'Demo. Nothing here touches GitHub, your code or any cloud.'),
+    data.notice && h('p', {class:'notice', role:'alert'}, data.notice)].filter(Boolean));
+  const queue = data.queue.length ? h('section', {}, h('h2', {}, 'In the queue ', h('span', {}, String(data.queue.length))),
+    h('ul', {class:'queue'}, data.queue.map(issue => h('li', {}, link(issue.url, `#${issue.number} ${issue.title}`),
+      button('Build this now', () => act('run-issue', {number:issue.number, deploy:data.default_deploy}, `Building #${issue.number}.`)))))) : null;
+  const parts = [
+    jobs.length ? h('div', {class:'stations', 'aria-hidden':'true'}, h('span', {}, 'Job'), h('div', {class:'track'}, stations().map(name => h('span', {}, name)))) : null,
+    group('Needs you', waiting, 'needs'), group('On the line', moving), queue,
+    done.length ? h('section', {}, h('details', {class:'finished', open:wasOpen ?? !(waiting.length || moving.length)}, h('summary', {}, `Finished ${done.length}`), done.map(row))) : null,
+    !jobs.length && !data.queue.length ? h('div', {class:'empty'}, h('h2', {}, 'No work yet'), h('p', {}, 'Label a GitHub issue “factory” and start the queue, or choose Add work.')) : null];
+  $('board').replaceChildren(...parts.filter(Boolean));
+  if (focused && !$('sheet').open) $(focused)?.focus();
+}
+
+function inline(text) {
+  return text.split(/(`[^`]+`|\*\*[^*]+\*\*)/).map(part =>
+    part.length > 2 && part.startsWith('`') ? h('code', {}, part.slice(1, -1)) : part.length > 4 && part.startsWith('**') ? h('strong', {}, part.slice(2, -2)) : part);
+}
+function markdown(text) {
+  const out = [], lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('```')) {
+      const code = [];
+      while (++i < lines.length && !lines[i].startsWith('```')) code.push(lines[i]);
+      out.push(h('pre', {tabindex:'0'}, code.join('\n')));
+    } else if (/^#{1,6} /.test(line)) out.push(h('h3', {}, inline(line.replace(/^#+ /, ''))));
+    else if (/^\s*([-*]|\d+\.) /.test(line)) {
+      const tag = /^\s*\d/.test(line) ? 'ol' : 'ul', items = [];
+      for (; i < lines.length && /^\s*([-*]|\d+\.) /.test(lines[i]); i++) items.push(h('li', {}, inline(lines[i].replace(/^\s*([-*]|\d+\.) /, ''))));
+      i--;
+      out.push(h(tag, {}, items));
+    } else if (line.startsWith('>')) out.push(h('blockquote', {}, inline(line.replace(/^>\s?/, ''))));
+    else if (line.trim()) out.push(h('p', {}, inline(line)));
+  }
+  return out;
+}
+
+function deployPanel(job) {
+  const panel = h('div', {class:'panel'}, h('h3', {}, 'Deploy'), h('p', {class:'why'}, job.waiting || ''));
+  if (!preview || preview.job !== job.id) {
+    panel.append(h('p', {class:'meta'}, 'Checking what this change needs…'));
+    get('/api/deploy-preview?job=' + encodeURIComponent(job.id)).then(found => { preview = {...found, job:job.id}; }, error => { preview = {job:job.id, error:error.message}; })
+      .then(() => { sheetKey = ''; if (openJob === job.id) drawSheet(); });
+    return panel;
+  }
+  const again = button('Check again', async () => { preview = null; sheetKey = ''; drawSheet(); });
+  const finish = button('Finish here', () => act('finish', {job_id:job.id}, 'Finished.'));
+  if (preview.error) { panel.append(h('p', {class:'fail'}, preview.error), h('div', {class:'row'}, again, finish)); return panel; }
+  const {targets, skipped, manual, also, commit, environments} = preview;
+  const chosen = () => [...panel.querySelectorAll('[name=env]:checked')].map(box => box.value);
+  const shippable = environments.filter(env => targets[env.name].length);
+  const words = Object.fromEntries(shippable.filter(env => env.confirm).map(env => [env.name, h('input', {autocomplete:'off', spellcheck:'false', id:'confirm-' + env.name, oninput:() => update()})]));
+  const go = button('Deploy', async () => {
+    const confirm = Object.fromEntries(Object.entries(words).map(([name, input]) => [name, input.value.trim()]));
+    if (await act('deploy', {job_id:job.id, environments:chosen(), commit, confirm}, 'Deploy started.')) preview = null;
+  }, 'primary');
+  const extras = shippable.map(env => ({env, box:h('div', {class:'extra', hidden:true}, env.note && h('p', {class:'warn'}, env.note),
+    env.confirm && h('label', {}, `Type ${env.confirm} to confirm ${env.label}`, words[env.name]))}));
+  const update = () => {
+    const picked = chosen();
+    for (const {env, box} of extras) box.hidden = !picked.includes(env.name) || !(env.note || env.confirm);
+    go.textContent = picked.length ? 'Deploy to ' + picked.map(envLabel).join(', then ') : 'Choose where to deploy';
+    go.disabled = !picked.length || shippable.some(env => env.confirm && picked.includes(env.name) && words[env.name].value.trim() !== env.confirm);
+  };
+  if (shippable.length) panel.append(
+    h('fieldset', {}, h('legend', {}, 'Where?'), h('div', {class:'choices'}, environments.map(env => h('label', {class:'choice'},
+      h('input', {type:'checkbox', name:'env', value:env.name, disabled:!targets[env.name].length, onchange:update}), env.label,
+      h('small', {}, targets[env.name].join(', ') || 'Nothing in this change deploys here'))))),
+    shippable.length > 1 ? h('p', {class:'meta'}, 'They deploy in this order. If one fails, the rest don’t start.') : '',
+    h('p', {class:'meta'}, 'Ships ', h('code', {}, commit.slice(0, 8)), ', the latest merged code, including anything merged earlier that hasn’t been deployed yet.'));
+  if (also.length) panel.append(h('p', {class:'warn'}, 'Merged after this job, and included:\n' + also.join('\n')));
+  for (const env of shippable) if (skipped[env.name].length) panel.append(h('p', {class:'meta'}, `Not available in ${env.label}: ${skipped[env.name].join(', ')}.`));
+  for (const text of manual) panel.append(h('p', {class:'warn'}, text));
+  go.hidden = !shippable.length;
+  panel.append(...extras.map(({box}) => box), h('div', {class:'row'}, go, finish, again));
+  update();
+  return panel;
+}
+
+function actions(job) {
+  if (finished(job)) return null;
+  if (['deploy','deploy-failed'].includes(job.stage)) return deployPanel(job);
+  const id = {job_id:job.id};
+  const text = h('textarea', {id:'reply'});
+  const drop = button('Drop this job', async () => {
+    const reason = prompt('Why? This is posted on the issue.');
+    if (reason?.trim()) await act('reject', {...id, reason}, 'Dropped.');
+  }, 'danger');
+  if (job.error) return h('div', {class:'panel'}, h('h3', {}, 'This job stopped'), h('p', {class:'why'}, job.error), h('div', {class:'row'}, button('Try again', () => act('retry', id, 'Trying again.'), 'primary'), drop));
+  if (job.stage === 'needs-info') return h('div', {class:'panel'}, h('h3', {}, 'It has a question'), h('div', {class:'why'}, markdown(job.waiting || '')),
+    h('label', {}, 'Your answer', text), h('p', {class:'meta'}, 'Posted on the issue as you.'),
+    h('div', {class:'row'}, button('Send answer', () => act('answer', {...id, text:text.value}, 'Answer sent.'), 'primary'), drop));
+  if (job.stage === 'needs-human') return h('div', {class:'panel'}, h('h3', {}, 'It needs your decision'), h('div', {class:'why'}, markdown(job.waiting || '')),
+    job.pr && h('div', {class:'row'}, button('Approve and merge', () => act('approve', {...id, head:job.head}, 'Approved. Testing once more, then merging.'), 'primary'), link(job.pr_url + '/files', 'Read the changes on GitHub')),
+    h('label', {}, 'Or say what should change', text),
+    h('div', {class:'row'}, button('Send back to the builder', () => act('feedback', {...id, text:text.value}, 'Sent back.')), drop));
+  if (job.stage === 'deploying') return h('div', {class:'panel'}, h('h3', {}, 'Deploying'), h('p', {}, 'This can’t be stopped halfway. Follow it in the deploy log below.'));
+  const select = h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice));
+  return h('div', {class:'panel'}, data.environments.length ? h('label', {}, 'After the merge', select) : null,
+    h('div', {class:'row'}, job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
+}
+
+const fileName = name => name.replace(/\.md$/, '').replace(/^round-(\d+)\//, 'Round $1: ').replace(/^logs\/(.*)\.log$/, 'Log: $1').replace(/^deploy\//, 'Deploy: ').replace('.log', ' log').replace('review-', 'review by ');
+async function loadFile(job, name) {
+  openFile = name;
+  for (const item of document.querySelectorAll('.files nav button')) item.setAttribute('aria-current', String(item.dataset.name === name));
+  try {
+    const {text} = await get(`/api/file?job=${encodeURIComponent(job.id)}&name=${encodeURIComponent(name)}`);
+    if (openFile !== name || openJob !== job.id) return;
+    $('doc').replaceChildren(...(name.endsWith('.log') ? [h('pre', {tabindex:'0'}, text || 'Empty so far.')] : markdown(text)));
+  } catch (error) { $('doc').textContent = error.message; }
+}
+function drawSheet() {
+  const job = data.jobs.find(found => found.id === openJob);
+  if (!job) return;
+  const isLog = file => file.name.startsWith('logs/');
+  const files = job.files.filter(file => !file.name.startsWith('prompts/')).sort((a, b) => isLog(a) - isLog(b));
+  // Leave typed text alone: redraw only when something the sheet shows has changed.
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, files.map(file => file.name)]);
+  if (key === sheetKey) {
+    const current = files.find(file => file.name === openFile);
+    if (current?.name.endsWith('.log') && (job.live) && $('doc').dataset.size !== String(current.size)) { $('doc').dataset.size = current.size; loadFile(job, openFile); }
+    return;
+  }
+  sheetKey = key;
+  const draft = $('reply')?.value, typing = document.activeElement?.id === 'reply';
+  const verdicts = Object.entries(job.reviews).map(([name, verdict]) => `${name} ${{PASS:'passed', CHANGES:'wants changes', pending:'reading'}[verdict]}`).join(', ');
+  const facts = [`${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
+  const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:'live', running:'deploying', queued:'next', failed:'failed', unknown:'unknown'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})`));
+  $('sheet').replaceChildren(
+    h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`)),
+      h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
+    h('div', {class:'sheet-body'}, track(job), h('div', {}, facts.map(fact => h('p', {}, fact)), results), actions(job),
+      files.length ? h('div', {class:'files'}, h('nav', {'aria-label':'Files this job wrote'}, files.map(file => h('button', {type:'button', 'data-name':file.name, onclick:() => loadFile(job, file.name)}, fileName(file.name)))), h('div', {class:'doc', id:'doc'})) : null,
+      job.agents.length ? h('table', {}, h('caption', {hidden:true}, 'Agent runs'), h('thead', {}, h('tr', {}, h('th', {}, 'Agent'), h('th', {}, 'Model'), h('th', {class:'num'}, 'Round'), h('th', {class:'num'}, 'Time'), h('th', {class:'num'}, 'Credits'))),
+        h('tbody', {}, job.agents.map(run => h('tr', {}, h('td', {}, run.role), h('td', {}, run.model), h('td', {class:'num'}, String(run.round || '')), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.credits.toFixed(1)))))) : null));
+  if (draft && $('reply')) { $('reply').value = draft; if (typing) $('reply').focus(); }
+  const readable = files.filter(file => file.name.endsWith('.md'));
+  const pick = files.some(file => file.name === openFile) ? openFile : (readable.at(-1) || files.at(-1))?.name;
+  if (pick) loadFile(job, pick);
+}
+function show(id) {
+  openJob = id; openFile = null; sheetKey = ''; preview = null;
+  drawSheet();
+  if (!$('sheet').open) $('sheet').showModal();
+}
+$('sheet').addEventListener('close', () => { const id = openJob; openJob = null; $('job-' + id)?.focus(); });
+$('sheet').addEventListener('click', event => { if (event.target === $('sheet')) $('sheet').close(); });
+
+const form = $('compose-form');
+const kinds = () => {
+  const kind = form.elements.kind.value;
+  for (const field of form.querySelectorAll('[data-kind]')) {
+    field.hidden = field.dataset.kind !== kind;
+    field.querySelector('input,textarea').disabled = field.hidden;
+  }
+};
+form.addEventListener('change', kinds);
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  const {kind, number, title, body, deploy} = form.elements, send = form.querySelector('[type=submit]');
+  send.disabled = true;
+  const ok = kind.value === 'issue' ? await act('run-issue', {number:Number(number.value), deploy:deploy.value}, `Building #${number.value}.`)
+    : await act('new-feature', {title:title.value, body:body.value, deploy:deploy.value}, 'Issue created. Building it.');
+  send.disabled = false;
+  if (ok) { form.reset(); kinds(); $('compose').close(); }
+});
+$('open-compose').addEventListener('click', () => { if (!data) return;
+  form.elements.deploy.replaceChildren(...deployOptions(data.default_deploy));
+  $('compose-deploy').hidden = !data.environments.length;
+  $('compose').showModal(); });
+$('compose-close').addEventListener('click', () => $('compose').close());
+$('toggle').addEventListener('click', async () => { $('toggle').disabled = true; await act(data.running ? 'pause' : 'start'); $('toggle').disabled = false; });
+
+const STAGES = {intake:'Intake', spec:'Spec', builder:'Build', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', approver:'Decision'};
+const stageName = key => { const [role, risk] = key.split('.'); return (STAGES[role] || role) + (risk ? `, ${risk} risk` : ''); };
+const selects = () => [...$('models-list').querySelectorAll('select')];
+async function openModels() {
+  const settings = data.models;
+  $('models-list').replaceChildren(h('p', {class:'meta'}, 'Asking Copilot which models you can use…'));
+  $('models-problem').hidden = true;
+  $('models-form').querySelector('[type=submit]').disabled = true;
+  $('models').showModal();
+  let models = [], error = '';
+  try { ({models, error} = await get('/api/models')); } catch (problem) { error = problem.message; }
+  if (!$('models').open) return;
+  if (error) {
+    $('models-problem').textContent = `${error} Only the models already in use are listed.`;
+    $('models-problem').hidden = false;
+  }
+  const known = new Map(models.map(model => [model.id, model]));
+  const label = id => known.get(id)?.name || id;
+  // Keep a model that Copilot no longer offers visible, so it's clear what needs replacing.
+  const ids = [...new Set([...known.keys(), ...settings.flatMap(setting => [setting.model, setting.default])])];
+  $('models-list').replaceChildren(...settings.map(setting => {
+    const note = h('small', {id:'note-' + setting.key});
+    const select = h('select', {name:setting.key, 'aria-describedby':note.id, 'data-default':setting.default}, ids.map(id => {
+      const price = known.get(id)?.price;
+      return h('option', {value:id, selected:id === setting.model}, label(id) + (price ? ` (${price.replace('_', ' ')} cost)` : models.length && !known.has(id) ? ' (not available)' : ''));
+    }));
+    const update = () => {
+      note.textContent = select.value === setting.default ? '' : `Default: ${label(setting.default)}`;
+      note.hidden = !note.textContent;
+    };
+    select.addEventListener('change', update);
+    update();
+    return h('label', {class:'setting'}, stageName(setting.key), select, note);
+  }));
+  $('models-form').querySelector('[type=submit]').disabled = false;
+}
+$('open-models').addEventListener('click', () => { if (data) openModels(); });
+$('models-close').addEventListener('click', () => $('models').close());
+$('models-reset').addEventListener('click', () => {
+  for (const select of selects()) { select.value = select.dataset.default; select.dispatchEvent(new Event('change')); }
+});
+$('models-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const send = event.target.querySelector('[type=submit]');
+  send.disabled = true;
+  const ok = await act('set-models', {models:Object.fromEntries(selects().map(select => [select.name, select.value]))}, 'Models saved.');
+  send.disabled = false;
+  if (ok) $('models').close();
+});
+
+async function refresh() {
+  try { data = await get('/api/state'); }
+  catch { $('state').textContent = 'The factory isn’t running. Start it with: factory serve'; boardKey = ''; $('toggle').disabled = true; return; }
+  drawBoard();
+  if (openJob) drawSheet();
+}
+(async function poll() {
+  if (!data || !document.hidden) await refresh();
+  setTimeout(poll, 2000);
+})();
+</script>
+</body>
+</html>

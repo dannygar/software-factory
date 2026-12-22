@@ -1,0 +1,305 @@
+"""Configuration, the job state machine and its files."""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Stages where the factory itself is working, so the job holds a slot.
+ACTIVE = ("intake", "spec", "build", "gate", "review", "approve", "merging")
+FINISHED = ("done", "rejected")
+
+TRANSITIONS = {
+    "intake": {"spec", "needs-info", "rejected"},
+    "needs-info": {"intake", "rejected"},
+    "spec": {"build", "rejected"},
+    "build": {"gate", "needs-human", "rejected"},
+    "gate": {"review", "build", "needs-human", "rejected"},
+    "review": {"approve", "build", "needs-human", "rejected"},
+    "approve": {"merging", "needs-human", "rejected"},
+    "merging": {"deploy", "build", "needs-human", "rejected"},
+    "needs-human": {"build", "merging", "deploy", "rejected"},
+    "deploy": {"deploying", "done"},
+    "deploying": {"deploy", "deploy-failed", "done"},
+    "deploy-failed": {"deploying", "done"},
+    "done": set(),
+    "rejected": set(),
+}
+
+RISKS = ("low", "medium", "high")
+
+# Whoever changes these changes what the factory or its agents may do, so a person always merges them.
+# Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
+ALWAYS_GUARDED = ("factory/*", ".github/*", ".claude/*", ".agents/*", "*agents.md", "*claude.md", "*gemini.md")
+
+
+class FactoryError(Exception):
+    """Something the operator should read: a refused action or a failed step."""
+
+
+class Stopped(FactoryError):
+    """The operator stopped the job."""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def matches(path: str, patterns) -> bool:
+    """fnmatch, where ``*`` also crosses folders. Case-sensitive on every OS."""
+    return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
+
+
+def slugify(title: str) -> str:
+    words = re.findall(r"[a-z0-9]+", title.lower())
+    return "-".join(words[:5])[:40].strip("-") or "job"
+
+
+def human_reasons(config: dict, job: dict, files: list[str], changed_lines: int) -> list[str]:
+    """Why a person has to merge this job. Empty means the factory may merge it.
+
+    These are rules, not opinions: an approver's APPROVE can't override them.
+    """
+    rules = config["human_required"]
+    reasons = [] if config["merge"]["auto"] else ["You approve every merge in this project."]
+    if job.get("risk") in rules["risks"]:
+        reasons.append(f"Intake rated it {job['risk']} risk.")
+    for surface in job.get("surfaces", []):
+        if surface in rules["surfaces"]:
+            reasons.append(f"It touches the {surface} surface.")
+    guarded = [path for path in files if matches(path.lower(), ALWAYS_GUARDED) or matches(path, rules["paths"])]
+    if guarded:
+        shown = ", ".join(guarded[:5]) + (f" and {len(guarded) - 5} more" if len(guarded) > 5 else "")
+        reasons.append(f"It changes guarded files: {shown}.")
+    if changed_lines > rules["max_changed_lines"]:
+        reasons.append(f"It changes {changed_lines} lines, over the {rules['max_changed_lines']} limit.")
+    return reasons
+
+
+def route(config: dict, surfaces: list[str]) -> list[str]:
+    """The reviewers a job gets: code always, the others by surface."""
+    return ["code", *(name for surface in surfaces for name in config["surface_reviewers"][surface])]
+
+
+class Models:
+    """Which model runs each stage.
+
+    The settings hold the shared defaults: one model per stage, or one per risk level. The dashboard's
+    choices are kept beside the jobs, on this machine only, and hold just what differs. A setting's key
+    is the stage, plus the risk level when it has one: ``builder``, ``reviewer-code.high``.
+    """
+
+    def __init__(self, config: dict, path: Path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        roles = ["intake", "spec", "builder", *(f"reviewer-{name}" for name in route(
+            config, list(config["surface_reviewers"]))), "approver"]
+        self.defaults: dict[str, str] = {}
+        for role in roles:
+            value = config["models"].get(role)
+            if isinstance(value, dict) and role != "intake" and set(value) == set(RISKS):
+                self.defaults.update({f"{role}.{risk}": value[risk] for risk in RISKS})
+            elif isinstance(value, str):
+                self.defaults[role] = value
+            else:
+                kinds = "a model" if role == "intake" else f"a model, or one for each of {', '.join(RISKS)}"
+                raise FactoryError(f"factory/config.json: models.{role} needs {kinds}.")
+        for key, model in self.defaults.items():
+            self._check(key, model)
+        self._chosen = self._load()
+
+    def _load(self) -> dict[str, str]:
+        if not self.path.is_file():
+            return {}
+        try:
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            # config.json may have changed shape since; a choice for a setting that's gone means nothing.
+            chosen = {key: model for key, model in saved.items() if key in self.defaults}
+            for key, model in chosen.items():
+                self._check(key, model)
+        except (ValueError, AttributeError, FactoryError) as error:
+            raise FactoryError(f"{self.path} isn't valid: {error}. Fix it or delete it.") from error
+        return chosen
+
+    @staticmethod
+    def _check(key: str, model) -> None:
+        # The name becomes a command-line argument, so it must never look like an option.
+        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][\w./:-]*", model):
+            raise FactoryError(f"{key}: {model!r} isn't a model name")
+
+    def pick(self, role: str, risk: str | None) -> str:
+        key = role if role in self.defaults else f"{role}.{risk}"
+        with self._lock:
+            return self._chosen.get(key, self.defaults[key])
+
+    def settings(self) -> list[dict]:
+        with self._lock:
+            return [{"key": key, "model": self._chosen.get(key, default), "default": default}
+                    for key, default in self.defaults.items()]
+
+    def save(self, chosen: dict[str, str], available: set[str]) -> None:
+        """Replace the choices. ``available`` is empty when Copilot couldn't say what it offers."""
+        current = {setting["key"]: setting["model"] for setting in self.settings()}
+        for key, model in chosen.items():
+            if key not in self.defaults:
+                raise FactoryError(f"There is no model setting called {key}.")
+            self._check(key, model)
+            if available and model not in available and model not in (current[key], self.defaults[key]):
+                raise FactoryError(f"Copilot doesn't offer {model} to this account.")
+        with self._lock:
+            differs = {key: model for key, model in chosen.items() if model != self.defaults[key]}
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self.path.with_name(self.path.name + ".tmp")
+            temp.write_text(json.dumps(differs, indent=2) + "\n", encoding="utf-8", newline="\n")
+            _replace(temp, self.path)
+            self._chosen = differs
+
+
+class Store:
+    """Jobs on disk. Every change of stage goes through :meth:`advance`."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+
+    def folder(self, job_id: str) -> Path:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", job_id):
+            raise FactoryError(f"Not a job id: {job_id!r}")
+        return self.root / job_id
+
+    def jobs(self) -> list[dict]:
+        with self._lock:
+            found = [self._read(path.parent.name) for path in self.root.glob("*/job.json")]
+        return sorted(found, key=lambda job: (job["created"], job["issue"]))
+
+    def get(self, job_id: str) -> dict:
+        with self._lock:
+            if not (self.folder(job_id) / "job.json").is_file():
+                raise FactoryError(f"No job {job_id}")
+            return self._read(job_id)
+
+    def _read(self, job_id: str) -> dict:
+        return json.loads((self.folder(job_id) / "job.json").read_text(encoding="utf-8"))
+
+    def _write(self, job: dict) -> None:
+        job["updated"] = now()
+        self.write(job["id"], "job.json", json.dumps(job, indent=2))
+
+    def create(self, issue: dict, deploy: str, worktree_root: Path) -> dict:
+        with self._lock:
+            for job in self.jobs():
+                if job["issue"] == issue["number"] and job["stage"] not in FINISHED:
+                    raise FactoryError(f"Issue #{issue['number']} already has a job: {job['id']}")
+            base = f"{issue['number']:03d}-{slugify(issue['title'])}"
+            job_id, attempt = base, 1
+            while self.folder(job_id).exists():
+                attempt += 1
+                job_id = f"{base}-{attempt}"
+            self.folder(job_id).mkdir()
+            stamp = now()
+            job = {
+                "id": job_id, "issue": issue["number"], "title": issue["title"], "url": issue["url"],
+                "stage": "intake", "round": 0, "last_round": 0, "risk": None, "surfaces": [],
+                "reviewers": [], "reviews": {}, "gates": {}, "branch": f"factory/{job_id}",
+                "worktree": str(Path(worktree_root) / job_id), "pr": None, "pr_url": None, "head": None,
+                "waiting": None, "error": None, "approved": None, "tested_head": None, "checks_run": 0, "changed": [],
+                "asked_at": None, "feedback": 0,
+                "build_reason": "", "builder_session": None, "agents": [],
+                "deploy": {"choice": deploy, "merge_commit": None, "files": [], "results": {}},
+                "history": [{"stage": "intake", "at": stamp, "note": ""}],
+                "created": stamp, "updated": stamp,
+            }
+            self._write(job)
+            return job
+
+    def update(self, job_id: str, change) -> dict:
+        """Apply ``change`` (a dict, or a function of the job) and save."""
+        with self._lock:
+            job = self.get(job_id)
+            if callable(change):
+                change(job)
+            else:
+                job.update(change)
+            self._write(job)
+            return job
+
+    def advance(self, job_id: str, stage: str, note: str = "", **fields) -> dict:
+        with self._lock:
+            job = self.get(job_id)
+            if stage not in TRANSITIONS[job["stage"]]:
+                raise FactoryError(f"{job_id} can't go from {job['stage']} to {stage}.")
+            job["waiting"] = None
+            job["error"] = None
+            job.update(fields)
+            job["stage"] = stage
+            job["history"].append({"stage": stage, "at": now(), "note": note})
+            self._write(job)
+            return job
+
+    def write(self, job_id: str, name: str, text: str) -> Path:
+        path = self.folder(job_id) / name
+        with self._lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_name(path.name + ".tmp")
+            temp.write_text(text, encoding="utf-8", newline="\n")
+            _replace(temp, path)
+        return path
+
+    def files(self, job_id: str) -> list[dict]:
+        folder = self.folder(job_id)
+        found = [p for p in folder.rglob("*") if p.is_file() and p.suffix in (".md", ".log")]
+        found.sort(key=lambda p: p.stat().st_mtime)
+        return [{"name": p.relative_to(folder).as_posix(), "size": p.stat().st_size} for p in found]
+
+    def read_file(self, job_id: str, name: str) -> str:
+        if name not in {entry["name"] for entry in self.files(job_id)}:
+            raise FactoryError(f"{job_id} has no file {name}")
+        return (self.folder(job_id) / name).read_text(encoding="utf-8", errors="replace")
+
+
+def _replace(source: Path, target: Path) -> None:
+    # Windows refuses to replace a file another process has open for a moment.
+    for attempt in range(20):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+
+
+class InstanceLock:
+    """One factory per state folder; two would run the same job twice."""
+
+    def __init__(self, root: Path):
+        self.path = Path(root) / ".lock"
+        self._file = None
+
+    def acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = open(self.path, "a+")
+        self._file.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._file.close()
+            self._file = None
+            raise FactoryError("Another factory is already running from this folder.") from None
+
+    def release(self) -> None:
+        if self._file:
+            self._file.close()
+            self._file = None
