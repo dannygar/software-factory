@@ -303,6 +303,8 @@ class DemoWorld:
     def _agent(self, *, job_id, role, model, prompt_file, extra_dir, cwd, log, writes=False, session=None,
                judge=False):
         self.calls.append(("agent", job_id, role, model))
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(f"[demo] {role} on {model}\nReading the code...\n", encoding="utf-8")
         self._pause(job_id, 2.0 if role == "builder" else 1.0)
         number = self._number(job_id)
         prompt = Path(prompt_file).read_text(encoding="utf-8")
@@ -312,7 +314,6 @@ class DemoWorld:
             with self.lock:
                 self.heads[worktree] = f"{int(self.heads.get(worktree, '0'), 16) + number * 1000 + 1:040x}"
         body = self._story(role, number, turn, len(self.issues[number]["comments"]))
-        log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(f"[demo] {role} on {model}\n<<<REPORT\n{body}\nREPORT>>>\n", encoding="utf-8")
         credits = {"builder": 41.5, "spec": 12.0, "researcher": 7.3, "critic": 5.8, "approver": 6.2,
                    "intake": 4.1}.get(role, 2.4)

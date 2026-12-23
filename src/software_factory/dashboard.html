@@ -71,6 +71,7 @@ main>section>h2 span{color:var(--soft);font-weight:400}
 @media (prefers-reduced-motion:reduce){.stop.now i{animation:none;box-shadow:0 0 0 .25rem color-mix(in srgb,var(--amber) 30%,transparent)}}
 
 .rounds{display:grid;gap:1.25rem}
+.rounds>div{min-width:0}
 .rounds h3{font-size:1.0625rem}
 .round{margin:0;overflow-x:auto}
 .round figcaption{position:sticky;left:0;color:var(--soft);margin-bottom:.35rem}
@@ -91,10 +92,17 @@ main>section>h2 span{color:var(--soft);font-weight:400}
 .flow .bad .box{stroke:var(--bad);stroke-width:2.5} .flow .bad text{fill:var(--text)}
 .flow .live .box{stroke:var(--good);stroke-width:2.5} .flow .live text{fill:var(--text)}
 .flow .skip .box{stroke-dasharray:2 4;stroke:var(--soft)}
+.flow .node[role=button]{cursor:pointer}
+.flow .node[role=button]:hover .box,.flow .node[aria-expanded=true] .box{stroke-width:4}
+.flow .done[role=button]:hover .box,.flow .done[aria-expanded=true] .box{stroke:var(--text)}
 .flow .badge{fill:var(--soft)} .flow .bad .badge{fill:var(--bad)} .flow .live .badge{fill:var(--good)}
 .flow .node .mark{fill:var(--bg);font-size:11px;font-weight:700}
 @keyframes glow{50%{stroke:color-mix(in srgb,var(--amber) 35%,transparent);stroke-width:9}}
 @media (prefers-reduced-motion:reduce){.flow .now .box{animation:none;stroke:var(--text);stroke-width:2.5}}
+
+.step{margin-top:.6rem;border:1px solid var(--soft);border-radius:.6rem;padding:1rem 1.25rem;display:grid;gap:.9rem;min-width:0}
+.step-head{display:flex;gap:1rem;align-items:start;justify-content:space-between}
+.step h4{margin:0;font-size:1.0625rem}
 
 .queue{list-style:none;margin:0;padding:0}
 .queue li{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center;padding:.6rem 1rem}
@@ -232,7 +240,7 @@ const deployOptions = current => {
   if (!(current in choices)) choices[current] = `Deploy to ${current.split(',').map(envLabel).join(' and ')}`;
   return Object.entries(choices).map(([value, label]) => h('option', {value, selected:value === current}, label));
 };
-let data = null, openJob = null, openFile = null, sheetKey = '', boardKey = '', preview = null, toastTimer;
+let data = null, openJob = null, openFile = null, openStep = null, sheetKey = '', boardKey = '', preview = null, toastTimer;
 
 const h = (tag, props = {}, ...kids) => {
   const node = document.createElement(tag);
@@ -400,6 +408,73 @@ function roundText(job, steps, next) {
   if (job.live && last in AT) return `${LINE[AT[last]]} is running.`;
   return `${stageText(job).replace(/\.$/, '')}.`;
 }
+// What ran at a stop of a round. Agents and files carry the round they belong to; Intake and Spec are part of the first.
+const RUNS_AT = {intake:/^intake$/, spec:/^(researcher|spec|critic)$/, build:/^builder$/, review:/^reviewer-/, decision:/^approver$/};
+function filesAt(job, node, number, steps) {
+  const names = job.files.map(file => file.name), round = `round-${number}/`;
+  const has = pattern => names.filter(name => pattern.test(name));
+  const written = (folder, roles) => has(new RegExp(`^${folder}/(${roles})${['intake','spec'].includes(node) ? '' : `-r${number}`}(-\\d+)?\\.(md|log)$`));
+  const agent = roles => [...written('logs', roles), ...written('prompts', roles)];
+  const only = (...wanted) => wanted.filter(name => names.includes(name));
+  // Rounds before this file was kept for each of them have just the last decision.
+  const judged = job.agents.findLast(run => run.role === 'approver')?.round === number;
+  const said = only(round + 'decision.md');
+  const feedback = job.history.filter(step => step.note === 'Your feedback');
+  return {
+    issue:() => only('issue.md'),
+    intake:() => [...only('intake.md'), ...agent('intake')],
+    spec:() => [...only('spec.md', 'research.md', 'critique.md'), ...agent('researcher|spec|critic')],
+    build:() => [...only(round + 'build.md'), ...agent('builder'), ...only('logs/setup.log')],
+    tests:() => only(round + 'checks.md', round + 'checks.log'),
+    review:() => [...has(new RegExp(`^${round}review-.*\\.md$`)), ...agent('reviewer-[a-z0-9-]+?')],
+    decision:() => [...(said.length || !judged ? said : only('decision.md')), ...agent('approver')],
+    merge:() => only(round + 'merge-checks.md', round + 'merge-checks.log', round + 'ci.log'),
+    deploy:() => has(/^deploy\/.*\.log$/),
+    you:() => only(...feedback.flatMap((step, index) => steps.includes(step) ? [`feedback-${index + 1}.md`] : [])),
+  }[node]();
+}
+const clock = stamp => new Date(stamp).toLocaleString([], {dateStyle:'medium', timeStyle:'short'});
+const STATE_TEXT = {done:'finished', now:'running', hold:'waiting', bad:'stopped', live:'deployed', skip:'finished without a deploy'};
+const stateText = (state, next) => state === 'bad' && next ? 'sent back' : STATE_TEXT[state];
+function stepPanel(job, steps, next, number, node, state) {
+  const stops = [...steps, ...(next ? [next] : [])];
+  const visits = steps.flatMap((step, index) => {
+    if (NODE_OF[step.stage] !== node) return [];
+    const until = stops[index + 1]?.at;
+    const length = until ? `, for ${minutes(Math.round((new Date(until) - new Date(step.at)) / 1000))}` : state === 'now' ? ', still running' : '';
+    return [h('p', {class:'meta'}, `${clock(step.at)}${length}`)];
+  });
+  // Your feedback opens the next round, so look for it there.
+  const files = filesAt(job, node, number, stops);
+  const runs = RUNS_AT[node] ? job.agents.filter(run => RUNS_AT[node].test(run.role) && (run.round || 1) === number) : [];
+  const modelOf = role => data.models.find(setting => [role, `${role}.${job.risk}`].includes(setting.key))?.model;
+  const running = state === 'now' ? Object.entries(job.activity) : [];
+  const live = running.map(([role]) => files.find(name => name.startsWith(`logs/${role}`))).find(Boolean);
+  const close = button('Close', () => toggleStep(job, number, node));
+  close.setAttribute('aria-label', `Close ${NODES[node][0]}, round ${number}`);
+  const panel = h('section', {class:'step', id:'step-panel', 'aria-labelledby':'step-title'},
+    h('div', {class:'step-head'}, h('div', {}, h('h4', {id:'step-title'}, `${NODES[node][0]}, round ${number}: ${stateText(state, next)}`), visits), close),
+    state === 'bad' && !next && job.error && h('p', {class:'fail'}, job.error),
+    node === 'you' && state === 'hold' && job.waiting && h('div', {}, markdown(job.waiting)),
+    running.map(([role, since]) => h('p', {}, `${RUNS_AT[node]?.test(role) ? `${stageName(role)} is running on ${modelOf(role) || 'its model'}` : `Running: ${role}`}, since ${new Date(since).toLocaleTimeString([], {timeStyle:'short'})}.`)),
+    runs.length ? h('table', {}, h('caption', {hidden:true}, 'Finished agent runs at this stop'), h('thead', {}, h('tr', {}, h('th', {scope:'col'}, 'Agent'), h('th', {scope:'col'}, 'Model'), h('th', {class:'num', scope:'col'}, 'Time'), h('th', {class:'num', scope:'col'}, 'Credits'))),
+      h('tbody', {}, runs.map(run => h('tr', {}, h('td', {}, stageName(run.role)), h('td', {}, run.model), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.credits.toFixed(1)))))) : null);
+  if (files.length) {
+    const short = name => fileName(name).replace(/^Round \d+: /, '').replace(/-r\d+(?:-(\d+))?$/, (_, count) => count ? ` ${count}` : '');
+    const reader = fileReader(job, files, `Files from ${NODES[node][0]}, round ${number}`, short, name => { openStep.file = name; });
+    panel.append(reader);
+    // Until someone picks a file, show the log of a running agent, then its report.
+    reader.open(files.includes(openStep.file) ? openStep.file : live || files[0]);
+  } else if (!running.length && node !== 'you') panel.append(h('p', {class:'meta'}, 'This stop wrote no files.'));
+  return panel;
+}
+function toggleStep(job, number, node) {
+  openStep = openStep?.round === number && openStep.node === node ? null : {round:number, node, file:null};
+  // Only the flow is drawn again: the sheet may hold a reply or a confirmation that someone is typing.
+  $('flow').replaceWith(flow(data.jobs.find(found => found.id === job.id) || job));
+  $(`step-${number}-${node}`)?.focus({preventScroll:true});
+  $('step-panel')?.scrollIntoView({block:'nearest'});
+}
 function drawRound(job, steps, next, number) {
   const state = {}, taken = new Map(), path = [];
   if (number === 1) { state.issue = 'done'; taken.set('issue-intake', ''); path.push('GitHub issue'); }
@@ -421,23 +496,35 @@ function drawRound(job, steps, next, number) {
   const text = roundText(job, steps, next);
   const tip = name => svg('marker', {id:`tip-${number}-${name || 'idle'}`, viewBox:'0 0 10 10', refX:3, refY:5, markerWidth:9, markerHeight:9, markerUnits:'userSpaceOnUse', orient:'auto'}, svg('path', {d:'M0 0L10 5L0 10z', class:`tip ${name === 'back' ? 'taken back' : name}`}));
   const tipOf = key => !taken.has(key) ? 'idle' : taken.get(key) || 'taken';
-  return h('figure', {class:'round'}, h('figcaption', {}, h('b', {}, `Round ${number}. `), text),
-    svg('svg', {class:'flow', viewBox:`0 ${top} 918 ${bottom - top}`, role:'img', 'aria-label':`Round ${number} path: ${path.join(', ')}`},
+  const opened = openStep?.round === number && state[openStep.node] ? openStep.node : null;
+  const nodeProps = key => state[key] ? {id:`step-${number}-${key}`, role:'button', tabindex:0, 'aria-expanded':String(key === opened),
+    'aria-label':`${NODES[key][0]}, round ${number}, ${stateText(state[key], next)}`, ...(key === opened ? {'aria-controls':'step-panel'} : {})} : {};
+  const clickable = (node, key) => {
+    if (!state[key]) return node;
+    const toggle = () => toggleStep(job, number, key);
+    node.addEventListener('click', toggle);
+    // As a real button does: Enter acts when pressed, Space when released.
+    node.addEventListener('keydown', event => { if (event.key === 'Enter') toggle(); if (event.key === ' ') event.preventDefault(); });
+    node.addEventListener('keyup', event => { if (event.key === ' ') toggle(); });
+    return node;
+  };
+  return h('div', {}, h('figure', {class:'round'}, h('figcaption', {}, h('b', {}, `Round ${number}. `), text),
+    svg('svg', {class:'flow', viewBox:`0 ${top} 918 ${bottom - top}`, role:'group', 'aria-label':`Round ${number} path: ${path.join(', ')}`},
       svg('defs', {}, ['', 'taken', 'back'].map(tip)),
       order.map(key => svg('path', {d:shown[key][0], class:`edge ${shown[key][4] || ''} ${kind(key)}`, 'marker-end':`url(#tip-${number}-${tipOf(key)})`})),
       order.filter(key => shown[key][1]).map(key => svg('text', {x:shown[key][2], y:shown[key][3], class:`label ${kind(key)}`}, shown[key][1])),
       Object.entries(NODES).map(([key, [label, left, middle, width]]) => {
         const mark = {done:'✓', live:'✓', bad:'!'}[state[key]];
-        return svg('g', {class:`node ${state[key] || ''}`},
+        return clickable(svg('g', {class:`node ${state[key] || ''}`, ...nodeProps(key)},
           svg('rect', {class:'box', x:left, y:middle - 17, width, height:34, rx:key === 'issue' ? 17 : 5}),
           svg('text', {x:left + width / 2, y:middle}, label),
           mark && svg('circle', {class:'badge', cx:left + width - 3, cy:middle - 16, r:7.5}),
-          mark && svg('text', {class:'mark', x:left + width - 3, y:middle - 16}, mark));
-      })));
+          mark && svg('text', {class:'mark', x:left + width - 3, y:middle - 16}, mark)), key);
+      }))), opened && stepPanel(job, steps, next, number, opened, state[opened]));
 }
 function flow(job) {
   const all = rounds(job);
-  return h('section', {class:'rounds', 'aria-labelledby':'flow-title'}, h('h3', {id:'flow-title'}, 'Flow'),
+  return h('section', {class:'rounds', id:'flow', 'aria-labelledby':'flow-title'}, h('div', {}, h('h3', {id:'flow-title'}, 'Flow'), h('p', {class:'meta'}, 'Choose a stop to see what ran there.')),
     all.map((steps, index) => drawRound(job, steps, all[index + 1]?.[0], index + 1)).reverse());
 }
 function row(job) {
@@ -577,15 +664,30 @@ function actions(job) {
     h('div', {class:'row'}, job.waits ? drop : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
 }
 
-const fileName = name => name.replace(/\.md$/, '').replace(/^round-(\d+)\//, 'Round $1: ').replace(/^logs\/(.*)\.log$/, 'Log: $1').replace(/^deploy\//, 'Deploy: ').replace('.log', ' log').replace('review-', 'review by ');
-async function loadFile(job, name) {
-  openFile = name;
-  for (const item of document.querySelectorAll('.files nav button')) item.setAttribute('aria-current', String(item.dataset.name === name));
-  try {
-    const {text} = await get(`/api/file?job=${encodeURIComponent(job.id)}&name=${encodeURIComponent(name)}`);
-    if (openFile !== name || openJob !== job.id) return;
-    $('doc').replaceChildren(...(name.endsWith('.log') ? [h('pre', {tabindex:'0'}, text || 'Empty so far.')] : markdown(text)));
-  } catch (error) { $('doc').textContent = error.message; }
+const fileName = name => name.replace(/\.md$/, '').replace(/^round-(\d+)\//, 'Round $1: ').replace(/^logs\/(.*)\.log$/, 'Log: $1').replace(/^prompts\//, 'Instructions: ').replace(/^deploy\//, 'Deploy: ').replace('.log', ' log').replace('review-', 'review by ');
+// A list of files beside the one being read: for a whole job, and for one stop of a round.
+function fileReader(job, names, label, title, picked) {
+  const doc = h('div', {class:'doc'});
+  const buttons = names.map(name => h('button', {type:'button', onclick:() => { picked(name); box.open(name); }}, title(name)));
+  const box = h('div', {class:'files'}, h('nav', {'aria-label':label}, buttons), doc);
+  const load = async () => {
+    const name = box.current;
+    try {
+      const {text} = await get(`/api/file?job=${encodeURIComponent(job.id)}&name=${encodeURIComponent(name)}`);
+      if (box.current === name) doc.replaceChildren(...(name.endsWith('.log') ? [h('pre', {tabindex:'0'}, text || 'Empty so far.')] : markdown(text)));
+    } catch (error) { if (box.current === name) doc.textContent = error.message; }
+  };
+  box.open = name => {
+    box.current = name;
+    buttons.forEach((item, index) => item.setAttribute('aria-current', String(names[index] === name)));
+    return load();
+  };
+  // A log grows while its agent runs.
+  box.follow = files => {
+    const size = files.find(file => file.name === box.current)?.size;
+    if (box.current?.endsWith('.log') && box.size !== size) { box.size = size; load(); }
+  };
+  return box;
 }
 function drawSheet() {
   const job = data.jobs.find(found => found.id === openJob);
@@ -593,31 +695,32 @@ function drawSheet() {
   const isLog = file => file.name.startsWith('logs/');
   const files = job.files.filter(file => !file.name.startsWith('prompts/')).sort((a, b) => isLog(a) - isLog(b));
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, files.map(file => file.name)]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, openStep && Object.keys(job.activity), files.map(file => file.name)]);
   if (key === sheetKey) {
-    const current = files.find(file => file.name === openFile);
-    if (current?.name.endsWith('.log') && (job.live) && $('doc').dataset.size !== String(current.size)) { $('doc').dataset.size = current.size; loadFile(job, openFile); }
+    if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
   }
   sheetKey = key;
-  const draft = $('reply')?.value, typing = document.activeElement?.id === 'reply';
+  const draft = $('reply')?.value, held = document.activeElement?.id;
   const verdicts = Object.entries(job.reviews).map(([name, verdict]) => `${name} ${{PASS:'passed', CHANGES:'wants changes', pending:'reading'}[verdict]}`).join(', ');
   const facts = [`${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
   const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:'live', running:'deploying', queued:'next', failed:'failed', unknown:'unknown'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})`));
+  const reader = files.length ? fileReader(job, files.map(file => file.name), 'Files this job wrote', fileName, name => { openFile = name; }) : null;
   $('sheet').replaceChildren(
     h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`)),
       h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
     h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), results), actions(job), job.kind === 'breakdown' ? null : flow(job),
-      files.length ? h('div', {class:'files'}, h('nav', {'aria-label':'Files this job wrote'}, files.map(file => h('button', {type:'button', 'data-name':file.name, onclick:() => loadFile(job, file.name)}, fileName(file.name)))), h('div', {class:'doc', id:'doc'})) : null,
+      reader,
       job.agents.length ? h('table', {}, h('caption', {hidden:true}, 'Agent runs'), h('thead', {}, h('tr', {}, h('th', {}, 'Agent'), h('th', {}, 'Model'), h('th', {class:'num'}, 'Round'), h('th', {class:'num'}, 'Time'), h('th', {class:'num'}, 'Credits'))),
         h('tbody', {}, job.agents.map(run => h('tr', {}, h('td', {}, run.role), h('td', {}, run.model), h('td', {class:'num'}, String(run.round || '')), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.credits.toFixed(1)))))) : null));
-  if (draft && $('reply')) { $('reply').value = draft; if (typing) $('reply').focus(); }
+  if (draft && $('reply')) { $('reply').value = draft; if (held === 'reply') $('reply').focus(); }
+  if (held?.startsWith('step-')) $(held)?.focus({preventScroll:true});
   const readable = files.filter(file => file.name.endsWith('.md'));
   const pick = files.some(file => file.name === openFile) ? openFile : (readable.at(-1) || files.at(-1))?.name;
-  if (pick) loadFile(job, pick);
+  if (pick) { openFile = pick; reader.open(pick); }
 }
 function show(id) {
-  openJob = id; openFile = null; sheetKey = ''; preview = null;
+  openJob = id; openFile = null; openStep = null; sheetKey = ''; preview = null;
   drawSheet();
   if (!$('sheet').open) $('sheet').showModal();
 }

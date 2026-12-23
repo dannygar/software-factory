@@ -172,7 +172,9 @@ The dashboard shows one line for each job. Choose a job to open its details:
 
 - **What it needs from you:** answer a question, approve, send it back, try again or deploy. While a job is running, you
   can stop it here.
-- **Flow:** one diagram for each round, newest first. Each caption says how the round ended.
+- **Flow:** one diagram for each round, newest first. Each caption says how the round ended. Choose a box to see what ran
+  there: when, on which model, for how many credits, with its report, its log and the instructions the agent got. The log
+  of a running agent updates by itself.
 - **Files and agent runs:** every report and log the job wrote, then the model, time and credits of each agent run.
 
 | In a flow diagram | Means |

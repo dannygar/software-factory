@@ -171,6 +171,13 @@ class TestPipeline:
         engine.reject(job["id"], "Not worth it.")
         assert engine.store.get(job["id"])["stage"] == "rejected"
 
+    def test_each_round_keeps_the_decision_that_ended_it(self, engine):
+        job = run(engine, 103)
+        engine.feedback(job["id"], "Again.")
+        settle(engine, job["id"])
+        files = {file["name"] for file in engine.store.files(job["id"])}
+        assert {"round-1/decision.md", "round-2/decision.md"} <= files
+
     def test_feedback_gets_a_fresh_round_budget(self, engine):
         job = run(engine, 103)
         engine.feedback(job["id"], "Keep the old address until the new one is confirmed.")
