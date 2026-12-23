@@ -32,4 +32,10 @@ What could go wrong after the merge, and how you'd notice.
 
 ## Question
 The one decision you need from a person, with your recommendation (ESCALATE only).
+
+## Next steps
+At most three, one line each, starting with a verb: work worth doing after this that the change or its reviews
+brought up. Leave the section out when there's none. A person decides whether they become issues.
 ```
+
+The summary is posted on the pull request, which may be public, so never quote secrets or private data in it.

@@ -28,3 +28,5 @@ Numbered: file and line, what goes wrong, and what would fix it (CHANGES only).
 ## Notes
 Optional suggestions that shouldn't hold up the merge.
 ```
+
+The summary is posted on the pull request, which may be public, so never quote secrets or private data in it.

@@ -15,7 +15,7 @@ separate jobs.
 ## Decide
 
 - **ACCEPT** when it improves the project and one pull request can deliver it. Cut an oversized issue to its most
-  useful first slice, and say what you left out.
+  useful first slice, and list everything you left out: it becomes an issue of its own, and what you don't list is lost.
 - **NEEDS-INFO** when a wrong guess would waste the build and only a person can answer. Ask at most three questions.
   Look in the code first; don't ask what it already answers.
 - **REJECT** when it's harmful, out of place, already done, or a duplicate.
@@ -38,12 +38,16 @@ personal data, or untrusted input reaching a query, a command or HTML.
 DECISION: ACCEPT | NEEDS-INFO | REJECT
 RISK: low | medium | high
 SURFACES: none | ui | security | ui, security
+RESCOPED: yes | no
 
 ## Summary
 Three to five short bullets a busy person can skim.
 
 ## Scope
 What to build and what is out of scope (ACCEPT).
+
+## Left out
+What the issue asks for that this job won't build, complete enough to build from later (RESCOPED: yes).
 
 ## Questions
 The questions, numbered (NEEDS-INFO).
@@ -52,5 +56,6 @@ The questions, numbered (NEEDS-INFO).
 Why not, in plain words the author can act on (REJECT).
 ```
 
-Include only the sections your decision needs. RISK and SURFACES are required for ACCEPT. The report is posted on the
+Include only the sections your decision needs. RISK, SURFACES and RESCOPED are required for ACCEPT;
+RESCOPED is `yes` when the issue asks for more than your scope, and always `no` for a part of a spec. The report is posted on the
 issue, so never quote secrets or private data in it.

@@ -26,3 +26,5 @@ Numbered: file and line, what will look wrong and where, and the fix (CHANGES on
 ## Notes
 Optional suggestions, and anything to check on a screen.
 ```
+
+The summary is posted on the pull request, which may be public, so never quote secrets or private data in it.

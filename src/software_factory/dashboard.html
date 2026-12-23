@@ -125,7 +125,7 @@ dialog::backdrop{background:rgb(0 0 0/.55)}
 .told{list-style:none;margin:0;padding:0;display:grid;gap:.6rem}
 .told li{border-left:3px solid var(--line);padding-left:.8rem;overflow-wrap:anywhere}
 .told li.waiting{border-color:var(--amber)}
-.told p:first-child{white-space:pre-line}
+.told p:first-child{white-space:pre-line} .told .row{margin-top:.4rem}
 .panel .why{white-space:pre-line;max-width:75ch}
 .row{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}
 label{display:grid;gap:.3rem;font-weight:550}
@@ -321,7 +321,9 @@ function track(job) {
       else if (merged && (finished(job) || !job.deploy.environments.includes(env))) kind = 'skip';
       else if (merged) kind = 'hold';
     } else if (merged || index < at) {
-      [kind, mark] = ['done', '✓'];
+      // A merge by hand can skip stops, and those weren't passed.
+      const passed = !merged || index === AT.merging || job.history.some(step => AT[step.stage] === index);
+      [kind, mark] = passed ? ['done', '✓'] : ['skip', ''];
     } else if (index === at) {
       if (job.stage === 'rejected' || job.error) [kind, mark, note] = ['bad', '!', job.error ? 'Stopped' : 'Dropped'];
       else if (job.live) [kind, note] = ['now', Object.keys(job.activity).map(role => role.replace('reviewer-', '')).join(', ')];
@@ -377,6 +379,10 @@ const DETOURS = {
   'you-intake':['M680 182C672 192 660 192 640 192H230C170 192 165 170 165 127','answered',420,192,'dashed'],
   'you-build':['M692 182C688 212 670 212 640 212H400C326 212 330 150 330 85','your feedback',500,212,'dashed'],
   'you-deploy':['M712 172C800 196 882 190 882 123','merged on GitHub',806,186,'dashed'],
+  'build-deploy':['M340 79C340 240 882 240 882 123','merged on GitHub',611,206,'dashed'],
+  'tests-deploy':['M484 51C484 246 882 246 882 123','merged on GitHub',700,206,'dashed'],
+  'review-deploy':['M573 83C573 240 882 240 882 123','merged on GitHub',728,206,'dashed'],
+  'decision-deploy':['M640 83C640 240 882 240 882 123','merged on GitHub',761,206,'dashed'],
 };
 const svg = (tag, props = {}, ...kids) => {
   const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -501,7 +507,7 @@ function drawRound(job, steps, next, number) {
   const kind = key => taken.has(key) ? `taken ${taken.get(key)}` : '';
   const order = Object.keys(shown).sort((a, b) => taken.has(a) - taken.has(b));
   const top = taken.has('merge-build') || taken.has('decision-build') ? -10 : 8;
-  const bottom = taken.has('you-build') ? 222 : ['you-intake','merge-you','you-deploy'].some(key => taken.has(key)) ? 204 : 186;
+  const bottom = ['you-build','build-deploy','tests-deploy','review-deploy','decision-deploy'].some(key => taken.has(key)) ? 222 : ['you-intake','merge-you','you-deploy'].some(key => taken.has(key)) ? 204 : 186;
   const text = roundText(job, steps, next);
   const tip = name => svg('marker', {id:`tip-${number}-${name || 'idle'}`, viewBox:'0 0 10 10', refX:3, refY:5, markerWidth:9, markerHeight:9, markerUnits:'userSpaceOnUse', orient:'auto'}, svg('path', {d:'M0 0L10 5L0 10z', class:`tip ${name === 'back' ? 'taken back' : name}`}));
   const tipOf = key => !taken.has(key) ? 'idle' : taken.get(key) || 'taken';
@@ -696,6 +702,23 @@ function followUps(job) {
     open && [h('label', {}, 'What else should it do?', text), h('p', {class:'meta', id:'follow-up-hint'}, followUpHint(job)), h('div', {class:'row'}, send)]);
 }
 
+// The jobs that already build a next step of this one.
+const nextJobs = job => data.jobs.filter(other => other.stage !== 'rejected' && [job.left_issue, ...job.suggestions.map(step => step.issue)].includes(other.issue));
+// What a merged job offers to do next: the part intake left out, then the approver's suggestions.
+function nextSteps(job) {
+  if (!job.deploy.merge_commit || !(job.left_out || job.suggestions.length)) return null;
+  const step = (text, issue, index) => {
+    const built = nextJobs(job).find(other => other.issue === issue);
+    const make = build => () => act('create-next-step', {job_id:job.id, index, build}, build ? 'Issue created. Building it.' : 'Issue created.');
+    return h('li', {}, h('div', {}, markdown(text)), h('div', {class:'row'}, issue ? [link(`https://github.com/${data.repo}/issues/${issue}`, `Issue #${issue}`),
+      built ? h('span', {class:'meta'}, stageText(built).replace(/\.$/, '')) : button('Build this now', () => act('run-issue', {number:issue, deploy:data.default_deploy}, `Building #${issue}.`), index < 0 ? 'primary' : '')]
+      : [button(index < 0 ? 'Try again' : 'Create an issue', make(false)), button('Create and build', make(true))]));
+  };
+  return h('section', {class:'panel', 'aria-labelledby':'next-title'}, h('h3', {id:'next-title'}, 'Next steps'),
+    job.left_out && [h('p', {class:'meta'}, 'Left out of this job, because the issue asked for more than one pull request can hold:'), h('ul', {class:'told'}, step(job.left_out, job.left_issue, -1))],
+    job.suggestions.length ? [h('p', {class:'meta'}, 'Suggested by the approver. Nothing happens unless you choose it:'), h('ul', {class:'told'}, job.suggestions.map(({text, issue}, index) => step(text, issue, index)))] : null);
+}
+
 const fileName = name => name.replace(/\.md$/, '').replace(/^round-(\d+)\//, 'Round $1: ').replace(/^logs\/(.*)\.log$/, 'Log: $1').replace(/^prompts\//, 'Instructions: ').replace(/^followup-/, 'Follow-up ').replace(/^deploy\//, 'Deploy: ').replace('.log', ' log').replace('review-', 'review by ');
 // A list of files beside the one being read: for a whole job, and for one stop of a round.
 function fileReader(job, names, label, title, picked) {
@@ -727,21 +750,21 @@ function drawSheet() {
   const isLog = file => file.name.startsWith('logs/');
   const files = job.files.filter(file => !file.name.startsWith('prompts/')).sort((a, b) => isLog(a) - isLog(b));
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, job.follow_ups, openStep && Object.keys(job.activity), files.map(file => file.name)]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, nextJobs(job).map(other => [other.id, stageText(other)]), openStep && Object.keys(job.activity), files.map(file => file.name)]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
   }
   sheetKey = key;
   const drafts = ['reply','follow-up'].map(id => [id, $(id)?.value]), held = document.activeElement?.id;
-  const verdicts = Object.entries(job.reviews).map(([name, verdict]) => `${name} ${{PASS:'passed', CHANGES:'wants changes', pending:'reading'}[verdict]}`).join(', ');
+  const verdicts = Object.entries(job.reviews).map(([name, verdict]) => `${name} ${{PASS:'passed', CHANGES:'wants changes', pending:job.live ? 'reading' : 'did not finish'}[verdict]}`).join(', ');
   const facts = [`${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
   const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:'live', running:'deploying', queued:'next', failed:'failed', unknown:'unknown'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})`));
   const reader = files.length ? fileReader(job, files.map(file => file.name), 'Files this job wrote', fileName, name => { openFile = name; }) : null;
   $('sheet').replaceChildren(
     h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`)),
       h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
-    h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), results), actions(job), followUps(job), job.kind === 'breakdown' ? null : flow(job),
+    h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), results), Object.values(job.notices).map(text => h('p', {class:'warn'}, inline(text))), actions(job), nextSteps(job), followUps(job), job.kind === 'breakdown' ? null : flow(job),
       reader,
       job.agents.length ? h('table', {}, h('caption', {hidden:true}, 'Agent runs'), h('thead', {}, h('tr', {}, h('th', {}, 'Agent'), h('th', {}, 'Model'), h('th', {class:'num'}, 'Round'), h('th', {class:'num'}, 'Time'), h('th', {class:'num'}, 'Credits'))),
         h('tbody', {}, job.agents.map(run => h('tr', {}, h('td', {}, run.role), h('td', {}, run.model), h('td', {class:'num'}, String(run.round || '')), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.credits.toFixed(1)))))) : null));
