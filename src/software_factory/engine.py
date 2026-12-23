@@ -15,6 +15,7 @@ from .core import ACTIVE, FINISHED, RISKS, TRANSITIONS, FactoryError, Models, St
 from .project import deploy_choice
 
 SHIPPED = ("deploy", "deploy-failed")
+FOLLOW_UP = "Your follow-up"
 
 
 def field(report: str, name: str, allowed: tuple[str, ...]) -> str:
@@ -47,6 +48,8 @@ class Engine:
         self.activity: dict[str, dict[str, str]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._wanted: set[str] = set()
+        # Jobs whose merge is under way, when it's too late to add to them. Guarded by _state.
+        self._landing: set[str] = set()
         self._state = threading.RLock()
         # Held while issues become jobs, so the queue can't claim one the operator is adding.
         self._admission = threading.RLock()
@@ -214,9 +217,13 @@ class Engine:
             while not self.closing:
                 job = self.store.get(job_id)
                 if job["stage"] not in ACTIVE:
+                    if self._reopen(job):
+                        continue
                     break
                 if self.processes.stopping(job_id):
                     raise Stopped("Stopped by you.")
+                if job["stage"] in ("gate", "review", "approve") and self._take_up(job):
+                    continue
                 getattr(self, f"_{job['stage']}")(job)
         except FactoryError as error:
             if not self.closing:
@@ -227,11 +234,14 @@ class Engine:
         finally:
             self.activity.pop(job_id, None)
             self._wanted.discard(job_id)
+            with self._state:
+                self._landing.discard(job_id)
             self._wake.set()
 
     # ---- Agents -----------------------------------------------------------
 
     def _agent(self, job: dict, role: str, task: str, *, writes=False, session=None, judge=False):
+        job = self.store.get(job["id"])  # it may have run, or been added to, since the caller read it
         model = self.models.pick(role, job["risk"])
         stem = f"{role}-r{job['round']}" if job["round"] else role
         if role == "builder":
@@ -240,10 +250,14 @@ class Engine:
         brief = self.briefs[role]
         if self.rpi and role in self.skills:
             brief += f"\n\n{self._hand_over(folder, self.skills[role])}\n"
+        # Work can't be judged by something that nobody has been asked to build yet.
+        told = [note["file"] for note in job["follow_ups"] if note["taken"]]
+        new = [] if judge else [note["file"] for note in job["follow_ups"] if not note["taken"]]
         prompt = self.store.write(job["id"], f"prompts/{stem}.md", (
             f"{brief}\n## This job\n\n- Issue: #{job['issue']}\n- Job folder (read only): {folder}\n"
             f"- Repository checkout: {job['worktree']}\n- Branch: {job['branch']}, based on "
             f"{self.git.upstream}\n- Round: {job['round']}\n- After the merge: {self._deploy_text(job)}\n\n{task}\n\n"
+            f"{follow_up_text(told, new)}"
             "## How to reply\n\n"
             "Finish with one final message that holds your report between these two marker lines, each alone on its "
             "line:\n\n<<<REPORT\n(the report, starting with the header lines this role requires)\nREPORT>>>\n"))
@@ -257,8 +271,50 @@ class Engine:
                      if earlier.get("session") == run.session)
         spent = {"role": role, "model": model, "round": job["round"], "session": run.session,
                  "credits": round(max(0, run.credits - before), 3), "seconds": int(time.monotonic() - started)}
-        self.store.update(job["id"], lambda saved: saved["agents"].append(spent))
+
+        def save(saved):
+            saved["agents"].append(spent)
+            if role == "builder":
+                saved["builder_session"] = run.session
+            for note in saved["follow_ups"]:
+                if note["file"] in new:
+                    note["taken"] = {"role": role, "round": job["round"]}
+        self.store.update(job["id"], save)
         return run
+
+    def _work(self, job: dict, role: str, task: str, **options):
+        """Run an agent, and again in the same session for as long as the operator added to the job meanwhile."""
+        while True:
+            run = self._agent(job, role, task, **options)
+            if not self._queued(job["id"]):
+                return run
+            options["session"] = run.session
+
+    def _queued(self, job_id: str) -> bool:
+        """Whether the operator added something that no agent has read yet."""
+        return any(not note["taken"] for note in self.store.get(job_id)["follow_ups"])
+
+    def _take_up(self, job: dict) -> bool:
+        """Give the builder a new round for what the operator added while no agent could take it."""
+        if not self._queued(job["id"]):
+            return False
+        self._extra_round(job, FOLLOW_UP, "The operator added to the request. Do what the new follow-ups below ask.")
+        return True
+
+    def _reopen(self, job: dict) -> bool:
+        """Go on with a job that came to rest in the moment that the operator added to it."""
+        if job["stage"] == "needs-human" and self._queued(job["id"]):
+            self.github.label(job["issue"], remove=("needs_human",))
+            return self._take_up(job)
+        if job["stage"] == "planned" and self._queued(job["id"]):
+            self.store.advance(job["id"], "intake", FOLLOW_UP)
+            return True
+        return False
+
+    def _extra_round(self, job: dict, note: str, reason: str, **fields) -> None:
+        """A round that the operator asked for, so it comes with a fresh budget."""
+        self.store.advance(job["id"], "build", note, round=job["round"] + 1, reviews={}, approved=None,
+                           last_round=job["round"] + self.config["max_rounds"], build_reason=reason, **fields)
 
     @staticmethod
     def _hand_over(folder: Path, skill) -> str:
@@ -315,7 +371,7 @@ class Engine:
                 notes = ", ".join(f"feedback-{number + 1}.md" for number in range(job["feedback"]))
                 task += ("\n\nYou proposed parts before: they're in breakdown.md. The operator wants changes. Read "
                          f"{notes} and do what they ask.")
-        report = self._agent(job, role, task).text
+        report = self._work(job, role, task).text
         decision = field(report, "DECISION", ("ACCEPT", "NEEDS-INFO", "REJECT"))
         self.store.write(job["id"], f"{role}.md", report)
         if decision == "NEEDS-INFO":
@@ -357,10 +413,10 @@ class Engine:
         task = "Read issue.md and intake.md in the job folder. Intake's scope wins over the issue's."
         session = None
         if self.rpi and not job["steps"].get("research"):
-            self.store.write(job["id"], "research.md", self._agent(job, "researcher", task).text)
+            self.store.write(job["id"], "research.md", self._work(job, "researcher", task).text)
             job = self._finished(job, research=True)
         if not job["steps"].get("critique"):
-            run = self._agent(job, "spec", task + (" research.md holds the research." if self.rpi else ""))
+            run = self._work(job, "spec", task + (" research.md holds the research." if self.rpi else ""))
             self.store.write(job["id"], "spec.md", run.text)
             if self.rpi:
                 session = run.session
@@ -374,7 +430,7 @@ class Engine:
             self._ask_on_issue(job, question, question)
             return
         if job["steps"].get("critique") == "REVISE":
-            self.store.write(job["id"], "spec.md", self._agent(
+            self.store.write(job["id"], "spec.md", self._work(
                 job, "spec", f"{task} spec.md is your plan and critique.md is what its critic found. Fix every "
                 "finding, or say under Risks why it doesn't hold, and report the whole plan again.",
                 session=session).text)
@@ -392,9 +448,8 @@ class Engine:
         task = f"{job['build_reason']}\n\nThe job folder holds spec.md, intake.md and earlier rounds' results."
         problem = ""
         for _ in range(2):
-            run = self._agent(self.store.get(job["id"]), "builder", task + problem, writes=True,
-                              session=job["builder_session"])
-            job = self.store.update(job["id"], {"builder_session": run.session})
+            run = self._work(job, "builder", task + problem, writes=True, session=job["builder_session"])
+            job = self.store.get(job["id"])
             self.store.write(job["id"], "build.md", run.text)
             self.store.write(job["id"], f"round-{job['round']}/build.md", run.text)
             if field(run.text, "STATUS", ("READY", "BLOCKED")) == "BLOCKED":
@@ -441,11 +496,11 @@ class Engine:
         return ""
 
     def _gate(self, job: dict) -> None:
-        if self._tests_pass(job):
-            self.store.advance(job["id"], "review", reviews={name: "pending" for name in job["reviewers"]})
-        else:
+        if not self._tests_pass(job):
             self._next_round(job, f"The tests failed. Read round-{job['round']}/checks.md and checks.log in the job "
                                   "folder, then fix the cause. Never weaken or skip a test to pass.")
+        elif not self._take_up(job):
+            self.store.advance(job["id"], "review", reviews={name: "pending" for name in job["reviewers"]})
 
     def _tests_pass(self, job: dict, name: str = "checks") -> bool:
         self._set_up(job)
@@ -509,7 +564,7 @@ class Engine:
         if wants:
             self._next_round(job, f"Reviewers asked for changes: {', '.join(wants)}. Read their round-{number}/"
                                   "review-*.md files in the job folder and address every blocking point.")
-        else:
+        elif not self._take_up(job):
             self.store.advance(job["id"], "approve")
 
     def _base_rules(self, job: dict) -> str:
@@ -527,12 +582,14 @@ class Engine:
         self.store.update(job_id, lambda saved: saved["reviews"].update({name: verdict}))
 
     def _next_round(self, job: dict, reason: str) -> None:
-        if job["round"] >= job["last_round"]:
+        note = reason.split(". ")[0]  # what the dashboard shows for the round this ends
+        if self._queued(job["id"]):
+            self._extra_round(job, note, reason)
+        elif job["round"] >= job["last_round"]:
             self._ask_human(job, [f"It used all its rounds. {reason}"])
         else:
-            # The note is what the dashboard shows for the round this ends.
-            self.store.advance(job["id"], "build", reason.split(". ")[0], round=job["round"] + 1, build_reason=reason,
-                               approved=None, reviews={})
+            self.store.advance(job["id"], "build", note, round=job["round"] + 1, build_reason=reason, approved=None,
+                               reviews={})
 
     def _approve(self, job: dict) -> None:
         report = self._agent(job, "approver",
@@ -541,6 +598,8 @@ class Engine:
         decision = field(report, "DECISION", ("APPROVE", "ESCALATE"))
         self.store.write(job["id"], "decision.md", report)
         self.store.write(job["id"], f"round-{job['round']}/decision.md", report)
+        if self._take_up(job):
+            return
         reasons = self._human_reasons(job)
         if decision == "ESCALATE":
             reasons.insert(0, section(report, "Question") or "The approver wants you to decide. Read decision.md.")
@@ -576,6 +635,8 @@ class Engine:
         if pr["state"] != "OPEN":
             self._drop(job, "The PR was closed on GitHub.", close_pr=False)
             return
+        if self._take_up(job):
+            return
         for _ in range(3):
             job = self.store.get(job["id"])
             before = self.git.head(job["worktree"])
@@ -604,6 +665,8 @@ class Engine:
             if self.github.pr(job["pr"])["draft"]:
                 self.github.ready(job["pr"])
             ci = self._wait_for_ci(job, head)
+            if self._take_up(job):
+                return
             failed = [check for check in ci if check["bucket"] in ("fail", "cancel")]
             if failed:
                 # A builder can't fix GitHub, so don't spend rounds on it.
@@ -622,6 +685,8 @@ class Engine:
                 return
             pr = self._land(job, head)
             if not pr:
+                if self._take_up(job):
+                    return
                 continue  # main moved while CI ran; what was tested isn't what would land
             if pr["state"] != "MERGED":
                 raise FactoryError(f"GitHub accepted the merge, but PR #{job['pr']} is {pr['state'].lower()}.")
@@ -630,29 +695,37 @@ class Engine:
         self._ask_human(job, [f"{self.git.upstream} moved three times while CI ran. Approve again to retry the merge."])
 
     def _land(self, job: dict, head: str) -> dict | None:
-        """Merge once no deploy is running. None means main moved and the branch must sync again."""
+        """Merge once no deploy is running. None means main moved or the operator added to it."""
         with self._doing(job["id"], "merge"):
             while True:
                 if self.processes.stopping(job["id"]) or self.closing:
                     raise Stopped("Stopped by you.")
+                if self._queued(job["id"]):
+                    return None
                 with self._main_lock:
                     if not any(other["stage"] == "deploying" for other in self.store.jobs()):
                         self.git.fetch()
                         if not self.git.contains(self.git.upstream, "HEAD", cwd=job["worktree"]):
                             return None
                         self.store.update(job["id"], {"changed": self.git.changed(job["worktree"])[0]})
+                        with self._state:
+                            if self._queued(job["id"]):
+                                return None
+                            self._landing.add(job["id"])
                         self.github.merge(job["pr"], head)
                         return self.github.pr(job["pr"])
                 time.sleep(1)
 
     def _wait_for_ci(self, job: dict, head: str) -> list[dict]:
-        """The CI checks once they settle on ``head``, or as soon as one fails."""
+        """The CI checks once they settle on ``head``, or as soon as one fails. Empty when the operator added work."""
         rules = self.config["ci"]
         started, settled = time.monotonic(), 0
         with self._doing(job["id"], "CI"):
             while time.monotonic() - started < rules["timeout_minutes"] * 60:
                 if self.processes.stopping(job["id"]) or self.closing:
                     raise Stopped("Stopped by you.")
+                if self._queued(job["id"]):
+                    return []
                 if self.github.pr(job["pr"])["head"] == head:
                     checks = self.github.ci(job["pr"])
                     if any(check["bucket"] in ("fail", "cancel") for check in checks):
@@ -932,11 +1005,27 @@ class Engine:
         count = job["feedback"] + 1
         self.store.write(job_id, f"feedback-{count}.md", text.strip() + "\n")
         self.github.label(job["issue"], remove=("needs_human",))
-        self.store.advance(
-            job_id, "build", "Your feedback", feedback=count, round=job["round"] + 1, reviews={}, approved=None,
-            last_round=job["round"] + self.config["max_rounds"],
-            build_reason=f"The operator sent feedback. Read feedback-{count}.md in the job folder and do what it asks.")
+        self._extra_round(job, "Your feedback", f"The operator sent feedback. Read feedback-{count}.md in the job "
+                                                "folder and do what it asks.", feedback=count)
         self._want(job_id)
+
+    def follow_up(self, job_id: str, text: str) -> None:
+        """Add to the request of a job under way, without stopping what runs now."""
+        text = text.strip()
+        if not text:
+            raise FactoryError("Write what to add.")
+
+        def add(job):
+            if job["stage"] not in ACTIVE:
+                raise FactoryError(f"{job_id} is in {job['stage']}, so no agent is there to take a follow-up.")
+            name = f"followup-{len(job['follow_ups']) + 1}.md"
+            self.store.write(job_id, name, text + "\n")
+            job["follow_ups"].append({"file": name, "text": text[:300], "at": now(), "taken": None})
+
+        with self._state:
+            if job_id in self._landing:
+                raise FactoryError(f"{job_id} is being merged right now. Add this as new work instead.")
+            self.store.update(job_id, add)
 
     def answer(self, job_id: str, text: str) -> None:
         job = self._expect(job_id, "needs-info")
@@ -1041,6 +1130,20 @@ class Engine:
 
 def counted(number: int, thing: str) -> str:
     return f"{number} {thing}{'' if number == 1 else 's'}"
+
+
+def follow_up_text(told: list[str], new: list[str]) -> str:
+    """What the operator added to a job after it started, for the agent that runs next."""
+    if not told and not new:
+        return ""
+    lines = ["## Follow-ups from the operator", "", "The operator added these to the request after the job started. "
+             "Read each one in the job folder. They count as much as the issue, and win where they differ from it, "
+             "from intake.md or from spec.md. A later one wins over an earlier one.", ""]
+    lines += [*(f"- {name}" for name in told), *(f"- {name} (new)" for name in new)]
+    if new:
+        lines += ["", "Nobody has worked on the new ones yet, so take them into this task. If you already did the rest "
+                  "of it, keep that work, add what they ask, and report on all of it."]
+    return "\n".join(lines) + "\n\n"
 
 
 def read_surfaces(report: str, known) -> list[str]:

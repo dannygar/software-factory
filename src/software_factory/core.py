@@ -24,7 +24,7 @@ TRANSITIONS = {
     "build": {"gate", "needs-human", "rejected"},
     "gate": {"review", "build", "needs-human", "rejected"},
     "review": {"approve", "build", "needs-human", "rejected"},
-    "approve": {"merging", "needs-human", "rejected"},
+    "approve": {"merging", "build", "needs-human", "rejected"},
     "merging": {"deploy", "build", "needs-human", "rejected"},
     "needs-human": {"build", "merging", "deploy", "rejected"},
     "deploy": {"deploying", "done"},
@@ -39,8 +39,10 @@ RISKS = ("low", "medium", "high")
 # Fields that came later, so jobs saved before them still load.
 # kind: "change", or "breakdown" for a document that becomes other jobs. spec: the file it came from.
 # part: names the piece of that file. after: the job that has to merge first. parts: what a breakdown
-# proposes. steps: what the Spec stop has finished.
-ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {}}
+# proposes. steps: what the Spec stop has finished. follow_ups: what the operator added while it ran, and
+# which agent has taken each.
+ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
+         "follow_ups": []}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.

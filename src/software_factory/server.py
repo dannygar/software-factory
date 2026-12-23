@@ -28,6 +28,7 @@ ACTIONS = {
     "accept-breakdown": ("accept_breakdown", {"job_id": str}),
     "approve": ("approve", {"job_id": str, "head": str}),
     "feedback": ("feedback", {"job_id": str, "text": str}),
+    "follow-up": ("follow_up", {"job_id": str, "text": str}),
     "answer": ("answer", {"job_id": str, "text": str}),
     "retry": ("retry", {"job_id": str}),
     "stop": ("stop", {"job_id": str}),

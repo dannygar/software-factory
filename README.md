@@ -160,6 +160,7 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | Open the dashboard | `factory serve` |
 | See what needs you | The top of the dashboard, or `factory status` |
 | Answer a question, approve, or ask for changes | Open the job in the dashboard |
+| Add something to a job that is already running | **Follow-ups** in the job's details |
 | Choose AI models for each stop | **Models** in the dashboard |
 | Stop it | `factory stop`. Jobs keep their progress |
 | Upgrade it | `factory stop` in each project where it's running, then `uv tool upgrade software-factory` |
@@ -172,6 +173,9 @@ The dashboard shows one line for each job. Choose a job to open its details:
 
 - **What it needs from you:** answer a question, approve, send it back, try again or deploy. While a job is running, you
   can stop it here.
+- **Follow-ups:** add to the request while the job runs, without stopping it. The agent at Intake, Spec or Build finishes
+  its current turn, then carries on with your follow-up in the same session. At a later stop, the builder gets it in a
+  new round, and nothing merges before that. Each follow-up shows which agent picked it up.
 - **Flow:** one diagram for each round, newest first. Each caption says how the round ended. Choose a box to see what ran
   there: when, on which model, for how many credits, with its report, its log and the instructions the agent got. The log
   of a running agent updates by itself.
@@ -187,7 +191,7 @@ The dashboard shows one line for each job. Choose a job to open its details:
 | Dotted outline | Finished without a deploy |
 | Faint | Not part of this round |
 
-Intake and Spec run once, so later rounds start at Build. Rarer paths, such as a blocked builder or your feedback,
+Intake and Spec run once, so later rounds start at Build. Rarer paths, such as a blocked builder or your follow-up,
 appear only when a round takes them.
 
 ### Good to know

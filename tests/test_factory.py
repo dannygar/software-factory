@@ -281,6 +281,119 @@ class TestPipeline:
         assert settle(engine, job_id)["stage"] == "deploy"
 
 
+class TestFollowUps:
+    @pytest.fixture
+    def during(self, engine, world, monkeypatch):
+        """Send a follow-up once, while the named agent runs."""
+        def arrange(role, text="Also sort it."):
+            agent, sent = world._agent, []
+
+            def run(**call):
+                if call["role"] == role and not sent:
+                    sent.append(role)
+                    engine.follow_up(call["job_id"], text)
+                return agent(**call)
+            monkeypatch.setattr(world, "_agent", run)
+        return arrange
+
+    def runs(self, job, role):
+        return [run for run in job["agents"] if run["role"] == role]
+
+    @pytest.mark.parametrize("role, number", [("intake", 0), ("spec", 0), ("builder", 1)])
+    def test_the_running_agent_carries_on_with_it_in_the_same_session_and_round(self, engine, during, role, number):
+        during(role)
+        job = run(engine, 101)
+        first, second = self.runs(job, role)
+        assert first["session"] == second["session"]
+        assert job["follow_ups"][0]["taken"] == {"role": role, "round": number}
+        assert job["stage"] == "deploy" and job["round"] == 1
+
+    def test_the_agent_is_told_and_so_is_everyone_after_it(self, engine, during):
+        during("builder", "Also sort it.")
+        job = run(engine, 101)
+
+        def read(name):
+            return engine.store.read_file(job["id"], f"prompts/{name}.md")
+        assert engine.store.read_file(job["id"], "followup-1.md") == "Also sort it.\n"
+        assert "followup-1.md" not in read("builder-r1-1")
+        assert "followup-1.md (new)" in read("builder-r1-2")
+        for judge in ("reviewer-code-r1", "approver-r1"):
+            assert "followup-1.md" in read(judge) and "(new)" not in read(judge)
+
+    @pytest.mark.parametrize("role", ["reviewer-code", "approver"])
+    def test_during_a_judgment_the_builder_gets_it_in_a_new_round(self, engine, world, during, role):
+        during(role)
+        job = run(engine, 101)
+        assert job["follow_ups"][0]["taken"] == {"role": "builder", "round": 2}
+        assert [step["note"] for step in job["history"] if step["stage"] == "build"] == ["", "Your follow-up"]
+        assert job["stage"] == "deploy" and job["last_round"] == 1 + CONFIG["max_rounds"]
+        assert "(new)" not in engine.store.read_file(job["id"], "prompts/reviewer-code-r1.md")
+        assert len(names(world, "merge")) == 1
+
+    def test_during_ci_it_holds_up_the_merge(self, engine, world, monkeypatch):
+        ci, sent = world.ci, []
+
+        def add(number):
+            if not sent:
+                sent.append(number)
+                engine.follow_up(world.prs[number]["job"], "Also sort it.")
+            return ci(number)
+        monkeypatch.setattr(world, "ci", add)
+        job = run(engine, 101)
+        assert job["round"] == 2 and job["stage"] == "deploy"
+        assert names(world, "merge") == [("merge", 301, job["head"])]
+
+    def test_it_is_refused_once_the_merge_has_begun_or_nobody_is_working(self, engine, world, monkeypatch):
+        merge, refused = world.merge, []
+
+        def late(number, head):
+            with pytest.raises(FactoryError, match="being merged") as error:
+                engine.follow_up(world.prs[number]["job"], "Too late.")
+            refused.append(error)
+            merge(number, head)
+        monkeypatch.setattr(world, "merge", late)
+        job = run(engine, 101)
+        assert refused and job["stage"] == "deploy" and not job["follow_ups"]
+        with pytest.raises(FactoryError, match="no agent"):
+            engine.follow_up(job["id"], "Too late.")
+        with pytest.raises(FactoryError, match="Write what"):
+            engine.follow_up(job["id"], " ")
+
+    def test_it_goes_first_when_the_job_was_about_to_ask_a_person(self, engine, world, monkeypatch):
+        ready, sent = world.ready, []
+
+        def add(number):  # the job is already on its way to needs-human
+            ready(number)
+            if not sent:
+                sent.append(number)
+                engine.follow_up(world.prs[number]["job"], "Also sort it.")
+        monkeypatch.setattr(world, "ready", add)
+        job = run(engine, 103)
+        assert job["stage"] == "needs-human" and job["round"] == 2
+        assert job["follow_ups"][0]["taken"] == {"role": "builder", "round": 2}
+
+    def test_it_survives_a_stop_until_an_agent_has_finished_with_it(self, engine, world):
+        world.delay = 5
+        job_id = engine.run_issue(101, "ask")
+        engine._start_ready_jobs()
+        engine.follow_up(job_id, "Also sort it.")
+        engine.stop(job_id)
+        assert settle(engine, job_id)["follow_ups"][0]["taken"] is None
+        world.delay = 0
+        engine.retry(job_id)
+        assert settle(engine, job_id)["follow_ups"][0]["taken"] == {"role": "intake", "round": 0}
+
+    def test_it_gets_a_round_when_the_budget_is_used_up(self, engine, world, monkeypatch):
+        def fail(*, job_id, log, **_):
+            if log.parent.name == f"round-{CONFIG['max_rounds']}":
+                engine.follow_up(job_id, "Skip the slow part.")
+            ok = log.parent.name == f"round-{CONFIG['max_rounds'] + 1}"
+            return [{"name": "x", "ok": ok, "seconds": 0, "tail": "no"}]
+        monkeypatch.setattr(world, "_checks", fail)
+        job = run(engine, 101)
+        assert job["stage"] == "deploy" and job["round"] == CONFIG["max_rounds"] + 1
+
+
 class TestDeploy:
     def test_the_choice_made_during_ci_wins(self, engine, world, monkeypatch):
         ci = world.ci
