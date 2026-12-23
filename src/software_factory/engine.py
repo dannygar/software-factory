@@ -12,6 +12,7 @@ from pathlib import Path
 from . import deploy as deploying
 from . import specs
 from .core import ACTIVE, FINISHED, RISKS, TRANSITIONS, FactoryError, Models, Stopped, Store, human_reasons, now, route
+from .phases import phases
 from .project import deploy_choice
 
 SHIPPED = ("deploy", "deploy-failed")
@@ -1244,6 +1245,7 @@ class Engine:
             job["live"] = self.live(job["id"]) or job["stage"] == "deploying"
             job["activity"] = dict(self.activity.get(job["id"], {}))
             job["files"] = self.store.files(job["id"])
+            job["phases"] = phases(job, [file["name"] for file in job["files"]], job["live"])
             job["wanted"] = self.running or job["id"] in self._wanted
             targets = deploying.plan(self.config, job["deploy"].pop("files"))["targets"]
             job["deploy"]["environments"] = [env for env, names in targets.items() if names]

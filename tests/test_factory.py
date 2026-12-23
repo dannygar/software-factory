@@ -543,6 +543,71 @@ class TestFollowUps:
         assert job["stage"] == "deploy" and job["round"] == CONFIG["max_rounds"] + 1
 
 
+class TestPhases:
+    @staticmethod
+    def told(engine, job_id):
+        return {phase["key"]: phase for phase in next(
+            job for job in engine.snapshot()["jobs"] if job["id"] == job_id)["phases"]}
+
+    @staticmethod
+    def states(found):
+        return [phase["state"] for phase in found.values()]
+
+    def test_each_round_has_its_reports_and_no_file_is_lost(self, engine):
+        job = run(engine, 102)
+        found = self.told(engine, job["id"])
+        assert list(found) == ["research", "plan", "implementation", "review", "follow-up"]
+        assert self.states(found) == ["done", "done", "done", "done", "needs-you"]
+        built, reviewed = found["implementation"], found["review"]
+        assert [group["round"] for group in built["groups"]] == [3, 2, 1] and built["rounds"] == 3
+        ends = [group["end"] for group in built["groups"]]
+        assert ends == ["", "Reviewers asked for changes: ux", "The tests failed"]
+        assert [group["round"] for group in reviewed["groups"]] == [3, 2] and reviewed["rounds"] == 2
+        assert built["groups"][2]["reports"] == ["round-1/build.md", "round-1/checks.md"]
+        assert reviewed["groups"][0]["reports"][-1] == "round-3/decision.md"
+        assert "No separate research" in found["research"]["note"]
+        groups = [group for phase in found.values() for group in phase["groups"]]
+        shown = sorted(name for group in groups for name in group["reports"] + group["files"])
+        assert shown == sorted({file["name"] for file in engine.store.files(job["id"])} - {"build.md", "decision.md"})
+        assert sorted(index for group in groups for index in group["runs"]) == list(range(len(job["agents"])))
+
+    def test_the_phase_that_waits_for_a_person_says_so(self, world, tmp_path, monkeypatch):
+        story = world._story
+        monkeypatch.setattr(world, "_story", lambda role, *rest: "VERDICT: BLOCKED\n\n## Question\nWhich one?"
+                            if role == "critic" else story(role, *rest))
+        engine = Engine({**world.config, "hve": {"rpi": True, "folder": ""}}, Store(tmp_path / "jobs"),
+                        briefs=load_briefs(None), processes=world.processes, git=world, github=world, agents=world,
+                        checks=world, deployer=world, worktree_root=tmp_path / "wt", skills=demo_skills())
+        asked = self.told(engine, run(engine, 101)["id"])
+        assert self.states(asked) == ["done", "needs-you", "waiting", "waiting", "waiting"]
+        assert not asked["research"]["note"] and asked["plan"]["groups"][0]["reports"] == ["spec.md", "critique.md"]
+
+    def test_going_back_and_skipping_are_told_apart(self, engine, world):
+        job = run(engine, 103)
+        assert self.states(self.told(engine, job["id"])) == ["done", "done", "done", "needs-you", "waiting"]
+        engine.store.advance(job["id"], "build", "Your feedback", round=2)
+        assert self.states(self.told(engine, job["id"]))[2:] == ["waiting", "sent-back", "waiting"]
+        engine.store.advance(job["id"], "deploy")  # merged by hand during the build
+        found = self.told(engine, job["id"])
+        assert "merged on GitHub" in found["implementation"]["note"]
+        assert self.states(self.told(engine, run(engine, 105)["id"])) == ["dropped", *["skipped"] * 4]
+
+    def test_breakdowns_and_jobs_of_an_older_version_have_phases(self, engine):
+        [plan] = engine.add_spec(PRD, "ask")
+        settle_planned(engine, plan)
+        found = self.told(engine, plan)
+        assert list(found) == ["research", "plan", "follow-up"] and found["plan"]["state"] == "needs-you"
+        assert found["plan"]["groups"][0]["reports"] == ["breakdown.md"]
+        job = run(engine, 101)
+        folder = engine.store.folder(job["id"])
+        (folder / "round-1" / "decision.md").unlink()  # it came later
+        saved = json.loads((folder / "job.json").read_text(encoding="utf-8"))
+        for key in ("notices", "left_out", "suggestions", "steps", "follow_ups"):
+            del saved[key]
+        (folder / "job.json").write_text(json.dumps(saved), encoding="utf-8")
+        assert "decision.md" in self.told(engine, job["id"])["review"]["groups"][0]["reports"]
+
+
 class TestDeploy:
     def test_the_choice_made_during_ci_wins(self, engine, world, monkeypatch):
         ci = world.ci
