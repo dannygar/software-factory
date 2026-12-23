@@ -540,6 +540,7 @@ class Engine:
                              f"folder. {self._base_rules(job)}", judge=True).text
         decision = field(report, "DECISION", ("APPROVE", "ESCALATE"))
         self.store.write(job["id"], "decision.md", report)
+        self.store.write(job["id"], f"round-{job['round']}/decision.md", report)
         reasons = self._human_reasons(job)
         if decision == "ESCALATE":
             reasons.insert(0, section(report, "Question") or "The approver wants you to decide. Read decision.md.")
