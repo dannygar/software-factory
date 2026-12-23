@@ -142,7 +142,10 @@ With a `uv.lock`, `uv run pytest` does this by itself.
 
 - `rpi: true` makes the Spec, Build and code review stops work by HVE Core's Research, Plan, Implement, Review skills.
   Install them with `copilot plugin marketplace add microsoft/hve-core`, then
-  `copilot plugin install hve-core@hve-core`. `factory doctor` shows which version it found.
+  `copilot plugin install hve-core@hve-core`. For a fixed version, add `microsoft/hve-core#v4.0.0`, or
+  `microsoft/hve-core#release/stable` for its releases.
+- `factory doctor` shows the version, the layout and the folder it uses, and fails when a file is missing. With several
+  copies installed, a complete one from a marketplace wins. Each job's details name the version it worked by.
 - `folder` names a copy of HVE Core to use instead of the installed plugin, absolute or from the repository root. A
   person always merges changes to one in the repository.
 - The factory reads the skills when it starts, so restart it after you update HVE Core.

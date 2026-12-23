@@ -727,7 +727,7 @@ function drawSheet() {
   const isLog = file => file.name.startsWith('logs/');
   const files = job.files.filter(file => !file.name.startsWith('prompts/')).sort((a, b) => isLog(a) - isLog(b));
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, job.follow_ups, openStep && Object.keys(job.activity), files.map(file => file.name)]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, job.follow_ups, job.hve, openStep && Object.keys(job.activity), files.map(file => file.name)]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
@@ -742,7 +742,7 @@ function drawSheet() {
     h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`)),
       h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
     h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), results), actions(job), followUps(job), job.kind === 'breakdown' ? null : flow(job),
-      reader,
+      reader, job.hve.length ? h('p', {class:'meta'}, `RPI by HVE Core ${job.hve.join(', then ')}.`) : null,
       job.agents.length ? h('table', {}, h('caption', {hidden:true}, 'Agent runs'), h('thead', {}, h('tr', {}, h('th', {}, 'Agent'), h('th', {}, 'Model'), h('th', {class:'num'}, 'Round'), h('th', {class:'num'}, 'Time'), h('th', {class:'num'}, 'Credits'))),
         h('tbody', {}, job.agents.map(run => h('tr', {}, h('td', {}, run.role), h('td', {}, run.model), h('td', {class:'num'}, String(run.round || '')), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.credits.toFixed(1)))))) : null));
   for (const [id, draft] of drafts) if (draft && $(id)) { $(id).value = draft; if (held === id) $(id).focus(); }

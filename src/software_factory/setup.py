@@ -81,8 +81,9 @@ def init(root: Path) -> list[str]:
         raise FactoryError("The factory works through GitHub issues, and this repository's origin isn't on GitHub.")
     base = git_output(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/") or "main"
     checks, setup = detect(root)
+    trouble = hve.problem()
     config = {"base_branch": base, "merge": {"auto": False}, **({"setup": setup} if setup else {}), "checks": checks,
-              **({"hve": {"rpi": True}} if hve.find() else {}),
+              **({"hve": {"rpi": True}} if hve.find() and not trouble else {}),
               "human_required": {"paths": SENSITIVE}, "deploy": {"environments": [], "targets": []}}
     files = {
         "factory/config.json": json.dumps(config, indent=2) + "\n",
@@ -109,4 +110,7 @@ def init(root: Path) -> list[str]:
     if fresh and "hve" in config:
         done.append("\nHVE Core is installed, so jobs use its RPI skills. Whoever runs the factory here needs it "
                     "too. To do without, set hve.rpi to false in factory/config.json.")
+    elif fresh and trouble:
+        done.append(f"\n{trouble}, so jobs won't use its RPI skills. Update it and the factory, then set hve.rpi to "
+                    "true in factory/config.json.")
     return done

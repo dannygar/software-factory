@@ -7,6 +7,7 @@ import copy
 import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1048,23 +1049,95 @@ class TestRpi:
         run(engine, 101)
         assert seen == ["The demo's stand-in for rpi-review.\n"]
 
-    def test_the_installed_skills_are_found_or_the_way_out_is_named(self, tmp_path, monkeypatch):
+    SEPARATE, SINGLE = ".github/plugins/base", "plugins/base"
+
+    def publish(self, plugin, base, single, version="1.0.0", without=""):
+        """HVE Core as it's published. ``base`` is empty for the plugin that is only the base."""
+        skills = plugin / base / "skills" / "rpi"
+        if single:
+            files = {"SKILL.md", "references/orchestration.md",
+                     *(name for _, own in hve.PHASES.values() for name in own)}
+        else:
+            # The coordinator has the single skill's name, and must not be taken for it.
+            files = {"rpi/SKILL.md", "rpi-plan/references/more.md",
+                     *(f"{name}/SKILL.md" for name in hve.ROLES.values())}
+        for file in files - {without}:
+            (skills / file).parent.mkdir(parents=True, exist_ok=True)
+            (skills / file).write_text(file)
+        (plugin / "plugin.json").write_text(json.dumps({"name": plugin.name, "version": version}))
+        return skills
+
+    @pytest.fixture
+    def plugins(self, tmp_path, monkeypatch):
         monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+        return tmp_path / "installed-plugins"
+
+    @pytest.mark.parametrize(("base", "name", "single"), [
+        (SEPARATE, "hve-core", False), ("", "hve-base", False), (SINGLE, "hve-core", True), ("", "hve-base", True)])
+    def test_each_published_layout_gives_every_role_its_files(self, plugins, tmp_path, base, name, single):
+        skills = self.publish(plugins / "hve-core" / name, base, single, "3.2.2")
+        config = complete({"hve": {"rpi": True}})
+        found = hve.load(config, tmp_path)
+        assert hve.find() == hve.Source(skills, single) and hve.describe(config, tmp_path).startswith("3.2.2, ")
+        if single:
+            assert {role: tuple(skill.files)[1:] for role, skill in found.items()} == {
+                role: files for role, (_, files) in hve.PHASES.items()}
+            assert found["critic"].files["SKILL.md"] == "SKILL.md"
+        else:
+            assert found["spec"].files == {name: f"rpi-plan/{name}" for name in ("SKILL.md", "references/more.md")}
+        assert hve.load(complete({}), tmp_path) == {} and hve.describe(complete({}), tmp_path) == ""
+
+    @pytest.mark.parametrize(("base", "single", "without"), [
+        (SEPARATE, False, "rpi-review/SKILL.md"), (SINGLE, True, "references/plan-critique.md")])
+    def test_a_missing_file_is_named(self, plugins, tmp_path, base, single, without):
+        skills = self.publish(plugins / "hve-core" / "hve-core", base, single, "9.8.7", without=without)
+        with pytest.raises(FactoryError, match="hve.rpi to false") as error:
+            hve.load(complete({"hve": {"rpi": True}}), tmp_path)
+        assert all(part in str(error.value) for part in (without, "9.8.7", str(skills)))
+
+    def test_no_skills_and_unknown_ones_are_told_apart(self, plugins, tmp_path):
         config = complete({"hve": {"rpi": True}})
         with pytest.raises(FactoryError, match="copilot plugin install.*set hve.rpi to false"):
             hve.load(config, tmp_path)
-        skills = tmp_path / "installed-plugins" / "hve-core" / "hve-core" / ".github" / "skills" / "rpi"
-        for name in hve.ROLES.values():
-            (skills / name / "references").mkdir(parents=True)
-            (skills / name / "SKILL.md").write_text(name)
-            (skills / name / "references" / "more.md").write_text("more")
-        found = hve.load(config, tmp_path)
-        assert found["spec"].files == {"SKILL.md": "rpi-plan", "references/more.md": "more"}
-        assert "Your phase is Plan" in found["spec"].notes
-        (skills / "rpi-review" / "SKILL.md").unlink()
-        with pytest.raises(FactoryError, match="rpi-review"):
+        self.publish(plugins / "hve-core" / "hve-core", "somewhere/new", True, "5.0.0")
+        with pytest.raises(FactoryError, match="5.0.0.*doesn't look.*uv tool upgrade"):
             hve.load(config, tmp_path)
-        assert hve.load(complete({}), tmp_path) == {}
+
+    def test_the_best_of_several_plugins_is_used(self, plugins):
+        self.publish(plugins / "a" / "hve-core", self.SEPARATE, False, without="rpi-plan/SKILL.md")
+        left_over = self.publish(plugins / "_direct" / "hve-core", self.SINGLE, True)
+        assert hve.find().folder == left_over
+        installed = self.publish(plugins / "z" / "hve-core", self.SEPARATE, False)
+        assert hve.find().folder == installed
+
+    @pytest.mark.parametrize("role", hve.ROLES)
+    def test_the_single_skill_comes_with_the_role_s_phase(self, role):
+        phase = hve.PHASES[role][0]
+        assert f"`phase={phase} subagents=none`" in hve.notes(role, single=True)
+        assert "subagents=none" not in hve.notes(role)
+
+    def test_a_job_keeps_every_version_it_worked_by(self, engine, world):
+        engine.hve = "4.0.0, one skill for each phase"
+        job = run(engine, 101)
+        assert job["hve"] == ["4.0.0, one skill for each phase"]
+        engine.hve = "5.0.0, a single skill"
+        engine._agent(job, "reviewer-code", "Look again.", judge=True)
+        assert engine.store.get(job["id"])["hve"] == ["4.0.0, one skill for each phase", "5.0.0, a single skill"]
+
+    @pytest.mark.skipif("FACTORY_HVE_COPIES" not in os.environ, reason="needs real copies of HVE Core")
+    def test_what_hve_core_really_publishes_can_be_loaded(self, tmp_path):
+        copies = sorted(path for path in Path(os.environ.get("FACTORY_HVE_COPIES", "")).iterdir() if path.is_dir())
+        assert copies
+        for copy_ in copies:
+            config = complete({"hve": {"rpi": True, "folder": str(copy_)}})
+            hve.load(config, tmp_path)
+            source = hve.find(str(copy_))
+            if source.single:
+                # The skill's own table says what each phase reads. A file that we don't hand over would be missed.
+                text = (source.folder / "SKILL.md").read_text(encoding="utf-8")
+                for phase, files in hve.PHASES.values():
+                    row = next(line for line in text.splitlines() if line.startswith("|") and f"`{phase}`" in line)
+                    assert set(re.findall(r"\]\(([^)]+)\)", row)) == set(files), f"{copy_.name}: {phase}"
 
 
 class TestInit:
@@ -1094,6 +1167,15 @@ class TestInit:
         path = repo / "factory" / "config.json"
         path.write_text(json.dumps({"hve": {"folder": str(repo / "tools" / "hve")}}))
         assert Project.load(repo).config["hve"]["folder"] == "tools/hve"
+
+    def test_rpi_is_turned_on_only_with_skills_that_work(self, repo, monkeypatch):
+        for trouble, on in (("HVE Core 5.0.0 lacks x", False), ("", True)):
+            monkeypatch.setattr(hve, "find", lambda *_: object())
+            monkeypatch.setattr(hve, "problem", lambda *_, trouble=trouble: trouble)
+            (repo / "factory" / "config.json").unlink(missing_ok=True)
+            said = "\n".join(init(repo))
+            assert ("hve" in json.loads((repo / "factory" / "config.json").read_text())) == on
+            assert ("lacks x" in said) != on
 
     def test_it_never_overwrites(self, repo):
         init(repo)

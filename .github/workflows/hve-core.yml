@@ -1,0 +1,33 @@
+name: HVE Core layouts
+
+# HVE Core has moved its RPI skills before. This loads what it publishes now, so a move shows up here first.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths: [src/software_factory/hve.py, .github/workflows/hve-core.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [v4.0.0, release/stable, main]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Fetch only the skills and the plugin files
+        env:
+          REF: ${{ matrix.ref }}
+        run: |
+          copy="$RUNNER_TEMP/hve/${REF//\//-}"
+          git clone --quiet --depth 1 --filter=blob:none --sparse --branch "$REF" https://github.com/microsoft/hve-core "$copy"
+          git -C "$copy" sparse-checkout set --no-cone '**/skills/rpi/**' '**/plugin.json'
+      - run: uv run --group dev pytest -q -k really_publishes
+        env:
+          FACTORY_HVE_COPIES: ${{ runner.temp }}/hve

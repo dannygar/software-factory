@@ -51,7 +51,7 @@ def build(found: Project) -> Engine:
         github=GitHub(processes, config, found.root), agents=agents,
         checks=Checks(processes, config, agents.sealed_env, found.root, found.main),
         deployer=Deployer(processes, config, git, found.worktrees, found.root, found.main),
-        worktree_root=found.worktrees, skills=hve.load(config, found.root))
+        worktree_root=found.worktrees, skills=hve.load(config, found.root), hve=hve.describe(config, found.root))
 
 
 def build_demo() -> tuple[Engine, Path]:
@@ -60,7 +60,7 @@ def build_demo() -> tuple[Engine, Path]:
     world = DemoWorld(config, delay=2.5)
     engine = Engine(config, Store(root), briefs=load_briefs(None), processes=world.processes, git=world, github=world,
                     agents=world, checks=world, deployer=world, worktree_root=root / "worktrees",
-                    skills=demo_skills(), demo=True)
+                    skills=demo_skills(), hve="demo stand-in", demo=True)
     engine.poll_seconds = 3.0
     return engine, root
 
@@ -262,8 +262,8 @@ def doctor(_args) -> int:
 
     def rpi():
         hve.load(config, found.root)
-        where = hve.find(config["hve"]["folder"], found.root)
-        return f"{hve.version(where)}, {where}"
+        source = hve.find(config["hve"]["folder"], found.root)
+        return f"{source}, {source.folder}"
 
     def models():
         used = {setting["model"] for setting in Models(config, found.state / "models.json").settings()}
@@ -310,7 +310,9 @@ def doctor(_args) -> int:
             if not any(matches(name, [pattern]) for name in tracked)]
     if idle:
         print(f"note  No file matches these guarded paths yet: {', '.join(idle)}. Check them for typos.")
-    if not config["hve"]["rpi"] and hve.find():
+    if not config["hve"]["rpi"] and hve.problem():
+        print(f"note  {hve.problem()}, so hve.rpi can't be turned on.")
+    elif not config["hve"]["rpi"] and hve.find():
         print("note  HVE Core is installed. Set hve.rpi to true to plan, build and review with its RPI skills.")
     if not config["checks"]:
         print("todo  There are no checks. Add your lint and test commands.")

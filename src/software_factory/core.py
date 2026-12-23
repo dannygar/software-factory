@@ -40,9 +40,9 @@ RISKS = ("low", "medium", "high")
 # kind: "change", or "breakdown" for a document that becomes other jobs. spec: the file it came from.
 # part: names the piece of that file. after: the job that has to merge first. parts: what a breakdown
 # proposes. steps: what the Spec stop has finished. follow_ups: what the operator added while it ran, and
-# which agent has taken each.
+# which agent has taken each. hve: each HVE Core that its agents worked by, oldest first.
 ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
-         "follow_ups": []}
+         "follow_ups": [], "hve": []}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
