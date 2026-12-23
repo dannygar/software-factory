@@ -431,8 +431,9 @@ class Engine:
         if job["round"] >= job["last_round"]:
             self._ask_human(job, [f"It used all its rounds. {reason}"])
         else:
-            self.store.advance(job["id"], "build", round=job["round"] + 1, build_reason=reason, approved=None,
-                               reviews={})
+            # The note is what the dashboard shows for the round this ends.
+            self.store.advance(job["id"], "build", reason.split(". ")[0], round=job["round"] + 1, build_reason=reason,
+                               approved=None, reviews={})
 
     def _approve(self, job: dict) -> None:
         report = self._agent(job, "approver",

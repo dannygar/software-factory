@@ -41,9 +41,9 @@ main{padding:0 clamp(1rem,3vw,2.5rem) 4rem}
 .stations{position:sticky;top:0;z-index:2;background:var(--bg);padding:.6rem 1rem;border-bottom:1px solid var(--line);color:var(--soft);font-size:.875rem}
 .track{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
 .stations .track span{text-align:center}
-section{margin-top:2rem}
-section>h2{font-size:1.125rem;font-weight:650;margin:0 1rem .5rem}
-section>h2 span{color:var(--soft);font-weight:400}
+main>section{margin-top:2rem}
+main>section>h2{font-size:1.125rem;font-weight:650;margin:0 1rem .5rem}
+main>section>h2 span{color:var(--soft);font-weight:400}
 
 .job{width:100%;text-align:left;border:0;background:none;padding:.9rem 1rem;border-radius:.5rem;cursor:pointer;align-items:center}
 .job:hover{background:var(--surface)}
@@ -69,6 +69,32 @@ section>h2 span{color:var(--soft);font-weight:400}
 .stop em{font-style:normal;padding:.2rem .15rem 0;line-height:1.25}
 @keyframes pulse{50%{box-shadow:0 0 0 .4rem color-mix(in srgb,var(--amber) 25%,transparent)}}
 @media (prefers-reduced-motion:reduce){.stop.now i{animation:none;box-shadow:0 0 0 .25rem color-mix(in srgb,var(--amber) 30%,transparent)}}
+
+.rounds{display:grid;gap:1.25rem}
+.rounds h3{font-size:1.0625rem}
+.round{margin:0;overflow-x:auto}
+.round figcaption{position:sticky;left:0;color:var(--soft);margin-bottom:.35rem}
+.round figcaption b{color:var(--text)}
+.flow{display:block;width:100%;min-width:46rem;height:auto;font-size:14px}
+.flow .edge{fill:none;stroke:var(--line);stroke-width:1.5}
+.flow .edge.dashed{stroke-dasharray:4 4}
+.flow .edge.taken{stroke:var(--text);stroke-width:2.25}
+.flow .edge.back{stroke:var(--bad)}
+.flow .tip{fill:var(--line)} .flow .tip.taken{fill:var(--text)} .flow .tip.back{fill:var(--bad)}
+.flow text{fill:var(--soft);text-anchor:middle;dominant-baseline:central}
+.flow .label{font-size:12.5px;stroke:var(--surface);stroke-width:7px;stroke-linejoin:round;paint-order:stroke}
+.flow .label.taken{fill:var(--text)} .flow .label.back{fill:var(--bad)}
+.flow .box{fill:var(--surface);stroke:var(--line);stroke-width:1.5}
+.flow .done .box{fill:var(--raised);stroke:var(--soft)} .flow .done text{fill:var(--text)}
+.flow .now .box{fill:var(--amber);stroke:var(--amber);animation:glow 1.8s ease-in-out infinite} .flow .now text{fill:#171408;font-weight:650}
+.flow .hold .box{stroke:var(--amber);stroke-width:2.5} .flow .hold text{fill:var(--text);font-weight:650}
+.flow .bad .box{stroke:var(--bad);stroke-width:2.5} .flow .bad text{fill:var(--text)}
+.flow .live .box{stroke:var(--good);stroke-width:2.5} .flow .live text{fill:var(--text)}
+.flow .skip .box{stroke-dasharray:2 4;stroke:var(--soft)}
+.flow .badge{fill:var(--soft)} .flow .bad .badge{fill:var(--bad)} .flow .live .badge{fill:var(--good)}
+.flow .node .mark{fill:var(--bg);font-size:11px;font-weight:700}
+@keyframes glow{50%{stroke:color-mix(in srgb,var(--amber) 35%,transparent);stroke-width:9}}
+@media (prefers-reduced-motion:reduce){.flow .now .box{animation:none;stroke:var(--text);stroke-width:2.5}}
 
 .queue{list-style:none;margin:0;padding:0}
 .queue li{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center;padding:.6rem 1rem}
@@ -298,6 +324,112 @@ function stageText(job) {
   if (needsYou(job)) return 'Waiting for you';
   return `${stations()[lastStation(job)]}${idle(job) ? job.wanted ? ', waiting for a free slot' : ', paused' : ''}`;
 }
+// The flow, drawn once for each round. Nodes: label, left, middle, width.
+const NODES = {issue:['GitHub issue',4,104,100], intake:['Intake',134,104,62], spec:['Spec',226,62,54], build:['Build',318,62,56], tests:['Tests',448,34,56],
+  review:['Review',540,66,66], decision:['Decision',634,66,76], merge:['Merge',762,100,60], deploy:['Deploy',850,100,64], you:['You',664,165,48]};
+const NODE_OF = {intake:'intake','needs-info':'you',spec:'spec',build:'build',gate:'tests',review:'review',approve:'decision',merging:'merge','needs-human':'you',deploy:'deploy',deploying:'deploy','deploy-failed':'deploy',done:'deploy'};
+// Path, then label with its position.
+const EDGES = {
+  'issue-intake':['M104 104H128'],
+  'intake-spec':['M184 87C200 70 204 62 220 62'],
+  'spec-build':['M280 62H312'],
+  'build-tests':['M358 45C378 24 400 20 442 27'],
+  'tests-build':['M448 43L380 62','failed',413,54],
+  'tests-review':['M504 34C526 34 534 38 545 45'],
+  'review-build':['M546 83C520 112 400 112 370 84','changes needed',458,105],
+  'review-decision':['M606 66H628'],
+  'decision-merge':['M710 66C746 66 758 70 771 79'],
+  'merge-deploy':['M822 100H844'],
+  'intake-you':['M180 121C200 158 220 165 260 165H658','has a question',420,165,'dashed'],
+  'decision-you':['M675 83L686 142','needs a person',681,116,'dashed'],
+  'you-merge':['M712 165C756 165 780 150 789 123','approve',757,155,'dashed'],
+};
+// Real, but rarer: drawn only when a round took them, so the usual path stays easy to read.
+const DETOURS = {
+  'build-you':['M340 79C340 140 420 146 658 157','blocked',450,142,'dashed'],
+  'tests-you':['M484 51C490 130 580 146 658 157','no rounds left',524,128,'dashed'],
+  'review-you':['M573 83C576 130 610 146 658 157','no rounds left',586,126,'dashed'],
+  'merge-you':['M808 117C808 186 750 194 718 175','needs a person',790,177,'dashed'],
+  'merge-build':['M792 83C792 0 760 0 700 0H420C360 0 346 10 346 39','sent back',600,0],
+  'you-intake':['M680 182C672 192 660 192 640 192H230C170 192 165 170 165 127','answered',420,192,'dashed'],
+  'you-build':['M692 182C688 212 670 212 640 212H400C326 212 330 150 330 85','your feedback',500,212,'dashed'],
+  'you-deploy':['M712 172C800 196 882 190 882 123','merged on GitHub',806,186,'dashed'],
+};
+const svg = (tag, props = {}, ...kids) => {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [key, value] of Object.entries(props)) node.setAttribute(key, value);
+  node.append(...kids.flat().filter(Boolean));
+  return node;
+};
+// Every return to Build starts a round. Intake and Spec belong to the first.
+function rounds(job) {
+  const found = [[]];
+  for (const step of job.history) {
+    if (step.stage === 'build' && found.at(-1).some(earlier => earlier.stage === 'build')) found.push([]);
+    found.at(-1).push(step);
+  }
+  return found;
+}
+const wentWrong = (from, to) => to === 'rejected' || (to === 'build' && ['gate','review','merging'].includes(from)) || (to === 'needs-human' && ['build','gate','review'].includes(from));
+function roundNow(job) {
+  if (job.error || job.stage === 'deploy-failed') return 'bad';
+  if (job.stage === 'done') return Object.values(job.deploy.results).some(result => result.status === 'ok') ? 'live' : 'skip';
+  return job.live ? 'now' : 'hold';
+}
+function roundText(job, steps, next) {
+  const last = steps.at(-1).stage, before = steps.at(-2)?.stage;
+  if (next) {
+    if (last === 'needs-human') return 'You sent it back to Build.';
+    return `${next.note || {gate:'The tests failed', review:'Reviewers asked for changes', merging:'It couldn’t merge'}[last]}. It went back to Build.`;
+  }
+  if (job.error) return `Stopped at ${stations()[lastStation(job)]}.`;
+  if (last === 'needs-human') return {build:'The builder is blocked and needs you.', gate:'The tests failed and no rounds are left. It needs you.', review:'Reviewers want changes and no rounds are left. It needs you.'}[before] || 'It needs your decision.';
+  if (last === 'needs-info') return 'It has a question for you.';
+  if (last === 'deploy') return 'Merged. Choose what happens next.';
+  if (last === 'deploy-failed') return 'The deploy failed.';
+  if (job.live && last in AT) return `${LINE[AT[last]]} is running.`;
+  return `${stageText(job).replace(/\.$/, '')}.`;
+}
+function drawRound(job, steps, next, number) {
+  const state = {}, taken = new Map(), path = [];
+  if (number === 1) { state.issue = 'done'; taken.set('issue-intake', ''); path.push('GitHub issue'); }
+  steps.forEach((step, index) => {
+    const node = NODE_OF[step.stage], after = steps[index + 1] || next;
+    if (!node) return;
+    if (path.at(-1) !== NODES[node][0]) path.push(NODES[node][0]);
+    if (!after) { state[node] = roundNow(job); return; }
+    const wrong = wentWrong(step.stage, after.stage), to = NODE_OF[after.stage];
+    state[node] = wrong ? 'bad' : 'done';
+    if (to && to !== node) taken.set(`${node}-${to}`, wrong ? 'back' : '');
+  });
+  if (next) path.push('back to Build');
+  const shown = {...EDGES, ...Object.fromEntries(Object.entries(DETOURS).filter(([key]) => taken.has(key)))};
+  const kind = key => taken.has(key) ? `taken ${taken.get(key)}` : '';
+  const order = Object.keys(shown).sort((a, b) => taken.has(a) - taken.has(b));
+  const top = taken.has('merge-build') ? -10 : 8;
+  const bottom = taken.has('you-build') ? 222 : ['you-intake','merge-you','you-deploy'].some(key => taken.has(key)) ? 204 : 186;
+  const text = roundText(job, steps, next);
+  const tip = name => svg('marker', {id:`tip-${number}-${name || 'idle'}`, viewBox:'0 0 10 10', refX:3, refY:5, markerWidth:9, markerHeight:9, markerUnits:'userSpaceOnUse', orient:'auto'}, svg('path', {d:'M0 0L10 5L0 10z', class:`tip ${name === 'back' ? 'taken back' : name}`}));
+  const tipOf = key => !taken.has(key) ? 'idle' : taken.get(key) || 'taken';
+  return h('figure', {class:'round'}, h('figcaption', {}, h('b', {}, `Round ${number}. `), text),
+    svg('svg', {class:'flow', viewBox:`0 ${top} 918 ${bottom - top}`, role:'img', 'aria-label':`Round ${number} path: ${path.join(', ')}`},
+      svg('defs', {}, ['', 'taken', 'back'].map(tip)),
+      order.map(key => svg('path', {d:shown[key][0], class:`edge ${shown[key][4] || ''} ${kind(key)}`, 'marker-end':`url(#tip-${number}-${tipOf(key)})`})),
+      order.filter(key => shown[key][1]).map(key => svg('text', {x:shown[key][2], y:shown[key][3], class:`label ${kind(key)}`}, shown[key][1])),
+      Object.entries(NODES).map(([key, [label, left, middle, width]]) => {
+        const mark = {done:'✓', live:'✓', bad:'!'}[state[key]];
+        return svg('g', {class:`node ${state[key] || ''}`},
+          svg('rect', {class:'box', x:left, y:middle - 17, width, height:34, rx:key === 'issue' ? 17 : 5}),
+          svg('text', {x:left + width / 2, y:middle}, label),
+          mark && svg('circle', {class:'badge', cx:left + width - 3, cy:middle - 16, r:7.5}),
+          mark && svg('text', {class:'mark', x:left + width - 3, y:middle - 16}, mark));
+      })));
+}
+function flow(job) {
+  const all = rounds(job);
+  return h('section', {class:'rounds', 'aria-labelledby':'flow-title'}, h('h3', {id:'flow-title'}, 'Flow'),
+    all.map((steps, index) => drawRound(job, steps, all[index + 1]?.[0], index + 1)).reverse());
+}
 function row(job) {
   const ask = needsYou(job) && headline(job);
   const spent = credits(job);
@@ -444,7 +576,7 @@ function drawSheet() {
   const isLog = file => file.name.startsWith('logs/');
   const files = job.files.filter(file => !file.name.startsWith('prompts/')).sort((a, b) => isLog(a) - isLog(b));
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, files.map(file => file.name)]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, files.map(file => file.name)]);
   if (key === sheetKey) {
     const current = files.find(file => file.name === openFile);
     if (current?.name.endsWith('.log') && (job.live) && $('doc').dataset.size !== String(current.size)) { $('doc').dataset.size = current.size; loadFile(job, openFile); }
@@ -458,7 +590,7 @@ function drawSheet() {
   $('sheet').replaceChildren(
     h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`)),
       h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
-    h('div', {class:'sheet-body'}, track(job), h('div', {}, facts.map(fact => h('p', {}, fact)), results), actions(job),
+    h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), results), actions(job), flow(job),
       files.length ? h('div', {class:'files'}, h('nav', {'aria-label':'Files this job wrote'}, files.map(file => h('button', {type:'button', 'data-name':file.name, onclick:() => loadFile(job, file.name)}, fileName(file.name)))), h('div', {class:'doc', id:'doc'})) : null,
       job.agents.length ? h('table', {}, h('caption', {hidden:true}, 'Agent runs'), h('thead', {}, h('tr', {}, h('th', {}, 'Agent'), h('th', {}, 'Model'), h('th', {class:'num'}, 'Round'), h('th', {class:'num'}, 'Time'), h('th', {class:'num'}, 'Credits'))),
         h('tbody', {}, job.agents.map(run => h('tr', {}, h('td', {}, run.role), h('td', {}, run.model), h('td', {class:'num'}, String(run.round || '')), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.credits.toFixed(1)))))) : null));

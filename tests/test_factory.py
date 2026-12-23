@@ -87,6 +87,8 @@ class TestPipeline:
         assert job["gates"] == {"1": "FAIL", "2": "PASS", "3": "PASS"}
         rounds = {(call["role"], call["round"]) for call in job["agents"]}
         assert ("reviewer-code", 1) not in rounds and ("reviewer-code", 2) in rounds
+        assert [step["note"] for step in job["history"] if step["stage"] == "build"] == [
+            "", "The tests failed", "Reviewers asked for changes: ux"]
 
     def test_running_out_of_rounds_asks_a_person(self, engine, world, monkeypatch):
         monkeypatch.setattr(world, "_checks", lambda **_: [{"name": "x", "ok": False, "seconds": 0, "tail": "no"}])
@@ -752,6 +754,14 @@ def test_children_end_when_the_factory_is_killed(tmp_path):
     before = marker.read_text()
     time.sleep(0.5)
     assert marker.read_text() == before
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_children_do_not_inherit_the_factorys_pythonhome(tmp_path, monkeypatch, explicit):
+    monkeypatch.setenv("PYTHONHOME", str(tmp_path / "another-python"))
+    result = Processes().run([sys.executable, "-c", "import re; print('started')"], tmp_path,
+                             env=dict(os.environ) if explicit else None)
+    assert (result.code, result.out.strip()) == (0, "started")
 
 
 class TestChecks:
