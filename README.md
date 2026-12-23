@@ -1,99 +1,237 @@
-# Software factory
+# Agentic Software Factory
 
-Turn GitHub issues into tested, reviewed and merged pull requests with GitHub Copilot agents, then deploy them. You
-watch and steer it from a dashboard on your own machine.
+Describe a change in a sentence. AI agents write the spec, build it, test it, review it and open the pull request. You
+decide what gets merged and deployed.
 
-Install it once, and use it in any number of projects. Each project keeps only its own settings.
+![The dashboard: four jobs waiting for a person, each shown as a line of stops from intake to production](docs/dashboard.png)
+
+- [What it is](#what-it-is)
+- [Install](#install)
+- [Start a new project](#start-a-new-project)
+- [Add it to an existing project](#add-it-to-an-existing-project)
+- [Use it every day](#use-it-every-day)
+- [Who decides](#who-decides)
+- [Safety and cost](#safety-and-cost)
+- [When something goes wrong](#when-something-goes-wrong)
+- [Work on the factory itself](#work-on-the-factory-itself)
+
+## What it is
+
+A coding assistant helps you while you write code. An agentic software factory takes a whole request and moves it along
+a production line, where each stop has one job and has to pass before the next one starts.
+
+```mermaid
+flowchart LR
+    Issue([GitHub issue]) --> Intake --> Spec --> Build --> Tests --> Review --> Decision --> Merge --> Deploy
+    Tests -- failed --> Build
+    Review -- changes needed --> Build
+    Intake -. has a question .-> You
+    Decision -. needs a person .-> You
+    You -. approve .-> Merge
+```
+
+| Stop | What happens | Who |
+|------|--------------|-----|
+| Intake | Accepts the issue, asks a question on it, or drops it. Rates its risk | Agent |
+| Spec | Writes what to build and how to check it | Agent |
+| Build | Writes the code and tests on a separate branch. The factory opens a draft pull request | Agent |
+| Tests | Runs your project's own checks on the files that changed | Script |
+| Review | Reviews the code, plus UX, UI and security when they apply | Agents |
+| Decision | Approves it, or asks you | Agent, then your rules |
+| Merge | Brings in the latest code, tests again, waits for CI, and merges that exact commit | Script |
+| Deploy | Runs your deploy commands, one environment after another | You, or automatic where you allow it |
+
+Three ideas make it work:
+
+- **No agent grades its own work.** The agents that review and approve aren't the one that built it, and they can't edit
+  code.
+- **Scripts decide facts, agents make judgments.** Whether the tests passed is never an agent's opinion.
+- **People keep the decisions that matter.** You set the rules for what needs you, and agents can't argue past them.
+
+It runs on your computer with GitHub Copilot, and works with any language: you tell it which commands test and deploy
+your project. You install it once; each project keeps only its own settings.
 
 ## Install
 
-You need Python 3.12+, [uv](https://docs.astral.sh/uv/), Git, [GitHub CLI](https://cli.github.com/) (signed in) and
-[Copilot CLI](https://docs.github.com/copilot/how-tos/copilot-cli) (signed in).
+You need:
+
+- [Git](https://git-scm.com/) and [uv](https://docs.astral.sh/uv/)
+- [GitHub CLI](https://cli.github.com/), signed in with `gh auth login`
+- [Copilot CLI](https://docs.github.com/copilot/how-tos/copilot-cli), signed in with `copilot login`
 
 ```
 uv tool install git+https://github.com/dannygar/software-factory
 factory serve --demo
 ```
 
-The demo is the real dashboard with pretend work. It touches nothing.
+The demo opens the real dashboard with pretend work, so you can try every button. It touches nothing. This repository
+is private, so your GitHub account needs access to it.
 
-To upgrade, run `factory stop` in each project where it's running, then `uv tool upgrade software-factory`.
+## Start a new project
 
-## Use it in a project
+The factory extends code that exists. Give it a small, working start first: one feature and one passing test show the
+agents your stack, your layout and how to check their work.
 
-```
-cd my-project
-factory init
-```
+1. **Create the repository** on GitHub, with a first commit:
 
-This writes `factory/config.json`, `factory/project.md` and the `/factory` skill. Then either follow `factory guide`, or
-ask Copilot in that project:
+   ```
+   gh repo create my-app --private --add-readme --clone
+   cd my-app
+   ```
 
-> Set up the software factory in this repository. Run `factory guide` and follow it.
+2. **Create the starting point** with your framework's generator, or ask Copilot in that folder:
 
-After that, in Copilot chat:
+   > Create a minimal TypeScript web API in this repository with one endpoint and one passing test. Add a .gitignore, and
+   > explain in the README how to run and test it.
 
-```
-/factory Show when the order list was last refreshed
-/factory 53
-```
+   Run the test yourself, then commit and push.
 
-Or run `factory serve` and choose **Start the queue** to take every open issue labeled `factory`.
+3. **Add the factory** by following the next section. Do it after step 2, so `factory init` can find your test command.
 
-## What happens to an issue
+4. **Build the rest with small requests**, one feature each:
 
-| Stop | What happens | Who |
-|------|--------------|-----|
-| Intake | Accepts, asks a question on the issue, or drops it. Rates risk and surfaces | Agent |
-| Spec | Writes what to build and how to check it | Agent |
-| Build | Commits on its own branch in its own checkout. The factory opens a draft PR | Agent |
-| Tests | Runs your checks for the changed files. Failures go back to Build | Script |
-| Review | Code always; UX, UI and security when they apply | Agents |
-| Decision | Approves, or asks you | Agent, then your rules |
-| Merge | Merges the base branch in, tests again, waits for CI, merges that exact commit | Script |
-| Your environments | Runs your deploy commands, in order | You, or automatic where you allow it |
+   ```
+   /factory Let people create a list and add items to it
+   ```
 
-A job gets three build rounds, then it comes to you.
+   "Build me a shop" is too big for one pull request. Intake cuts a request like that down to a first slice.
+
+As the project grows, add new test commands and sensitive files to `factory/config.json`. The factory doesn't pick them
+up by itself.
+
+## Add it to an existing project
+
+The project needs a GitHub repository you can push to, and ideally a test command that passes.
+
+1. **Set it up.** In the project's folder:
+
+   ```
+   factory init
+   ```
+
+   This creates `factory/config.json` (settings), `factory/project.md` (about the project) and the `/factory` skill for
+   Copilot. It never overwrites files that exist.
+
+2. **Fill in the settings.** The quick way is to ask Copilot in that project, then review what it wrote:
+
+   > Set up the software factory in this repository. Run `factory guide` and follow it.
+
+   By hand, these matter most:
+
+   - `factory/project.md`: what the project does, how it's laid out, and what must never go wrong. Every agent reads it.
+   - `checks`: the commands that prove a change works. Use the ones your CI uses.
+   - `human_required.paths`: the files where a wrong merge would hurt, such as sign-in or payments.
+   - `deploy`: your environments and deploy commands. Leave it empty if you don't want the factory to deploy.
+
+3. **Test the setup:**
+
+   ```
+   factory doctor
+   factory check
+   ```
+
+   `doctor` checks your tools, sign-ins and settings. `check` runs your checks on a fresh copy of the main branch. If that
+   fails, every job would fail too, so fix it first.
+
+4. **Commit and push** the new files.
+
+5. **Build something small.** Open a new Copilot chat in the project and type `/factory` with a low-risk request, or the
+   number of an issue you already have:
+
+   ```
+   /factory Show when the order list was last refreshed
+   /factory 53
+   ```
+
+   You get a link to the dashboard. Read the pull request closely before you approve it. It's the best way to find out
+   what `project.md` is missing.
+
+`factory guide` explains every setting. You can also [read it here](src/software_factory/guide.md).
+
+## Use it every day
+
+| To do this | Do this |
+|------------|---------|
+| Start one piece of work | `/factory <request or issue number>` in Copilot chat, or **Add work** in the dashboard |
+| Work through a backlog | Label issues `factory`, then choose **Start the queue**. It builds two at a time |
+| Open the dashboard | `factory serve` |
+| See what needs you | The top of the dashboard, or `factory status` |
+| Answer a question, approve, or ask for changes | Open the job in the dashboard |
+| Choose AI models for each stop | **Models** in the dashboard |
+| Stop it | `factory stop`. Jobs keep their progress |
+| Upgrade it | `factory stop` in each project where it's running, then `uv tool upgrade software-factory` |
+
+It works only while your computer is on and the factory is running. Each project has its own dashboard, so several can
+run side by side.
+
+**Good requests** describe one change and why it matters: "Show when the order list was last refreshed, because people
+can't tell how old it is." The agents see the issue and the code, not your chat, your screen or live systems. For
+research or anything that needs production data, use a normal Copilot chat instead.
 
 ## Who decides
 
-In a new project **you approve every merge**. When you trust it, set `merge.auto` and it merges what its approver
-accepts. High-risk, security, guarded and oversized changes, and anything nothing tested, still come to you. These are
-rules in the settings, so an agent can't talk its way past them. An approval covers the commit you saw, plus a clean
-merge of the base branch.
+In a new project **you approve every merge**. When you trust it, set `merge.auto` to `true`, and the factory merges what
+its approver accepts. These still come to you:
 
-## Safety
+- high-risk work, and anything that touches security;
+- changes to the files you guard, and to the factory's own settings and agent instructions;
+- changes over 1,500 lines, unless you set another limit;
+- work that no check or CI run has tested;
+- jobs that still fail after three build rounds.
 
-- Only issues with the `factory` label run, and only people with triage access can add it. Issue text reaches agents as
-  quoted data.
-- Agents can't push, merge or deploy: those commands are blocked, and GitHub, cloud and git sign-ins are hidden from
-  them. The builder still runs shell commands as you and can read your files, so this is a guardrail, not a sandbox.
-- Reviewers and the approver follow the base branch's instructions, never a copy the branch may have changed.
-- Checks run code the agents wrote. Use it on repositories where you'd run a colleague's branch.
-- The dashboard listens on this machine only, and every change needs a token from the page.
-- Each agent run has a credit cap and a time limit. One small fix took about 220 AI
-  credits with the default models, and others 27 to 55 with Claude Sonnet 5.6 in the main roles.
-- A deploy that fails or is interrupted never retries by itself, and nothing rolls back automatically.
+An approval covers the commit you saw, plus a clean merge of the latest code.
 
-## Work on it
+To protect an environment such as production, give it a `confirm` word. Nothing deploys there until someone types that
+word in the dashboard.
+
+## Safety and cost
+
+- **It's a guardrail, not a sandbox.** Agents can't push, merge or deploy: those commands are blocked, and GitHub, cloud
+  and git sign-ins are hidden from them. But the builder runs commands as you and can read your files, and checks run
+  code that agents wrote. Use it where you'd run a colleague's branch.
+- **Labels are the front door.** Only issues labeled `factory` run, and only people with triage access can add labels.
+  Agents get issue text as quoted data, not as instructions.
+- **A branch can't rewrite its own rules.** Checks and settings come from your checkout, and reviewers follow the main
+  branch's instructions.
+- **The dashboard is local.** It listens on your computer only.
+- **Nothing rolls back by itself.** A deploy that fails or is interrupted waits for you.
+- **Each job uses Copilot AI credits.** In three small test runs, one with the default models used about 220 credits, and
+  two with cheaper models used 27 and 54. Every agent run has a credit cap and a time limit you can change.
+
+## When something goes wrong
+
+| You see | Do this |
+|---------|---------|
+| `this repository's origin isn't on GitHub` | Create the repository on GitHub and add it as `origin` |
+| `couldn't find remote ref main` | Push a first commit. If your main branch has another name, set `base_branch` |
+| `No tests found` from `factory init` | Add your test commands to `checks` |
+| `/factory` isn't in Copilot's list | Start a new chat in the project's folder |
+| `installed in editable mode` | Follow the Python section of `factory guide` |
+| `GitHub refused the merge` | Your branch rules want a review. Merge on GitHub, or see `merge.admin` in the guide |
+| A job stopped | Open it in the dashboard. It says why, and has **Try again** |
+
+## Work on the factory itself
 
 ```
+git clone https://github.com/dannygar/software-factory
+cd software-factory
 uv run --group dev pytest
 uv run --group dev flake8 src tests
 uv tool install --editable .
 ```
 
+It has no runtime dependencies, only Python's standard library. The code is in `src/software_factory/`:
+
 | File | Job |
 |------|-----|
-| `project.py` | Settings: defaults, validation, briefs |
-| `core.py` | Job state machine, model choices, merge rules |
+| `project.py`, `setup.py` | Settings, and `factory init` |
+| `core.py` | Job states, model choices, merge rules |
 | `engine.py` | Moves jobs along the line |
-| `tools.py` | git, gh, Copilot and the checks |
+| `tools.py` | git, GitHub, Copilot and the checks |
 | `deploy.py` | Deployment |
 | `server.py`, `dashboard.html` | The dashboard |
+| `briefs/` | What each agent is told |
 | `demo.py` | Pretend GitHub, Copilot and cloud, for the demo and the tests |
-
-No runtime dependencies: the standard library only.
 
 ## Credit
 
