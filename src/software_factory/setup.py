@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from . import hve
 from .core import FactoryError
 from .project import PACKAGE, git_output, github_repo
 
@@ -81,13 +82,14 @@ def init(root: Path) -> list[str]:
     base = git_output(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/") or "main"
     checks, setup = detect(root)
     config = {"base_branch": base, "merge": {"auto": False}, **({"setup": setup} if setup else {}), "checks": checks,
+              **({"hve": {"rpi": True}} if hve.find() else {}),
               "human_required": {"paths": SENSITIVE}, "deploy": {"environments": [], "targets": []}}
     files = {
         "factory/config.json": json.dumps(config, indent=2) + "\n",
         "factory/project.md": (PACKAGE / "templates" / "project.md").read_text(encoding="utf-8"),
         ".github/skills/factory/SKILL.md": (PACKAGE / "templates" / "SKILL.md").read_text(encoding="utf-8"),
     }
-    done = []
+    done, fresh = [], not (root / "factory" / "config.json").exists()
     for name, text in files.items():
         path = root / name
         if path.exists():
@@ -104,4 +106,7 @@ def init(root: Path) -> list[str]:
         done.append("updated  .gitignore")
     found = ", ".join(check["name"] for check in checks)
     done.append(f"\nChecks found: {found}." if found else "\nNo tests found. Add your commands to `checks`.")
+    if fresh and "hve" in config:
+        done.append("\nHVE Core is installed, so jobs use its RPI skills. Whoever runs the factory here needs it "
+                    "too. To do without, set hve.rpi to false in factory/config.json.")
     return done

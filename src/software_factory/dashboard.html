@@ -182,12 +182,16 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
       <legend>Where is it described?</legend>
       <div class="choices">
         <label class="choice"><input type="radio" name="kind" value="issue" checked>An existing issue<small>Adds the factory label to it</small></label>
+        <label class="choice"><input type="radio" name="kind" value="spec">A spec in the repository<small>A Spec Kit tasks.md, a BRD or a PRD</small></label>
         <label class="choice"><input type="radio" name="kind" value="new">Describe it here<small>Creates a GitHub issue</small></label>
       </div>
     </fieldset>
     <label data-kind="issue">Issue number<input name="number" type="number" min="1" inputmode="numeric" required></label>
+    <label data-kind="spec" hidden>File, from the repository root<input name="path" list="spec-files" placeholder="specs/001-feature/tasks.md" autocomplete="off" spellcheck="false" required disabled></label>
+    <p class="meta" data-kind="spec" hidden>Each phase of a tasks.md becomes a job, built in order. For a BRD or PRD, an agent proposes the jobs and you accept them first. The file has to be on the main branch.</p>
     <label data-kind="new" hidden>Title<input name="title" maxlength="200" required disabled></label>
     <label data-kind="new" hidden>What should change, and why?<textarea name="body" required disabled></textarea></label>
+    <datalist id="spec-files"></datalist>
     <label id="compose-deploy">After the merge<select name="deploy"></select></label>
     <div class="row"><button class="button primary" type="submit">Build it</button><button class="button" type="button" id="compose-close">Cancel</button></div>
   </form>
@@ -212,7 +216,7 @@ const project = document.querySelector('meta[name=factory-name]').content;
 const LINE = ['Intake','Spec','Build','Tests','Review','Decision','Merge'];
 const stations = () => [...LINE, ...data.environments.map(env => env.label)];
 const envLabel = name => data.environments.find(env => env.name === name)?.label || name;
-const AT = {intake:0,'needs-info':0,spec:1,build:2,gate:3,review:4,approve:5,merging:6};
+const AT = {intake:0,'needs-info':0,planned:0,spec:1,build:2,gate:3,review:4,approve:5,merging:6};
 function deployChoices() {
   const envs = data.environments, open = envs.filter(env => !env.confirm);
   const say = env => env.confirm ? `Ask me about ${env.label}` : `Deploy to ${env.label}`;
@@ -278,18 +282,21 @@ const ago = stamp => {
 const minutes = seconds => seconds < 60 ? `${seconds} s` : `${Math.round(seconds / 60)} min`;
 const credits = job => job.agents.reduce((sum, run) => sum + run.credits, 0);
 const finished = job => ['done','rejected'].includes(job.stage);
-const needsYou = job => !finished(job) && (job.error || ['needs-info','needs-human','deploy','deploy-failed'].includes(job.stage));
-const idle = job => job.stage in AT && job.stage !== 'needs-info' && !job.live && !job.error;
+const needsYou = job => !finished(job) && (job.error || ['needs-info','needs-human','planned','deploy','deploy-failed'].includes(job.stage));
+const idle = job => job.stage in AT && !['needs-info','planned'].includes(job.stage) && !job.live && !job.error;
 
 function lastStation(job) {
-  if (job.stage in AT) return AT[job.stage];
-  if (job.stage === 'needs-human' || job.stage === 'rejected') {
-    const before = [...job.history].reverse().find(step => step.stage in AT);
+  // Intake and Spec can both ask, so a question belongs to the stop before it.
+  if (job.stage in AT && job.stage !== 'needs-info') return AT[job.stage];
+  if (['needs-human','needs-info','rejected'].includes(job.stage)) {
+    const before = [...job.history].reverse().find(step => step.stage in AT && step.stage !== 'needs-info');
     return before ? AT[before.stage] : 0;
   }
   return LINE.length;
 }
 function track(job) {
+  // It becomes other jobs, so it never travels the line itself.
+  if (job.kind === 'breakdown') return h('div', {class:'track', 'aria-hidden':'true'});
   const at = lastStation(job), merged = Boolean(job.deploy.merge_commit);
   return h('div', {class:'track', 'aria-hidden':'true'}, stations().map((name, index) => {
     let kind = '', mark = '', note = '';
@@ -306,7 +313,7 @@ function track(job) {
     } else if (index === at) {
       if (job.stage === 'rejected' || job.error) [kind, mark, note] = ['bad', '!', job.error ? 'Stopped' : 'Dropped'];
       else if (job.live) [kind, note] = ['now', Object.keys(job.activity).map(role => role.replace('reviewer-', '')).join(', ')];
-      else [kind, note] = ['hold', job.stage === 'needs-human' || job.stage === 'needs-info' ? 'Waiting' : job.wanted ? 'Next' : 'Paused'];
+      else [kind, note] = ['hold', job.stage === 'needs-human' || job.stage === 'needs-info' ? 'Waiting' : job.waits ? `After #${job.waits.issue}` : job.wanted ? 'Next' : 'Paused'];
     }
     if (index === 2 && job.round > 1 && !note) note = `Round ${job.round}`;
     return h('div', {class:'stop ' + kind}, h('i', {}, mark), note && h('em', {}, note));
@@ -314,7 +321,7 @@ function track(job) {
 }
 function headline(job) {
   if (job.error) return ['Stopped. ', job.error, true];
-  return {'needs-info':['It has a question. ', job.waiting], 'needs-human':['It needs your decision. ', job.waiting],
+  return {'needs-info':['It has a question. ', job.waiting], planned:['It proposes parts. ', job.waiting], 'needs-human':['It needs your decision. ', job.waiting],
     deploy:['Ready to deploy. ', job.waiting], 'deploy-failed':['Deploy problem. ', job.waiting, true]}[job.stage];
 }
 function stageText(job) {
@@ -322,12 +329,14 @@ function stageText(job) {
   if (job.stage === 'rejected') return 'Dropped';
   if (job.stage === 'deploying') return 'Deploying';
   if (needsYou(job)) return 'Waiting for you';
+  if (job.waits) return `Starts when #${job.waits.issue} has merged`;
+  if (job.kind === 'breakdown') return `Breaking it down${idle(job) ? job.wanted ? ', waiting for a free slot' : ', paused' : ''}`;
   return `${stations()[lastStation(job)]}${idle(job) ? job.wanted ? ', waiting for a free slot' : ', paused' : ''}`;
 }
 // The flow, drawn once for each round. Nodes: label, left, middle, width.
 const NODES = {issue:['GitHub issue',4,104,100], intake:['Intake',134,104,62], spec:['Spec',226,62,54], build:['Build',318,62,56], tests:['Tests',448,34,56],
   review:['Review',540,66,66], decision:['Decision',634,66,76], merge:['Merge',762,100,60], deploy:['Deploy',850,100,64], you:['You',664,165,48]};
-const NODE_OF = {intake:'intake','needs-info':'you',spec:'spec',build:'build',gate:'tests',review:'review',approve:'decision',merging:'merge','needs-human':'you',deploy:'deploy',deploying:'deploy','deploy-failed':'deploy',done:'deploy'};
+const NODE_OF = {intake:'intake','needs-info':'you',planned:'you',spec:'spec',build:'build',gate:'tests',review:'review',approve:'decision',merging:'merge','needs-human':'you',deploy:'deploy',deploying:'deploy','deploy-failed':'deploy',done:'deploy'};
 // Path, then label with its position.
 const EDGES = {
   'issue-intake':['M104 104H128'],
@@ -346,6 +355,7 @@ const EDGES = {
 };
 // Real, but rarer: drawn only when a round took them, so the usual path stays easy to read.
 const DETOURS = {
+  'spec-you':['M253 79C262 130 340 152 658 160','has a question',330,143,'dashed'],
   'build-you':['M340 79C340 140 420 146 658 157','blocked',450,142,'dashed'],
   'tests-you':['M484 51C490 130 580 146 658 157','no rounds left',524,128,'dashed'],
   'review-you':['M573 83C576 130 610 146 658 157','no rounds left',586,126,'dashed'],
@@ -550,14 +560,21 @@ function actions(job) {
   if (job.stage === 'needs-info') return h('div', {class:'panel'}, h('h3', {}, 'It has a question'), h('div', {class:'why'}, markdown(job.waiting || '')),
     h('label', {}, 'Your answer', text), h('p', {class:'meta'}, 'Posted on the issue as you.'),
     h('div', {class:'row'}, button('Send answer', () => act('answer', {...id, text:text.value}, 'Answer sent.'), 'primary'), drop));
+  if (job.stage === 'planned') return h('div', {class:'panel'}, h('h3', {}, 'Is this the right way to cut it?'), h('div', {class:'why'}, markdown(job.waiting || '')),
+    h('p', {class:'meta'}, 'Each part becomes a GitHub issue and a job. A part starts when the one before it has merged. Read “breakdown” below for the details.'),
+    data.environments.length ? h('label', {}, 'After each merge', h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice))) : null,
+    h('div', {class:'row'}, button('Accept and build', () => act('accept-breakdown', id, 'Accepted. Building the first part.'), 'primary')),
+    h('label', {}, 'Or say what should change', text),
+    h('div', {class:'row'}, button('Ask for another breakdown', () => act('feedback', {...id, text:text.value}, 'Sent back.')), drop));
   if (job.stage === 'needs-human') return h('div', {class:'panel'}, h('h3', {}, 'It needs your decision'), h('div', {class:'why'}, markdown(job.waiting || '')),
     job.pr && h('div', {class:'row'}, button('Approve and merge', () => act('approve', {...id, head:job.head}, 'Approved. Testing once more, then merging.'), 'primary'), link(job.pr_url + '/files', 'Read the changes on GitHub')),
     h('label', {}, 'Or say what should change', text),
     h('div', {class:'row'}, button('Send back to the builder', () => act('feedback', {...id, text:text.value}, 'Sent back.')), drop));
   if (job.stage === 'deploying') return h('div', {class:'panel'}, h('h3', {}, 'Deploying'), h('p', {}, 'This can’t be stopped halfway. Follow it in the deploy log below.'));
   const select = h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice));
-  return h('div', {class:'panel'}, data.environments.length ? h('label', {}, 'After the merge', select) : null,
-    h('div', {class:'row'}, job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
+  return h('div', {class:'panel'}, job.waits && h('p', {}, `It builds on #${job.waits.issue}, ${job.waits.title}, and starts when that has merged.`),
+    data.environments.length ? h('label', {}, 'After the merge', select) : null,
+    h('div', {class:'row'}, job.waits ? drop : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
 }
 
 const fileName = name => name.replace(/\.md$/, '').replace(/^round-(\d+)\//, 'Round $1: ').replace(/^logs\/(.*)\.log$/, 'Log: $1').replace(/^deploy\//, 'Deploy: ').replace('.log', ' log').replace('review-', 'review by ');
@@ -576,7 +593,7 @@ function drawSheet() {
   const isLog = file => file.name.startsWith('logs/');
   const files = job.files.filter(file => !file.name.startsWith('prompts/')).sort((a, b) => isLog(a) - isLog(b));
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, files.map(file => file.name)]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, files.map(file => file.name)]);
   if (key === sheetKey) {
     const current = files.find(file => file.name === openFile);
     if (current?.name.endsWith('.log') && (job.live) && $('doc').dataset.size !== String(current.size)) { $('doc').dataset.size = current.size; loadFile(job, openFile); }
@@ -590,7 +607,7 @@ function drawSheet() {
   $('sheet').replaceChildren(
     h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`)),
       h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
-    h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), results), actions(job), flow(job),
+    h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), results), actions(job), job.kind === 'breakdown' ? null : flow(job),
       files.length ? h('div', {class:'files'}, h('nav', {'aria-label':'Files this job wrote'}, files.map(file => h('button', {type:'button', 'data-name':file.name, onclick:() => loadFile(job, file.name)}, fileName(file.name)))), h('div', {class:'doc', id:'doc'})) : null,
       job.agents.length ? h('table', {}, h('caption', {hidden:true}, 'Agent runs'), h('thead', {}, h('tr', {}, h('th', {}, 'Agent'), h('th', {}, 'Model'), h('th', {class:'num'}, 'Round'), h('th', {class:'num'}, 'Time'), h('th', {class:'num'}, 'Credits'))),
         h('tbody', {}, job.agents.map(run => h('tr', {}, h('td', {}, run.role), h('td', {}, run.model), h('td', {class:'num'}, String(run.round || '')), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.credits.toFixed(1)))))) : null));
@@ -612,15 +629,17 @@ const kinds = () => {
   const kind = form.elements.kind.value;
   for (const field of form.querySelectorAll('[data-kind]')) {
     field.hidden = field.dataset.kind !== kind;
-    field.querySelector('input,textarea').disabled = field.hidden;
+    const input = field.querySelector('input,textarea');
+    if (input) input.disabled = field.hidden;
   }
 };
 form.addEventListener('change', kinds);
 form.addEventListener('submit', async event => {
   event.preventDefault();
-  const {kind, number, title, body, deploy} = form.elements, send = form.querySelector('[type=submit]');
+  const {kind, number, title, body, path, deploy} = form.elements, send = form.querySelector('[type=submit]');
   send.disabled = true;
   const ok = kind.value === 'issue' ? await act('run-issue', {number:Number(number.value), deploy:deploy.value}, `Building #${number.value}.`)
+    : kind.value === 'spec' ? await act('add-spec', {path:path.value, deploy:deploy.value}, 'Added.')
     : await act('new-feature', {title:title.value, body:body.value, deploy:deploy.value}, 'Issue created. Building it.');
   send.disabled = false;
   if (ok) { form.reset(); kinds(); $('compose').close(); }
@@ -628,11 +647,12 @@ form.addEventListener('submit', async event => {
 $('open-compose').addEventListener('click', () => { if (!data) return;
   form.elements.deploy.replaceChildren(...deployOptions(data.default_deploy));
   $('compose-deploy').hidden = !data.environments.length;
-  $('compose').showModal(); });
+  $('compose').showModal();
+  get('/api/specs').then(({specs}) => $('spec-files').replaceChildren(...specs.map(value => h('option', {value}))), () => {}); });
 $('compose-close').addEventListener('click', () => $('compose').close());
 $('toggle').addEventListener('click', async () => { $('toggle').disabled = true; await act(data.running ? 'pause' : 'start'); $('toggle').disabled = false; });
 
-const STAGES = {intake:'Intake', spec:'Spec', builder:'Build', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', approver:'Decision'};
+const STAGES = {intake:'Intake', breakdown:'Breakdown', researcher:'Research', spec:'Spec', critic:'Plan critique', builder:'Build', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', approver:'Decision'};
 const stageName = key => { const [role, risk] = key.split('.'); return (STAGES[role] || role) + (risk ? `, ${risk} risk` : ''); };
 const selects = () => [...$('models-list').querySelectorAll('select')];
 async function openModels() {

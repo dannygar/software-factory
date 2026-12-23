@@ -12,9 +12,9 @@ import threading
 import webbrowser
 from pathlib import Path
 
-from . import __version__, client
+from . import __version__, client, hve
 from .core import FINISHED, FactoryError, InstanceLock, Models, Store, matches
-from .demo import DEMO, DemoWorld
+from .demo import DEMO, DemoWorld, demo_skills
 from .deploy import Deployer
 from .engine import Engine
 from .project import PACKAGE, Project, deploy_choice, find_root, git_output, load_briefs, placeholders
@@ -32,6 +32,7 @@ HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
   factory serve             open the dashboard (starts nothing by itself)
   factory serve --demo      try it with pretend work, in any folder
   factory add --issue 53    build an issue, starting the factory if needed
+  factory add --spec FILE   build a Spec Kit tasks.md, or break down a BRD or PRD
   factory status            list the jobs
   factory stop              stop a factory that runs in the background
   factory guide             print the setup guide, for you or a coding agent
@@ -50,14 +51,16 @@ def build(found: Project) -> Engine:
         github=GitHub(processes, config, found.root), agents=agents,
         checks=Checks(processes, config, agents.sealed_env, found.root, found.main),
         deployer=Deployer(processes, config, git, found.worktrees, found.root, found.main),
-        worktree_root=found.worktrees)
+        worktree_root=found.worktrees, skills=hve.load(config, found.root))
 
 
 def build_demo() -> tuple[Engine, Path]:
     root = Path(tempfile.mkdtemp(prefix="software-factory-demo-"))
-    world = DemoWorld(DEMO, delay=2.5)
-    engine = Engine(DEMO, Store(root), briefs=load_briefs(None), processes=world.processes, git=world, github=world,
-                    agents=world, checks=world, deployer=world, worktree_root=root / "worktrees", demo=True)
+    config = {**DEMO, "hve": {"rpi": True, "folder": ""}}
+    world = DemoWorld(config, delay=2.5)
+    engine = Engine(config, Store(root), briefs=load_briefs(None), processes=world.processes, git=world, github=world,
+                    agents=world, checks=world, deployer=world, worktree_root=root / "worktrees",
+                    skills=demo_skills(), demo=True)
     engine.poll_seconds = 3.0
     return engine, root
 
@@ -105,7 +108,7 @@ def serve(args) -> int:
 def add(args) -> int:
     found = project()
     if args.issue is None and not (args.title and args.body_file):
-        raise FactoryError("Give --issue, or --title with --body-file.")
+        raise FactoryError("Give --issue, --spec, or --title with --body-file.")
     if args.issue is not None and (args.title or args.body_file):
         raise FactoryError("Give --issue or a new description, not both.")
     body = args.body_file.read_text(encoding="utf-8-sig") if args.body_file else ""
@@ -127,6 +130,32 @@ def add(args) -> int:
     return 0
 
 
+def add_spec(args) -> int:
+    found = project()
+    if args.issue is not None or args.title or args.body_file:
+        raise FactoryError("Give --spec by itself, or with --deploy.")
+    try:
+        path = (Path.cwd() / args.spec).resolve().relative_to(found.root.resolve()).as_posix()
+    except ValueError:
+        raise FactoryError(f"{args.spec} isn't in this repository. The agents can only read files in it.") from None
+    deploy = deploy_choice(found.config, args.deploy or found.config["deploy"]["default"])
+    factory = client.connect(found) or client.start(found)
+    ids = factory.act("add-spec", path=path, deploy=deploy)
+    state = factory.state()
+    jobs = [job for job in state["jobs"] if job["id"] in ids]
+    jobs.sort(key=lambda job: ids.index(job["id"]))
+    for job in jobs:
+        print(f"Added: {job['title']}\n  Issue: {job['url']}")
+    if jobs[0]["kind"] == "breakdown":
+        print("An agent proposes how to cut it into jobs. Nothing is built until you accept that in the dashboard.")
+    elif len(jobs) > 1:
+        print("They're built in this order, each after the one before it has merged.")
+    if state["environments"]:
+        print(f"After each merge: {deploy}")
+    print(f"Dashboard: {factory.address}")
+    return 0
+
+
 def stop(_args) -> int:
     factory = client.connect(project())
     if not factory:
@@ -141,9 +170,12 @@ def status(_args) -> int:
     found = project()
     factory = client.connect(found)
     print(f"Dashboard: {factory.address}" if factory else client.NOT_RUNNING)
-    for job in Store(found.state).jobs():
+    jobs = {job["id"]: job for job in Store(found.state).jobs()}
+    for job in jobs.values():
+        before = Engine.waits_for(job, jobs)
         credits = sum(run["credits"] for run in job["agents"])
-        note = job["error"] or job["waiting"] or ("" if job["stage"] in FINISHED else "in progress")
+        going = "" if job["stage"] in FINISHED else f"starts after #{before['issue']}" if before else "in progress"
+        note = job["error"] or job["waiting"] or going
         line = f"{job['id']:<46} {job['stage']:<14} round {job['round']}  {credits:7.1f} credits  {note}"
         print(line.splitlines()[0])
     return 0
@@ -228,6 +260,11 @@ def doctor(_args) -> int:
             raise FactoryError(f"origin has no branch {config['base_branch']}. Set base_branch.")
         return config["base_branch"]
 
+    def rpi():
+        hve.load(config, found.root)
+        where = hve.find(config["hve"]["folder"], found.root)
+        return f"{hve.version(where)}, {where}"
+
     def models():
         used = {setting["model"] for setting in Models(config, found.state / "models.json").settings()}
         missing = used - {model["id"] for model in list_models()}
@@ -251,7 +288,7 @@ def doctor(_args) -> int:
         return path
 
     settings = [("Settings", lambda: found.folder / "config.json"), ("GitHub access", access), ("Base branch", base),
-                ("Models", models)]
+                ("Models", models), *([("HVE Core RPI", rpi)] if config["hve"]["rpi"] else [])]
     steps = [(step["run"], step["cwd"], step["python"]) for step in config["setup"] + config["checks"]]
     steps += [([target[key] for key in ("before", "run", "after") if key in target], ".", target["python"])
               for target in config["deploy"]["targets"]]
@@ -273,6 +310,8 @@ def doctor(_args) -> int:
             if not any(matches(name, [pattern]) for name in tracked)]
     if idle:
         print(f"note  No file matches these guarded paths yet: {', '.join(idle)}. Check them for typos.")
+    if not config["hve"]["rpi"] and hve.find():
+        print("note  HVE Core is installed. Set hve.rpi to true to plan, build and review with its RPI skills.")
     if not config["checks"]:
         print("todo  There are no checks. Add your lint and test commands.")
     if config["merge"]["auto"] and not config["human_required"]["paths"]:
@@ -305,10 +344,12 @@ def main() -> int:
     server.set_defaults(run=serve)
     adder = commands.add_parser("add", help="build an issue or a new feature")
     adder.add_argument("--issue", type=int, help="an existing GitHub issue")
+    adder.add_argument("--spec", type=Path, metavar="FILE",
+                       help="a Spec Kit tasks.md, BRD, PRD or other Markdown spec in this repository")
     adder.add_argument("--title", help="title for a new issue")
     adder.add_argument("--body-file", type=Path, help="UTF-8 file that describes the new issue")
     adder.add_argument("--deploy", help="ask, none, all, or environment names separated by commas")
-    adder.set_defaults(run=add)
+    adder.set_defaults(run=lambda args: add_spec(args) if args.spec else add(args))
     for name, run, text in (("init", init, "set up this project"), ("doctor", doctor, "check this machine"),
                             ("check", check, "run every check on a fresh checkout"),
                             ("status", status, "list the jobs"),

@@ -23,6 +23,7 @@ from .project import fill, placeholders
 
 MARKER = "<!-- software-factory -->"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+REPORT = re.compile(r"^<<<REPORT[ \t]*\r?\n(.*?)^REPORT>>>", re.S | re.M)
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 
@@ -227,6 +228,26 @@ class Git:
         """A file as it is on the base branch, or nothing."""
         return self("show", f"{self.upstream}:{name}", check=False)
 
+    def documents(self) -> list[str]:
+        """The Markdown files on the base branch."""
+        names = self("ls-tree", "-r", "--name-only", "-z", self.upstream).split("\0")
+        return [name for name in names if name.lower().endswith(".md")]
+
+    def spec(self, name: str) -> str:
+        """A spec as the agents will see it, which has to be how the operator sees it too."""
+        def plain(text):
+            return text.lstrip("\ufeff").replace("\r\n", "\n").strip()
+
+        self.fetch()
+        text, local = plain(self.base_file(name)), self.repo / name
+        if not text:
+            raise FactoryError(f"{name} isn't on {self.upstream}. The agents work from there, so commit it, push it "
+                               "and merge it first.")
+        if local.is_file() and plain(local.read_text(encoding="utf-8", errors="replace")) != text:
+            raise FactoryError(f"Your {name} differs from the one on {self.upstream}. The agents work from there, so "
+                               "bring the two together first.")
+        return text
+
     def setup_marker(self, worktree) -> Path:
         """Lives with the worktree's own git data, so it goes when the worktree does."""
         return Path(self("rev-parse", "--path-format=absolute", "--git-path", "factory-setup", cwd=worktree))
@@ -366,9 +387,9 @@ class GitHub:
         ]
         return issue
 
-    def create_issue(self, title: str, body: str) -> int:
-        url = self._gh("issue", "create", "-R", self.repo, "--title", title, "--label",
-                       self.config["labels"]["queue"], body=body).out.strip()
+    def create_issue(self, title: str, body: str, queued: bool = True) -> int:
+        label = ["--label", self.config["labels"]["queue"]] if queued else []
+        url = self._gh("issue", "create", "-R", self.repo, "--title", title, *label, body=body).out.strip()
         return int(url.rsplit("/", 1)[1])
 
     def add_queue_label(self, number: int) -> None:
@@ -451,7 +472,7 @@ class GitHub:
 @dataclass
 class AgentRun:
     text: str
-    credits: float
+    credits: float  # of the whole session so far, because that is what Copilot counts
     session: str
 
 
@@ -465,6 +486,9 @@ class Agents:
     SEALED_FOLDERS = {"GH_CONFIG_DIR": "gh", "AZURE_CONFIG_DIR": "az", "AZD_CONFIG_DIR": "azd",
                       "CLOUDSDK_CONFIG": "gcloud"}
     SEALED_FILES = ("AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "KUBECONFIG")
+    REMINDER = ("Your last message has no report that the factory can read. Do no more work. Send the whole report "
+                "again in one message: a line that is exactly <<<REPORT, the report, then a line that is exactly "
+                "REPORT>>>.")
 
     def __init__(self, processes: Processes, config: dict):
         self.processes, self.config = processes, config
@@ -477,11 +501,9 @@ class Agents:
             writes: bool = False, session: str | None = None, judge: bool = False) -> AgentRun:
         session = session or str(uuid.uuid4())
         usage = log.with_suffix(".usage.json")
-        usage.unlink(missing_ok=True)
         limits = self.config["agent_max_credits"]
         args = [
             *copilot_command(), "-C", cwd, "--add-dir", extra_dir, "--session-id", session,
-            "-p", f"Read the file {prompt_file} in full and do exactly what it says.",
             "--model", model, "-s", "--no-ask-user", "--no-color", "--no-auto-update", "--disable-builtin-mcps",
             # Copilot itself may sign in with this; the commands an agent runs must not see it.
             "--secret-env-vars=COPILOT_GITHUB_TOKEN",
@@ -498,13 +520,18 @@ class Agents:
             # Otherwise Copilot follows instruction files in the checkout, which the branch may have rewritten.
             args.append("--no-custom-instructions")
         minutes = self.config["agent_timeout_minutes"]
-        result = self.processes.run(
-            args, cwd, job_id=job_id, env=self.sealed_env(), log=log, merge=False,
-            timeout=60 * minutes.get(role, minutes["default"]))
-        spent = read_credits(usage)
-        if result.code != 0:
-            detail = (result.err or result.out).strip()[-600:]
-            raise FactoryError(f"The {role} agent failed (exit {result.code}): {detail}")
+        # The work is done by the time a report turns out to be missing, so ask for it before giving up.
+        for ask in (f"Read the file {prompt_file} in full and do exactly what it says.", self.REMINDER):
+            usage.unlink(missing_ok=True)
+            result = self.processes.run(
+                [*args, "-p", ask], cwd, job_id=job_id, env=self.sealed_env(), log=log, merge=False,
+                timeout=60 * minutes.get(role, minutes["default"]))
+            spent = read_credits(usage)
+            if result.code != 0:
+                detail = (result.err or result.out).strip()[-600:]
+                raise FactoryError(f"The {role} agent failed (exit {result.code}): {detail}")
+            if REPORT.search(result.out):
+                break
         return AgentRun(extract_report(result.out, role), spent, session)
 
     def models(self) -> list[dict]:
@@ -593,7 +620,7 @@ def read_credits(path: Path) -> float:
 
 def extract_report(output: str, role: str) -> str:
     """The text between the report markers; the last pair wins."""
-    reports = re.findall(r"^<<<REPORT[ \t]*\r?\n(.*?)^REPORT>>>", output, re.S | re.M)
+    reports = REPORT.findall(output)
     if not reports:
         raise FactoryError(f"The {role} agent finished without a report. See its log.")
     return reports[-1].strip() + "\n"

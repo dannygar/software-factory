@@ -27,7 +27,9 @@ DEFAULTS = {
     "labels": {"queue": "factory", "needs_info": "factory:needs-info", "needs_human": "factory:needs-human"},
     "models": {
         "intake": "claude-opus-5.6",
+        "researcher": "claude-sonnet-5.6",
         "spec": "claude-opus-5.6",
+        "critic": "claude-opus-5.6",
         "builder": "claude-opus-5.6",
         "reviewer-code": {"low": "claude-haiku-5.5", "medium": "claude-sonnet-5.6", "high": "claude-opus-5.6"},
         "reviewer-ux": "claude-sonnet-5.6",
@@ -35,6 +37,7 @@ DEFAULTS = {
         "reviewer-security": "claude-opus-5.6",
         "approver": "claude-opus-5.6",
     },
+    "hve": {"rpi": False, "folder": ""},
     "surface_reviewers": {"ui": ["ux", "ui"], "security": ["security"]},
     "agent_timeout_minutes": {"default": 30, "builder": 120},
     "agent_max_credits": {"default": 500, "builder": 3000},
@@ -52,7 +55,7 @@ DEFAULTS = {
                "links": [], "unset_env": [], "timeout_minutes": 60},
 }
 # Sections whose keys are fixed, so an unknown one is a typo worth stopping for.
-FIXED = ("labels", "ci", "merge", "human_required", "deploy")
+FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve")
 
 STEP = {"cwd": ".", "python": ".venv", "timeout_minutes": 60}
 CHECK_NAMES = {"python", "main", "file", "files"}
@@ -212,10 +215,14 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
             config[key] += value  # a project adds to these; taking one away has to be said out loud
         else:
             config[key] = value
+    # Both read before anything is rated, so a project that chose a model for one has chosen for the other.
+    config["models"].setdefault("breakdown", config["models"]["intake"])
     for key in ("concurrency", "max_rounds"):
         need(type(config[key]) is int and config[key] >= 1, f"{key} must be a whole number, 1 or more.")
     for key in ("auto", "admin"):
         need(type(config["merge"][key]) is bool, f"merge.{key} must be true or false.")
+    need(type(config["hve"]["rpi"]) is bool, "hve.rpi must be true or false.")
+    need(isinstance(config["hve"]["folder"], str), "hve.folder must be text.")
     need(config["merge"]["method"] in ("merge", "squash", "rebase"), "merge.method must be merge, squash or rebase.")
     rules = config["human_required"]
     for key, known in (("risks", RISKS), ("surfaces", config["surface_reviewers"])):
@@ -296,6 +303,9 @@ class Project:
             raise FactoryError(f"factory/config.json isn't valid JSON: {error}") from error
         main = main_checkout(root)
         config = complete(given, repo=github_repo(root), folder=main.name)
+        skills = Path(config["hve"]["folder"])
+        if skills.is_absolute() and skills.resolve().is_relative_to(root.resolve()):
+            config["hve"]["folder"] = skills.resolve().relative_to(root.resolve()).as_posix()  # so it gets guarded
         need(config["repo"], "the origin remote isn't on GitHub. Set repo to owner/name.")
         return cls(root, main, config)
 

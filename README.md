@@ -10,6 +10,8 @@ decide what gets merged and deployed.
 - [Start a new project](#start-a-new-project)
 - [Add it to an existing project](#add-it-to-an-existing-project)
 - [Use it every day](#use-it-every-day)
+- [Build from a spec](#build-from-a-spec)
+- [Plan with HVE Core's RPI](#plan-with-hve-cores-rpi)
 - [Who decides](#who-decides)
 - [Safety and cost](#safety-and-cost)
 - [When something goes wrong](#when-something-goes-wrong)
@@ -153,6 +155,7 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | To do this | Do this |
 |------------|---------|
 | Start one piece of work | `/factory <request or issue number>` in Copilot chat, or **Add work** in the dashboard |
+| Build from a Spec Kit `tasks.md`, a BRD or a PRD | `factory add --spec <file>`, `/factory <file>`, or **Add work** in the dashboard. See [Build from a spec](#build-from-a-spec) |
 | Work through a backlog | Label issues `factory`, then choose **Start the queue**. It builds two at a time |
 | Open the dashboard | `factory serve` |
 | See what needs you | The top of the dashboard, or `factory status` |
@@ -194,12 +197,66 @@ run side by side.
 can't tell how old it is." The agents see the issue and the code, not your chat, your screen or live systems. For
 research or anything that needs production data, use a normal Copilot chat instead.
 
+## Build from a spec
+
+Requirements you've already written don't have to be retyped as issues. Commit the file, merge it to your main branch,
+then:
+
+```
+factory add --spec specs/001-wishlist/tasks.md
+factory add --spec docs/prds/gift-cards.md
+```
+
+| You give it | What happens |
+|-------------|--------------|
+| A `tasks.md` from [Spec Kit](https://github.com/github/spec-kit) | Each phase that has open tasks becomes a job. The agents also read the `spec.md`, `plan.md` and other files beside it, and tick the tasks they finish |
+| A business or product requirements document (BRD or PRD), such as one written with [HVE Core](https://github.com/microsoft/hve-core), or any other Markdown spec | An agent proposes how to cut it into jobs. You accept that in the dashboard, or say what should change. Nothing is built before you accept |
+
+Every job gets its own GitHub issue and pull request, and starts when the one before it has merged. If you drop one, the
+next one stops and asks what to do.
+
+- **The file has to be on the main branch**, because the agents work from there. Spec Kit writes it on a feature branch,
+  so merge that first.
+- **Requirements can't get lost quietly.** When a document numbers them `FR-001`, `FR-002` and so on, the dashboard lists
+  each one that the proposal doesn't mention, and what the agent left out on purpose.
+- **You can add the same file again**, for example after adding tasks. Parts that already have a job are left alone,
+  unless you dropped them. If you changed a part that is still being built, the factory asks you to let it merge or drop
+  it first.
+
+## Plan with HVE Core's RPI
+
+[HVE Core](https://github.com/microsoft/hve-core) has a set of skills for working in phases: Research, Plan, Implement,
+Review (RPI). With them, the factory's stops work like this:
+
+| Stop | With RPI |
+|------|----------|
+| Spec | One agent researches, one writes the plan, and another one criticizes it, once. If a person has to decide something, it asks on the issue |
+| Build | The builder works through the plan's tasks |
+| Review | The code reviewer compares the research, the plan and the build report with the code |
+| Decision | Unchanged: the approver, then your rules |
+
+To turn it on, install HVE Core for Copilot, then set `hve.rpi` in `factory/config.json`:
+
+```
+copilot plugin marketplace add microsoft/hve-core
+copilot plugin install hve-core@hve-core
+```
+
+```json
+"hve": { "rpi": true }
+```
+
+`factory init` turns it on by itself when HVE Core is already installed. Everyone who runs the factory in that project
+then needs HVE Core. Jobs cost more with it: two more agents run, and most of the others read more. It pays off on work
+that needs thought, less on small fixes.
+
 ## Who decides
 
 In a new project **you approve every merge**. When you trust it, set `merge.auto` to `true`, and the factory merges what
 its approver accepts. These still come to you:
 
 - high-risk work, and anything that touches security;
+- how a BRD or PRD is cut into jobs;
 - changes to the files you guard, and to the factory's own settings and agent instructions;
 - changes over 1,500 lines, unless you set another limit;
 - work that no check or CI run has tested;
@@ -234,6 +291,8 @@ word in the dashboard.
 | `/factory` isn't in Copilot's list | Start a new chat in the project's folder |
 | `installed in editable mode` | Follow the Python section of `factory guide` |
 | `GitHub refused the merge` | Your branch rules want a review. Merge on GitHub, or see `merge.admin` in the guide |
+| `hve.rpi is on, but HVE Core's RPI skills aren't in` | Install HVE Core, or set `hve.rpi` to `false` |
+| `isn't on origin/main` from `factory add --spec` | Merge the file to your main branch first |
 | A job stopped | Open it in the dashboard. It says why, and has **Try again** |
 
 ## Work on the factory itself
@@ -254,6 +313,8 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `core.py` | Job states, model choices, merge rules |
 | `engine.py` | Moves jobs along the line |
 | `tools.py` | git, GitHub, Copilot and the checks |
+| `specs.py` | Cuts a `tasks.md`, BRD or PRD into parts |
+| `hve.py` | Finds HVE Core's RPI skills and hands them to the agents |
 | `deploy.py` | Deployment |
 | `server.py`, `dashboard.html` | The dashboard |
 | `briefs/` | What each agent is told |
