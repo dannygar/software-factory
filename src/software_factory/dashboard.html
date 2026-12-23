@@ -122,6 +122,10 @@ dialog::backdrop{background:rgb(0 0 0/.55)}
 .sheet-body{padding:1.25rem 1.5rem 3rem;display:grid;gap:1.75rem}
 .panel{background:var(--raised);border-radius:.6rem;padding:1.1rem 1.25rem;display:grid;gap:.9rem}
 .panel h3{font-size:1.0625rem}
+.told{list-style:none;margin:0;padding:0;display:grid;gap:.6rem}
+.told li{border-left:3px solid var(--line);padding-left:.8rem;overflow-wrap:anywhere}
+.told li.waiting{border-color:var(--amber)}
+.told p:first-child{white-space:pre-line}
 .panel .why{white-space:pre-line;max-width:75ch}
 .row{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}
 label{display:grid;gap:.3rem;font-weight:550}
@@ -369,6 +373,7 @@ const DETOURS = {
   'review-you':['M573 83C576 130 610 146 658 157','no rounds left',586,126,'dashed'],
   'merge-you':['M808 117C808 186 750 194 718 175','needs a person',790,177,'dashed'],
   'merge-build':['M792 83C792 0 760 0 700 0H420C360 0 346 10 346 39','sent back',600,0],
+  'decision-build':['M672 49C672 10 650 0 610 0H420C360 0 346 10 346 39','your follow-up',560,0],
   'you-intake':['M680 182C672 192 660 192 640 192H230C170 192 165 170 165 127','answered',420,192,'dashed'],
   'you-build':['M692 182C688 212 670 212 640 212H400C326 212 330 150 330 85','your feedback',500,212,'dashed'],
   'you-deploy':['M712 172C800 196 882 190 882 123','merged on GitHub',806,186,'dashed'],
@@ -388,7 +393,8 @@ function rounds(job) {
   }
   return found;
 }
-const wentWrong = (from, to) => to === 'rejected' || (to === 'build' && ['gate','review','merging'].includes(from)) || (to === 'needs-human' && ['build','gate','review'].includes(from));
+const FOLLOW_UP = 'Your follow-up';
+const wentWrong = (from, to, note) => to === 'rejected' || (to === 'build' && note !== FOLLOW_UP && ['gate','review','merging'].includes(from)) || (to === 'needs-human' && ['build','gate','review'].includes(from));
 function roundNow(job) {
   if (job.error || job.stage === 'deploy-failed') return 'bad';
   if (job.stage === 'done') return Object.values(job.deploy.results).some(result => result.status === 'ok') ? 'live' : 'skip';
@@ -397,6 +403,7 @@ function roundNow(job) {
 function roundText(job, steps, next) {
   const last = steps.at(-1).stage, before = steps.at(-2)?.stage;
   if (next) {
+    if (next.note === FOLLOW_UP) return 'You added a follow-up. It went back to Build.';
     if (last === 'needs-human') return 'You sent it back to Build.';
     return `${next.note || {gate:'The tests failed', review:'Reviewers asked for changes', merging:'It couldn’t merge'}[last]}. It went back to Build.`;
   }
@@ -420,11 +427,12 @@ function filesAt(job, node, number, steps) {
   const judged = job.agents.findLast(run => run.role === 'approver')?.round === number;
   const said = only(round + 'decision.md');
   const feedback = job.history.filter(step => step.note === 'Your feedback');
+  const told = job.follow_ups.filter(({taken}) => taken && (taken.round || 1) === number && RUNS_AT[node]?.test(taken.role)).map(note => note.file);
   return {
     issue:() => only('issue.md'),
-    intake:() => [...only('intake.md'), ...agent('intake')],
-    spec:() => [...only('spec.md', 'research.md', 'critique.md'), ...agent('researcher|spec|critic')],
-    build:() => [...only(round + 'build.md'), ...agent('builder'), ...only('logs/setup.log')],
+    intake:() => [...only('intake.md'), ...only(...told), ...agent('intake')],
+    spec:() => [...only('spec.md', 'research.md', 'critique.md'), ...only(...told), ...agent('researcher|spec|critic')],
+    build:() => [...only(round + 'build.md'), ...only(...told), ...agent('builder'), ...only('logs/setup.log')],
     tests:() => only(round + 'checks.md', round + 'checks.log'),
     review:() => [...has(new RegExp(`^${round}review-.*\\.md$`)), ...agent('reviewer-[a-z0-9-]+?')],
     decision:() => [...(said.length || !judged ? said : only('decision.md')), ...agent('approver')],
@@ -449,7 +457,7 @@ function stepPanel(job, steps, next, number, node, state) {
   const runs = RUNS_AT[node] ? job.agents.filter(run => RUNS_AT[node].test(run.role) && (run.round || 1) === number) : [];
   const modelOf = role => data.models.find(setting => [role, `${role}.${job.risk}`].includes(setting.key))?.model;
   const running = state === 'now' ? Object.entries(job.activity) : [];
-  const live = running.map(([role]) => files.find(name => name.startsWith(`logs/${role}`))).find(Boolean);
+  const live = running.map(([role]) => files.findLast(name => name.startsWith(`logs/${role}`))).find(Boolean);
   const close = button('Close', () => toggleStep(job, number, node));
   close.setAttribute('aria-label', `Close ${NODES[node][0]}, round ${number}`);
   const panel = h('section', {class:'step', id:'step-panel', 'aria-labelledby':'step-title'},
@@ -476,22 +484,23 @@ function toggleStep(job, number, node) {
   $('step-panel')?.scrollIntoView({block:'nearest'});
 }
 function drawRound(job, steps, next, number) {
-  const state = {}, taken = new Map(), path = [];
+  const state = {}, taken = new Map(), path = [], relabel = {};
   if (number === 1) { state.issue = 'done'; taken.set('issue-intake', ''); path.push('GitHub issue'); }
   steps.forEach((step, index) => {
     const node = NODE_OF[step.stage], after = steps[index + 1] || next;
     if (!node) return;
     if (path.at(-1) !== NODES[node][0]) path.push(NODES[node][0]);
     if (!after) { state[node] = roundNow(job); return; }
-    const wrong = wentWrong(step.stage, after.stage), to = NODE_OF[after.stage];
+    const wrong = wentWrong(step.stage, after.stage, after.note), to = NODE_OF[after.stage];
     state[node] = wrong ? 'bad' : 'done';
     if (to && to !== node) taken.set(`${node}-${to}`, wrong ? 'back' : '');
+    if (after.note === FOLLOW_UP) relabel[`${node}-${to}`] = 'your follow-up';
   });
   if (next) path.push('back to Build');
   const shown = {...EDGES, ...Object.fromEntries(Object.entries(DETOURS).filter(([key]) => taken.has(key)))};
   const kind = key => taken.has(key) ? `taken ${taken.get(key)}` : '';
   const order = Object.keys(shown).sort((a, b) => taken.has(a) - taken.has(b));
-  const top = taken.has('merge-build') ? -10 : 8;
+  const top = taken.has('merge-build') || taken.has('decision-build') ? -10 : 8;
   const bottom = taken.has('you-build') ? 222 : ['you-intake','merge-you','you-deploy'].some(key => taken.has(key)) ? 204 : 186;
   const text = roundText(job, steps, next);
   const tip = name => svg('marker', {id:`tip-${number}-${name || 'idle'}`, viewBox:'0 0 10 10', refX:3, refY:5, markerWidth:9, markerHeight:9, markerUnits:'userSpaceOnUse', orient:'auto'}, svg('path', {d:'M0 0L10 5L0 10z', class:`tip ${name === 'back' ? 'taken back' : name}`}));
@@ -512,7 +521,7 @@ function drawRound(job, steps, next, number) {
     svg('svg', {class:'flow', viewBox:`0 ${top} 918 ${bottom - top}`, role:'group', 'aria-label':`Round ${number} path: ${path.join(', ')}`},
       svg('defs', {}, ['', 'taken', 'back'].map(tip)),
       order.map(key => svg('path', {d:shown[key][0], class:`edge ${shown[key][4] || ''} ${kind(key)}`, 'marker-end':`url(#tip-${number}-${tipOf(key)})`})),
-      order.filter(key => shown[key][1]).map(key => svg('text', {x:shown[key][2], y:shown[key][3], class:`label ${kind(key)}`}, shown[key][1])),
+      order.filter(key => shown[key][1]).map(key => svg('text', {x:shown[key][2], y:shown[key][3], class:`label ${kind(key)}`}, relabel[key] || shown[key][1])),
       Object.entries(NODES).map(([key, [label, left, middle, width]]) => {
         const mark = {done:'✓', live:'✓', bad:'!'}[state[key]];
         return clickable(svg('g', {class:`node ${state[key] || ''}`, ...nodeProps(key)},
@@ -664,7 +673,30 @@ function actions(job) {
     h('div', {class:'row'}, job.waits ? drop : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
 }
 
-const fileName = name => name.replace(/\.md$/, '').replace(/^round-(\d+)\//, 'Round $1: ').replace(/^logs\/(.*)\.log$/, 'Log: $1').replace(/^prompts\//, 'Instructions: ').replace(/^deploy\//, 'Deploy: ').replace('.log', ' log').replace('review-', 'review by ');
+// What happens to a follow-up that is sent now.
+function followUpHint(job) {
+  if (!job.live) return 'It waits here until this job goes on. The next agent that can work on it gets it.';
+  if (['intake','spec','build'].includes(job.stage)) return `The ${stations()[lastStation(job)]} agent finishes its current turn, then carries on with this in the same session. Nothing it did is lost.`;
+  return `${stations()[lastStation(job)]} is running. The builder gets this next, in a new round, and nothing merges before that.`;
+}
+function followUps(job) {
+  const open = job.stage in AT && !['needs-info','planned'].includes(job.stage);
+  if (!open && !job.follow_ups.length) return null;
+  const over = finished(job) || job.deploy.merge_commit;
+  const status = ({taken}) => taken ? `Picked up by ${stageName(taken.role)}${taken.round ? `, round ${taken.round}` : ''}` : over ? 'Not picked up: the job was over first' : 'Queued';
+  const text = h('textarea', {id:'follow-up', 'aria-describedby':'follow-up-hint'});
+  const send = button('Add to this job', async () => {
+    const value = text.value;
+    text.value = '';  // before the sheet is drawn again, which keeps what is typed
+    if (!await act('follow-up', {job_id:job.id, text:value}, 'Follow-up queued.') && $('follow-up') && !$('follow-up').value) $('follow-up').value = value;
+  });
+  return h('section', {class:'panel', 'aria-labelledby':'follow-ups-title'}, h('h3', {id:'follow-ups-title'}, 'Follow-ups'),
+    job.follow_ups.length ? h('ol', {class:'told'}, job.follow_ups.map(note => h('li', {class:note.taken || over ? '' : 'waiting'},
+      h('p', {}, note.text + (note.text.length === 300 ? '…' : '')), h('p', {class:'meta'}, `${status(note)}. Added ${clock(note.at)}.`)))) : null,
+    open && [h('label', {}, 'What else should it do?', text), h('p', {class:'meta', id:'follow-up-hint'}, followUpHint(job)), h('div', {class:'row'}, send)]);
+}
+
+const fileName = name => name.replace(/\.md$/, '').replace(/^round-(\d+)\//, 'Round $1: ').replace(/^logs\/(.*)\.log$/, 'Log: $1').replace(/^prompts\//, 'Instructions: ').replace(/^followup-/, 'Follow-up ').replace(/^deploy\//, 'Deploy: ').replace('.log', ' log').replace('review-', 'review by ');
 // A list of files beside the one being read: for a whole job, and for one stop of a round.
 function fileReader(job, names, label, title, picked) {
   const doc = h('div', {class:'doc'});
@@ -695,13 +727,13 @@ function drawSheet() {
   const isLog = file => file.name.startsWith('logs/');
   const files = job.files.filter(file => !file.name.startsWith('prompts/')).sort((a, b) => isLog(a) - isLog(b));
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, openStep && Object.keys(job.activity), files.map(file => file.name)]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, job.follow_ups, openStep && Object.keys(job.activity), files.map(file => file.name)]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
   }
   sheetKey = key;
-  const draft = $('reply')?.value, held = document.activeElement?.id;
+  const drafts = ['reply','follow-up'].map(id => [id, $(id)?.value]), held = document.activeElement?.id;
   const verdicts = Object.entries(job.reviews).map(([name, verdict]) => `${name} ${{PASS:'passed', CHANGES:'wants changes', pending:'reading'}[verdict]}`).join(', ');
   const facts = [`${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
   const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:'live', running:'deploying', queued:'next', failed:'failed', unknown:'unknown'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})`));
@@ -709,11 +741,11 @@ function drawSheet() {
   $('sheet').replaceChildren(
     h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`)),
       h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
-    h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), results), actions(job), job.kind === 'breakdown' ? null : flow(job),
+    h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), results), actions(job), followUps(job), job.kind === 'breakdown' ? null : flow(job),
       reader,
       job.agents.length ? h('table', {}, h('caption', {hidden:true}, 'Agent runs'), h('thead', {}, h('tr', {}, h('th', {}, 'Agent'), h('th', {}, 'Model'), h('th', {class:'num'}, 'Round'), h('th', {class:'num'}, 'Time'), h('th', {class:'num'}, 'Credits'))),
         h('tbody', {}, job.agents.map(run => h('tr', {}, h('td', {}, run.role), h('td', {}, run.model), h('td', {class:'num'}, String(run.round || '')), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.credits.toFixed(1)))))) : null));
-  if (draft && $('reply')) { $('reply').value = draft; if (held === 'reply') $('reply').focus(); }
+  for (const [id, draft] of drafts) if (draft && $(id)) { $(id).value = draft; if (held === id) $(id).focus(); }
   if (held?.startsWith('step-')) $(held)?.focus({preventScroll:true});
   const readable = files.filter(file => file.name.endsWith('.md'));
   const pick = files.some(file => file.name === openFile) ? openFile : (readable.at(-1) || files.at(-1))?.name;
