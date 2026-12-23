@@ -44,10 +44,10 @@ RISKS = ("low", "medium", "high")
 # which agent has taken each. landed: the factory merged it, not a person. notices: what the operator should
 # know about it, by topic. left_out: what intake cut from the issue, and left_issue the issue that keeps it.
 # suggestions: what the approver would do next, each with its issue once someone wants it. evidence: the PR has
-# the comment that says how it was checked.
+# the comment that says how it was checked. hve: each HVE Core that its agents worked by, oldest first.
 ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
          "follow_ups": [], "landed": False, "notices": {}, "left_out": "", "left_issue": None,
-         "suggestions": [], "evidence": False}
+         "suggestions": [], "evidence": False, "hve": []}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.

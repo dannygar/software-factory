@@ -251,6 +251,10 @@ copilot plugin marketplace add microsoft/hve-core
 copilot plugin install hve-core@hve-core
 ```
 
+The first command follows HVE Core's newest state. For a fixed version, add the marketplace with a tag, such as
+`microsoft/hve-core#v4.0.0`, or `microsoft/hve-core#release/stable` for its releases. Both of HVE Core's layouts work: one
+skill for each phase, and the newer single skill. `factory doctor` shows which one it found, and each job keeps it.
+
 ```json
 "hve": { "rpi": true }
 ```
@@ -306,6 +310,7 @@ word in the dashboard.
 | `installed in editable mode` | Follow the Python section of `factory guide` |
 | `GitHub refused the merge` | Your branch rules want a review. Merge on GitHub, or see `merge.admin` in the guide |
 | `hve.rpi is on, but HVE Core's RPI skills aren't in` | Install HVE Core, or set `hve.rpi` to `false` |
+| `hve.rpi is on, but HVE Core` … `lacks`, or `keeps its RPI skills where this factory doesn't look` | Update HVE Core and the factory, or set `hve.rpi` to `false` |
 | `isn't on origin/main` from `factory add --spec` | Merge the file to your main branch first |
 | A job stopped | Open it in the dashboard. It says why, and has **Try again** |
 

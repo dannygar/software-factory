@@ -29,14 +29,14 @@ def field(report: str, name: str, allowed: tuple[str, ...]) -> str:
 
 class Engine:
     def __init__(self, config: dict, store: Store, *, briefs: dict[str, str], processes, git, github, agents,
-                 checks, deployer, worktree_root: Path, skills: dict | None = None, demo: bool = False):
+                 checks, deployer, worktree_root: Path, skills: dict | None = None, hve: str = "", demo: bool = False):
         self.config, self.store, self.demo = config, store, demo
         self.processes, self.git, self.github = processes, git, github
         self.agents, self.checks, self.deployer = agents, checks, deployer
         self.worktree_root = Path(worktree_root)
         self.models = Models(config, store.root / "models.json")
         self.briefs = briefs
-        self.rpi, self.skills = config["hve"]["rpi"], skills or {}
+        self.rpi, self.skills, self.hve = config["hve"]["rpi"], skills or {}, hve
         if self.rpi and not self.skills:
             raise FactoryError("hve.rpi is on, but no RPI skills were loaded.")
         missing = {setting["key"].split(".")[0] for setting in self.models.settings()} - set(briefs)
@@ -320,6 +320,8 @@ class Engine:
         brief = self.briefs[role]
         if self.rpi and role in self.skills:
             brief += f"\n\n{self._hand_over(folder, self.skills[role])}\n"
+            if self.hve and self.hve not in job["hve"]:
+                self.store.update(job["id"], lambda saved: saved["hve"].append(self.hve))
         # Work can't be judged by something that nobody has been asked to build yet.
         told = [note["file"] for note in job["follow_ups"] if note["taken"]]
         new = [] if judge else [note["file"] for note in job["follow_ups"] if not note["taken"]]
@@ -395,8 +397,8 @@ class Engine:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8", newline="\n")
         return ("## How to work: HVE Core RPI\n\nWork by the method in this skill. Read all of "
-                f"{folder / 'skills' / skill.name / 'SKILL.md'} and the files it links to, in parts when they're "
-                f"long.\n\n{skill.notes}")
+                f"{folder / 'skills' / skill.name / 'SKILL.md'} and the other files in its folder, in parts "
+                f"when they're long.\n\n{skill.notes}")
 
     def _deploy_text(self, job: dict) -> str:
         if not self.config["deploy"]["environments"]:

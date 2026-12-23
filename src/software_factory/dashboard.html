@@ -833,7 +833,8 @@ function phaseGroup(job, phase, group, current) {
     const reader = names.length && fileReader(job, names, `Files: ${phase.title}${group.round ? `, round ${group.round}` : ''}`, fileName, name => folds.set(`${key} file`, name));
     // While an agent runs, its log is what's new.
     const log = current && Object.keys(job.activity).map(role => names.findLast(name => name.startsWith(`logs/${role}`))).find(Boolean);
-    const files = fold(`${key} files`, 'Files, logs and cost', Boolean(log), [group.runs.length ? runTable(group.runs.map(index => job.agents[index])) : null, reader].filter(Boolean));
+    const files = fold(`${key} files`, 'Files, logs and cost', Boolean(log), [group.runs.length ? runTable(group.runs.map(index => job.agents[index])) : null,
+      group.runs.length && job.hve.length ? h('p', {class:'meta'}, `This job plans, builds and reviews with HVE Core ${job.hve.join(', then ')}.`) : null, reader].filter(Boolean));
     const load = () => { if (files.open && reader && !reader.current) reader.open(names.includes(folds.get(`${key} file`)) ? folds.get(`${key} file`) : log || names[0]); };
     files.addEventListener('toggle', load);
     load();
@@ -875,7 +876,7 @@ function drawSheet() {
   const job = data.jobs.find(found => found.id === openJob);
   if (!job) return;
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
