@@ -162,6 +162,7 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | Choose AI models for each stop | **Models** in the dashboard |
 | Stop it | `factory stop`. Jobs keep their progress |
 | Upgrade it | `factory stop` in each project where it's running, then `uv tool upgrade software-factory` |
+| Go back to an earlier version | `factory stop`, then `uv tool install --force git+https://github.com/dannygar/software-factory@v0.1.0` with the [version](https://github.com/dannygar/software-factory/tags) you want. Leave out `@v0.1.0` to get the newest again |
 
 ### Inside a job
 
