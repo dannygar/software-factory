@@ -43,6 +43,9 @@ class Processes:
 
     def run(self, args, cwd, *, job_id="", env=None, timeout=None, log: Path | None = None, merge=True) -> Result:
         """Run to completion. Output goes through files, so a chatty child can't block."""
+        # uv's python.exe sets PYTHONHOME to its own version, which breaks a venv built on another one.
+        env = {key: value for key, value in (os.environ if env is None else env).items()
+               if key.upper() != "PYTHONHOME"}
         with tempfile.TemporaryDirectory() as temp:
             out_path = Path(log) if log else Path(temp) / "out"
             out_path.parent.mkdir(parents=True, exist_ok=True)

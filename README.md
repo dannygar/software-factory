@@ -161,6 +161,32 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | Stop it | `factory stop`. Jobs keep their progress |
 | Upgrade it | `factory stop` in each project where it's running, then `uv tool upgrade software-factory` |
 
+### Inside a job
+
+The dashboard shows one line for each job. Choose a job to open its details:
+
+![A job's details: the deploy choices, then a flow diagram for each of its three rounds. Tests failed in round 1, a reviewer asked for changes in round 2, and round 3 merged and waits for a deploy choice](docs/job.png)
+
+- **What it needs from you:** answer a question, approve, send it back, try again or deploy. While a job is running, you
+  can stop it here.
+- **Flow:** one diagram for each round, newest first. Each caption says how the round ended.
+- **Files and agent runs:** every report and log the job wrote, then the model, time and credits of each agent run.
+
+| In a flow diagram | Means |
+|-------------------|-------|
+| Bright path, ✓ | The round went this way |
+| Red, **!** | It was sent back, dropped or stopped here |
+| Filled amber | Running now |
+| Amber outline | Waiting: for you, or for a free slot |
+| Green outline, ✓ | Deployed |
+| Dotted outline | Finished without a deploy |
+| Faint | Not part of this round |
+
+Intake and Spec run once, so later rounds start at Build. Rarer paths, such as a blocked builder or your feedback,
+appear only when a round takes them.
+
+### Good to know
+
 It works only while your computer is on and the factory is running. Each project has its own dashboard, so several can
 run side by side.
 
