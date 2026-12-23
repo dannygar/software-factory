@@ -7,6 +7,7 @@ import copy
 import http.client
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -450,6 +451,45 @@ class TestDeployCommands:
         assert (folder / "copy").read_text() == "kept"
         assert (folder / "repo" / "cloud" / "settings").exists()
         assert not (folder / "wt" / "_deploy" / "cloud").exists()
+
+    @pytest.mark.parametrize("code", [0, 1])
+    def test_azd_environments_are_copied_and_changes_come_back(self, ship, code):
+        """azd refuses a linked .azure folder."""
+        deploy, _, folder = ship
+        repo = folder / "repo"
+        (repo / ".gitignore").write_text(".azure/\n")
+        git("commit", "-am", "ignore azd", cwd=repo)
+        mine = repo / ".azure" / "live" / ".env"
+        mine.parent.mkdir(parents=True)
+        mine.write_text('IMAGE="old"\nFLAG="a"\n')
+        azd = ("import pathlib, sys; copy = pathlib.Path('.azure'); mine = pathlib.Path(sys.argv[1]);"
+               "assert not (copy.is_junction() or copy.is_symlink());"
+               "(copy / 'live' / '.env').write_text('FLAG=\"b\"\\nIMAGE=\"new\"\\nADDED=\"x\"\\n');"
+               "mine.write_text(mine.read_text().replace('\"a\"', '\"theirs\"')); sys.exit(int(sys.argv[2]))")
+        target = [{"name": "a", "run": [sys.executable, "-c", azd, str(mine), str(code)]}]
+        if code:
+            with pytest.raises(FactoryError, match="failed to deploy"):
+                deploy(target, links=[".azure"])
+        else:
+            deploy(target, links=[".azure"])
+        assert mine.read_text() == 'IMAGE="new"\nFLAG="theirs"\nADDED="x"\n'
+        assert not (folder / "wt" / "_deploy" / ".azure").exists()
+
+    def test_azd_changes_left_by_a_crash_are_saved(self, ship):
+        deploy, _, folder = ship
+        repo = folder / "repo"
+        (repo / ".gitignore").write_text(".azure/\n")
+        git("commit", "-am", "ignore azd", cwd=repo)
+        mine, left = repo / ".azure" / "live" / ".env", folder / "wt" / "_deploy" / ".azure" / "live"
+        for path in (mine.parent, left):
+            path.mkdir(parents=True)
+        for path, text in ((mine, "old"), (left / ".env.before", "old"), (left / ".env", "new")):
+            path.write_text(f'IMAGE="{text}"\n')
+        shutil.move(folder / "wt" / "_deploy", folder / "crashed")
+        deploy([{"name": "a", "run": [sys.executable, "-c", ""]}], links=[".azure"])
+        shutil.copytree(folder / "crashed", folder / "wt" / "_deploy", dirs_exist_ok=True)
+        deploy([{"name": "a", "run": [sys.executable, "-c", ""]}], links=[".azure"])
+        assert mine.read_text() == 'IMAGE="new"\n'
 
     def test_leftovers_do_not_block_or_reach_the_next_deploy(self, ship):
         deploy, _, folder = ship

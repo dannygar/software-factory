@@ -4,11 +4,27 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import shutil
 from pathlib import Path
 
 from .core import FactoryError, matches
 from .project import fill, placeholders
 from .tools import Git, Processes, program, venv_python
+
+
+# Beside each copied azd .env: how it was before the deploy.
+BEFORE = ".env.before"
+
+
+def is_azd(name: str) -> bool:
+    """azd refuses a .azure folder that is a link, so a deploy works on a copy of it."""
+    return Path(name).name == ".azure"
+
+
+def env_lines(path: Path) -> dict[str, str]:
+    """An azd .env file's lines by key. azd writes each value on one line."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    return {line.split("=", 1)[0]: line for line in lines if "=" in line}
 
 
 def names(config: dict) -> list[str]:
@@ -52,6 +68,7 @@ class Deployer:
         # A crash can leave links behind. They must be gone before the checkout is cleaned,
         # or cleaning could reach the folders they point at.
         self._unlink(links)
+        self._return_copies()
         left = [str(link) for link in links if link.is_symlink() or link.is_junction()]
         if left:
             raise FactoryError(f"Remove {', '.join(left)} by hand. It links to a folder in your main checkout.")
@@ -59,7 +76,7 @@ class Deployer:
         chosen = [target for target in self.config["deploy"]["targets"] if target["name"] in targets]
         try:
             for name in self.config["deploy"]["links"]:
-                self._link(name)
+                self._copy(name) if is_azd(name) else self._link(name)
             # Every check comes before the first deploy, so a refusal can't stop it halfway.
             for target in chosen:
                 self._step("before", target, env, commit, job_id, log)
@@ -68,6 +85,7 @@ class Deployer:
                 self._step("after", target, env, commit, job_id, log)
         finally:
             self._unlink(links)
+            self._return_copies()
         return f"Deployed {', '.join(target['name'] for target in chosen)}."
 
     def _step(self, kind: str, target: dict, env: str, commit: str, job_id: str, log: Path) -> None:
@@ -97,6 +115,41 @@ class Deployer:
         hidden = self.config["deploy"]["unset_env"]
         return {key: value for key, value in os.environ.items()
                 if not any(fnmatch.fnmatchcase(key.upper(), pattern.upper()) for pattern in hidden)}
+
+    def _copy(self, name: str) -> None:
+        source, copy = self.main / name, self.folder / name
+        if not source.is_dir():
+            raise FactoryError(f"deploy.links names {name}, but {source} isn't a folder.")
+        if copy.exists():
+            raise FactoryError(f"{copy} already exists, so {name} can't be copied there.")
+        copy.mkdir(parents=True)
+        # First, because it also marks the copy as the factory's own.
+        for env in source.glob("*/.env"):
+            (copy / env.parent.name).mkdir()
+            shutil.copy2(env, copy / env.parent.name / BEFORE)
+        shutil.copytree(source, copy, dirs_exist_ok=True)
+
+    def _return_copies(self) -> None:
+        """Save what azd changed to the main checkout, then remove the copies: they hold secrets.
+
+        Also runs before a deploy, for a copy that a crash left behind.
+        """
+        for name in filter(is_azd, self.config["deploy"]["links"]):
+            copy = self.folder / name
+            ours = copy.is_dir() and (any(copy.glob(f"*/{BEFORE}")) or not any(copy.iterdir()))
+            if not ours:
+                continue
+            for before in copy.glob(f"*/{BEFORE}"):
+                target = self.main / name / before.parent.name / ".env"
+                old, new, current = env_lines(before), env_lines(before.with_name(".env")), env_lines(target)
+                # Someone may have changed a value in the main checkout meanwhile. Theirs stays.
+                changed = {key: line for key, line in new.items()
+                           if line != old.get(key) and current.get(key) == old.get(key)}
+                if changed:
+                    temp = target.with_name(".env.factory-tmp")
+                    temp.write_text("\n".join({**current, **changed}.values()) + "\n", encoding="utf-8", newline="\n")
+                    os.replace(temp, target)
+            shutil.rmtree(copy)
 
     def _link(self, name: str) -> None:
         """Make an ignored folder of the main checkout, such as cloud settings, appear in this one."""

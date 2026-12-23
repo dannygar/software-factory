@@ -114,7 +114,8 @@ With a `uv.lock`, `uv run pytest` does this by itself.
 - `before` runs for every target before any of them deploys, so a refusal stops everything. `after` checks one target.
 - Commands run in a clean checkout of the latest merged code, with your real sign-ins.
 - `links` names ignored folders of the main checkout that a deploy needs, such as `.azure`. They're linked in while it
-  runs.
+  runs. A folder named `.azure` is copied instead, because `azd` refuses a linked one. What `azd` changes in it is saved
+  back afterwards, unless you changed the same value meanwhile.
 - `unset_env` hides environment variables from deploys, such as `SKIP_*` switches you may have set in your shell.
 - `ignore_paths` lists files that never cause a deploy. `manual_paths` shows an instruction when a job touches them.
 - `default` is what a job does after its merge unless you say otherwise: `ask`, `none`, `all` or environment names.
