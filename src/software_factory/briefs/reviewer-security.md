@@ -27,3 +27,5 @@ Numbered: file and line, the attack, the damage, and the fix (CHANGES only).
 ## Notes
 Optional hardening.
 ```
+
+The summary is posted on the pull request, which may be public, so never quote secrets or private data in it.

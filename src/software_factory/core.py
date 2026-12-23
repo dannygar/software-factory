@@ -21,10 +21,11 @@ TRANSITIONS = {
     "needs-info": {"intake", "rejected"},
     "planned": {"intake", "done", "rejected"},
     "spec": {"build", "needs-info", "rejected"},
-    "build": {"gate", "needs-human", "rejected"},
-    "gate": {"review", "build", "needs-human", "rejected"},
-    "review": {"approve", "build", "needs-human", "rejected"},
-    "approve": {"merging", "build", "needs-human", "rejected"},
+    # From build on, a person can merge the PR on GitHub at any moment.
+    "build": {"gate", "needs-human", "deploy", "rejected"},
+    "gate": {"review", "build", "needs-human", "deploy", "rejected"},
+    "review": {"approve", "build", "needs-human", "deploy", "rejected"},
+    "approve": {"merging", "build", "needs-human", "deploy", "rejected"},
     "merging": {"deploy", "build", "needs-human", "rejected"},
     "needs-human": {"build", "merging", "deploy", "rejected"},
     "deploy": {"deploying", "done"},
@@ -40,9 +41,13 @@ RISKS = ("low", "medium", "high")
 # kind: "change", or "breakdown" for a document that becomes other jobs. spec: the file it came from.
 # part: names the piece of that file. after: the job that has to merge first. parts: what a breakdown
 # proposes. steps: what the Spec stop has finished. follow_ups: what the operator added while it ran, and
-# which agent has taken each.
+# which agent has taken each. landed: the factory merged it, not a person. notices: what the operator should
+# know about it, by topic. left_out: what intake cut from the issue, and left_issue the issue that keeps it.
+# suggestions: what the approver would do next, each with its issue once someone wants it. evidence: the PR has
+# the comment that says how it was checked.
 ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
-         "follow_ups": []}
+         "follow_ups": [], "landed": False, "notices": {}, "left_out": "", "left_issue": None,
+         "suggestions": [], "evidence": False}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.

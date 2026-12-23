@@ -43,3 +43,5 @@ The commands you ran and their results. Say what you didn't check.
 ## Blocked
 What a person has to do (BLOCKED only).
 ```
+
+The summary is posted on the pull request, which may be public, so never quote secrets or private data in it.

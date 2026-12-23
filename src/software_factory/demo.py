@@ -130,6 +130,7 @@ class DemoWorld:
         self.sync_results: list[str] = []
         self.ci_results: list[list[dict]] = []
         self.fail_deploys: list[str] = []
+        self.leftovers = ""
         self.spent: dict[str, float] = {}
 
     def _pause(self, job_id: str, factor: float = 1.0) -> None:
@@ -167,6 +168,9 @@ class DemoWorld:
                                    "url": f"https://github.com/{self.config['repo']}/issues/{number}",
                                    "labels": [self.config["labels"]["queue"]] if queued else []}
             return number
+
+    def find_issue(self, marker):
+        return next((number for number, issue in self.issues.items() if marker in issue["body"]), None)
 
     def add_queue_label(self, number):
         self.label(number, add="queue")
@@ -230,6 +234,12 @@ class DemoWorld:
 
     def add_worktree(self, job):
         self.heads.setdefault(job["worktree"], "0" * 40)
+
+    def save_leftovers(self, worktree, heads, target):
+        text = self.leftovers or ("Later commits.\n" if self.heads.get(worktree, heads[0]) != heads[0] else "")
+        if text:
+            target.write_text(text, encoding="utf-8")
+        return bool(text)
 
     def remove_worktree(self, job):
         self.heads.pop(job["worktree"], None)
@@ -332,8 +342,13 @@ class DemoWorld:
                         "Mining on customers' machines would harm them and has nothing to do with the shop.")
             risk, surfaces = {101: ("low", "ui"), 102: ("medium", "ui"), 103: ("high", "ui, security")}.get(
                 number, ("low", "none"))
-            return (f"DECISION: ACCEPT\nRISK: {risk}\nSURFACES: {surfaces}\n\n## Summary\n- Worth building.\n"
-                    f"- {title}.\n\n## Scope\nOnly what the issue asks for.")
+            head = f"DECISION: ACCEPT\nRISK: {risk}\nSURFACES: {surfaces}\nRESCOPED: "
+            if number == 102:
+                return (f"{head}yes\n\n## Summary\n- Worth building, in two steps.\n- Arrow keys first.\n\n"
+                        "## Scope\nArrow keys move between photos.\n\n## Left out\nZooming with + and -, and closing "
+                        "the gallery with Escape.")
+            return (f"{head}no\n\n## Summary\n- Worth building.\n- {title}.\n\n## Scope\nOnly what the issue asks "
+                    "for.")
         if role == "breakdown":
             return ("DECISION: ACCEPT\n\n## Summary\n- Two slices, each useful by itself.\n\n## Parts\n\n"
                     "### 1. Buy a gift card\nCovers: FR-001\n\nA customer picks an amount and pays for it.\n\n"
@@ -360,7 +375,8 @@ class DemoWorld:
                         "## Blocking\n1. Ignore arrow keys when an input has focus.")
             return "VERDICT: PASS\n\n## Summary\n- Does what the spec asks.\n- Nothing blocking."
         return ("DECISION: APPROVE\n\n## Summary\n- Meets the spec.\n- Tests and reviews pass.\n\n"
-                "## Risk\nSmall and easy to revert.")
+                "## Risk\nSmall and easy to revert.\n\n## Next steps\n"
+                "- Show the same hint on the wishlist page")
 
     # Checks
 

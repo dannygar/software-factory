@@ -272,6 +272,26 @@ class Git:
         else:
             self("worktree", "add", "-b", job["branch"], str(path), self.upstream)
 
+    def save_leftovers(self, worktree, heads: list[str], target: Path) -> bool:
+        """Write what a checkout holds beyond a PR as a patch. Only for one that is about to be removed.
+
+        ``heads`` are the commits to compare with, best one first: someone may have updated the PR on GitHub, and
+        then its last commit isn't here.
+        """
+        if not Path(worktree).exists():
+            return False
+        # An agent that was stopped halfway through a git command leaves its lock behind.
+        lock = self("rev-parse", "--path-format=absolute", "--git-path", "index.lock", cwd=worktree)
+        Path(lock).unlink(missing_ok=True)
+        self("add", "-A", cwd=worktree)
+        base = next((head for head in heads if self._run(["cat-file", "-e", f"{head}^{{commit}}"], worktree).code == 0),
+                    self.upstream)
+        self("diff", "--cached", "--binary", "--no-ext-diff", f"--output={target}", base, cwd=worktree)
+        if target.stat().st_size:
+            return True
+        target.unlink()
+        return False
+
     def remove_worktree(self, job: dict) -> None:
         """Best effort: the work is merged or dropped, so leftovers only cost disk."""
         self("worktree", "remove", "--force", job["worktree"], check=False)
@@ -391,6 +411,12 @@ class GitHub:
         label = ["--label", self.config["labels"]["queue"]] if queued else []
         url = self._gh("issue", "create", "-R", self.repo, "--title", title, *label, body=body).out.strip()
         return int(url.rsplit("/", 1)[1])
+
+    def find_issue(self, marker: str) -> int | None:
+        """The issue whose text holds ``marker``, among the newest ones. Search would lag behind."""
+        found = self._json("issue", "list", "-R", self.repo, "--state", "all", "--limit", "100", "--json",
+                           "number,body")
+        return next((issue["number"] for issue in found if marker in issue["body"]), None)
 
     def add_queue_label(self, number: int) -> None:
         self._gh("issue", "edit", str(number), "-R", self.repo, "--add-label", self.config["labels"]["queue"])

@@ -37,6 +37,7 @@ ACTIONS = {
     "deploy": ("request_deploy", {"job_id": str, "environments": list, "commit": str, "confirm": dict}),
     "set-models": ("set_models", {"models": dict}),
     "finish": ("finish", {"job_id": str}),
+    "create-next-step": ("create_next_step", {"job_id": str, "index": int, "build": bool}),
 }
 
 

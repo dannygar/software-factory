@@ -28,3 +28,5 @@ Numbered: where it is, who it hurts and how, and the fix (CHANGES only).
 ## Notes
 Optional suggestions, and anything to check on a screen.
 ```
+
+The summary is posted on the pull request, which may be public, so never quote secrets or private data in it.
