@@ -498,7 +498,7 @@ class GitHub:
 @dataclass
 class AgentRun:
     text: str
-    credits: float  # of the whole session so far, because that is what Copilot counts
+    credits: float | None  # of the whole session so far, because that is what Copilot counts. None: it didn't say
     session: str
 
 
@@ -545,20 +545,40 @@ class Agents:
         if judge:
             # Otherwise Copilot follows instruction files in the checkout, which the branch may have rewritten.
             args.append("--no-custom-instructions")
-        minutes = self.config["agent_timeout_minutes"]
+        minutes, spent = self.config["agent_timeout_minutes"], None
         # The work is done by the time a report turns out to be missing, so ask for it before giving up.
         for ask in (f"Read the file {prompt_file} in full and do exactly what it says.", self.REMINDER):
             usage.unlink(missing_ok=True)
-            result = self.processes.run(
-                [*args, "-p", ask], cwd, job_id=job_id, env=self.sealed_env(), log=log, merge=False,
-                timeout=60 * minutes.get(role, minutes["default"]))
-            spent = read_credits(usage)
-            if result.code != 0:
-                detail = (result.err or result.out).strip()[-600:]
-                raise FactoryError(f"The {role} agent failed (exit {result.code}): {detail}")
-            if REPORT.search(result.out):
-                break
-        return AgentRun(extract_report(result.out, role), spent, session)
+            try:
+                try:
+                    result = self.processes.run(
+                        [*args, "-p", ask], cwd, job_id=job_id, env=self.sealed_env(), log=log, merge=False,
+                        timeout=60 * minutes.get(role, minutes["default"]))
+                finally:
+                    known = read_credits(usage)
+                    spent = spent if known is None else known
+                if result.code != 0:
+                    detail = (result.err or result.out).strip()[-600:]
+                    raise FactoryError(f"The {role} agent failed (exit {result.code}): {detail}")
+                if REPORT.search(result.out) or ask == self.REMINDER:
+                    return AgentRun(extract_report(result.out, role), spent, session)
+            except FactoryError as error:
+                error.credits = spent
+                raise
+
+    @staticmethod
+    def home() -> Path:
+        """Where Copilot keeps its sessions."""
+        return Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+
+    def last_sign(self, session: str, log: Path) -> float | None:
+        """When a running agent last wrote something. None when nobody can tell."""
+        try:
+            # The log stays empty until Copilot replies, but it keeps notes of every step here.
+            times = [path.stat().st_mtime for path in (self.home() / "session-state" / session).iterdir()]
+            return max([*times, log.stat().st_mtime])
+        except OSError:
+            return None
 
     def models(self) -> list[dict]:
         """The models this account can use, asked from Copilot at most once an hour."""
@@ -637,11 +657,12 @@ def list_models(timeout: float = 30) -> list[dict]:
         child.stdout.close()
 
 
-def read_credits(path: Path) -> float:
+def read_credits(path: Path) -> float | None:
+    """None when Copilot left no figure, as it does when it's stopped."""
     try:
-        return json.loads(path.read_text(encoding="utf-8")).get("totalNanoAiu", 0) / 1e9
-    except (OSError, ValueError):
-        return 0.0
+        return json.loads(path.read_text(encoding="utf-8"))["totalNanoAiu"] / 1e9
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def extract_report(output: str, role: str) -> str:

@@ -19,7 +19,7 @@ import pytest
 
 from software_factory import cli, client, hve, specs
 from software_factory import deploy as deploying
-from software_factory.core import FactoryError, InstanceLock, Models, Store, human_reasons
+from software_factory.core import FactoryError, InstanceLock, Models, Stopped, Store, human_reasons
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
 from software_factory.deploy import Deployer
 from software_factory.engine import Engine, quote_issue, read_left_out
@@ -542,6 +542,131 @@ class TestFollowUps:
         monkeypatch.setattr(world, "_checks", fail)
         job = run(engine, 101)
         assert job["stage"] == "deploy" and job["round"] == CONFIG["max_rounds"] + 1
+
+
+class TestTelling:
+    @pytest.fixture
+    def failing(self, world, monkeypatch):
+        """Make an agent's first runs fail, and keep the session of each of its runs."""
+        def arrange(role, times=1, credits=None):
+            agent, sessions = world._agent, []
+
+            def run(**call):
+                if call["role"] != role:
+                    return agent(**call)
+                sessions.append(call["session"])
+                if len(sessions) <= times:
+                    error = FactoryError("The model fell over.")
+                    error.credits = credits
+                    world.spent[call["session"]] = credits or 0
+                    raise error
+                return agent(**call)
+            monkeypatch.setattr(world, "_agent", run)
+            return sessions
+        return arrange
+
+    @pytest.fixture
+    def waiting(self, engine, world, monkeypatch):
+        """Hold an agent's first run until it's stopped, and wait until it's there."""
+        def arrange(role, ready=lambda job: True):
+            agent, sessions = world._agent, []
+
+            def run(**call):
+                if call["role"] == role:
+                    sessions.append(call["session"])
+                    if len(sessions) == 1:
+                        while True:
+                            world._pause(call["job_id"])
+                            if world.processes.stopping(call["job_id"]):
+                                raise Stopped("Stopped by you.")
+                            time.sleep(0.01)
+                return agent(**call)
+            monkeypatch.setattr(world, "_agent", run)
+            job_id = engine.run_issue(103 if role.startswith("reviewer") else 101, "ask")
+            deadline = time.monotonic() + 20
+            while not (sessions and ready(engine.store.get(job_id))):
+                assert time.monotonic() < deadline
+                engine._start_ready_jobs()
+                time.sleep(0.01)
+            return job_id, sessions
+        return arrange
+
+    def test_a_failed_run_keeps_its_session_cost_and_outcome(self, engine, failing):
+        sessions = failing("reviewer-code", credits=1.5)
+        job = run(engine, 101)
+        failed = next(run for run in job["agents"] if run["role"] == "reviewer-code")
+        assert (failed["outcome"], failed["credits"], failed["cost_unknown"]) == ("failed", 1.5, False)
+        assert failed["error"] == "The model fell over." and failed["ended"]
+        engine.retry(job["id"])
+        job = settle(engine, job["id"])
+        assert sessions[0] == sessions[1] == failed["session"] and job["stage"] == "deploy"
+        again = [run for run in job["agents"] if run["role"] == "reviewer-code"][-1]
+        assert (again["outcome"], again["verdict"], again["credits"]) == ("ok", "PASS", 2.4)
+        assert "> The model fell over." in engine.store.read_file(job["id"], "prompts/reviewer-code-r1.md")
+
+    def test_a_session_that_keeps_failing_at_once_is_given_up(self, engine, failing):
+        sessions = failing("spec", times=2)
+        job = run(engine, 101)
+        assert job["agents"][-1]["cost_unknown"]
+        for _ in range(2):
+            engine.retry(job["id"])
+            job = settle(engine, job["id"])
+        assert sessions[0] == sessions[1] != sessions[2] and job["stage"] == "deploy"
+
+    def test_a_stopped_builder_goes_on_with_the_words_and_the_error(self, engine, failing):
+        sessions = failing("builder")
+        job = run(engine, 101)
+        engine.tell(job["id"], "Use the old API.")
+        job = settle(engine, job["id"])
+        prompt = engine.store.read_file(job["id"], "prompts/builder-r1-2.md")
+        assert "> The model fell over." in prompt and "followup-1.md (new)" in prompt
+        assert sessions[0] == sessions[1] and job["round"] == 1 and job["stage"] == "deploy"
+
+    def test_words_for_a_stopped_reviewer_do_not_start_a_round(self, engine, failing):
+        failing("reviewer-code")
+        job = run(engine, 101)
+        engine.tell(job["id"], "The rename is on purpose.")
+        job = settle(engine, job["id"])
+        assert job["round"] == 1 and job["stage"] == "deploy"
+        assert job["follow_ups"][0]["taken"] == {"role": "reviewer-code", "round": 1}
+        assert "- followup-1.md" in engine.store.read_file(job["id"], "prompts/reviewer-code-r1.md")
+        assert "followup-1.md" not in engine.store.read_file(job["id"], "prompts/approver-r1.md")
+
+    def test_an_interrupted_review_keeps_its_session_and_the_finished_ones(self, engine, world, waiting):
+        job_id, sessions = waiting("reviewer-ux", lambda job: list(job["reviews"].values()).count("PASS") == 3)
+        engine.tell(job_id, "Skip the old browsers.", now=True)
+        job = settle(engine, job_id)
+        assert job["stage"] == "needs-human" and job["round"] == 1 and sessions[0] == sessions[1]
+        assert [call[2] for call in names(world, "agent")].count("reviewer-code") == 1
+        assert job["follow_ups"][0]["taken"]["role"] == "reviewer-ux" and not job["error"]
+        assert "The operator interrupted it" in engine.store.read_file(job_id, "prompts/reviewer-ux-r1.md")
+        assert [run["outcome"] for run in job["agents"] if run["role"] == "reviewer-ux"] == ["stopped", "ok"]
+        assert job["history"][-1]["reasons"]
+
+    def test_without_an_agent_at_work_the_builder_gets_the_words_and_the_error(self, engine, world, monkeypatch):
+        checks, tried = world._checks, []
+
+        def broken(**call):
+            tried.append(call)
+            if len(tried) == 1:
+                raise FactoryError("npm isn't there.")
+            return checks(**call)
+        monkeypatch.setattr(world, "_checks", broken)
+        job = run(engine, 101)
+        assert engine.snapshot()["jobs"][0]["listeners"] == []
+        engine.tell(job["id"], "Use pnpm.")
+        job = settle(engine, job["id"])
+        assert job["round"] == 2 and job["follow_ups"][0]["taken"] == {"role": "builder", "round": 2}
+        assert "> npm isn't there." in engine.store.read_file(job["id"], "prompts/builder-r2-2.md")
+
+    def test_a_running_agent_that_writes_nothing_is_shown_as_quiet(self, engine, world, waiting, monkeypatch):
+        job_id, _ = waiting("builder")
+        assert engine.snapshot()["jobs"][0]["quiet"] == {}
+        monkeypatch.setitem(engine.config, "stall_minutes", 0)
+        monkeypatch.setattr(world, "last_sign", lambda session, log: time.time() - 60)
+        assert list(engine.snapshot()["jobs"][0]["quiet"]) == ["builder"]
+        engine.stop(job_id)
+        assert settle(engine, job_id)["error"] == "Stopped by you."
 
 
 class TestPhases:
@@ -1458,6 +1583,23 @@ class TestAgents:
     def test_a_resumed_session_is_only_charged_for_what_it_added(self, engine):
         job = run(engine, 102)
         assert [call["credits"] for call in job["agents"] if call["role"] == "builder"] == [41.5] * 3
+
+    def test_a_reminder_that_is_stopped_keeps_the_cost_of_the_run_before_it(self, tmp_path, monkeypatch):
+        calls = []
+
+        class Copilot:
+            def run(self, args, cwd, **_):
+                calls.append(args)
+                if len(calls) == 2:
+                    raise Stopped("Stopped by you.")
+                Path(args[args.index("--usage-output-file") + 1]).write_text('{"totalNanoAiu": 2000000000}')
+                return Result(0, "All done!\n")
+        monkeypatch.setattr("software_factory.tools.copilot_command", lambda: ["copilot"])
+        with pytest.raises(Stopped) as stopped:
+            Agents(Copilot(), complete({})).run(
+                job_id="j", role="spec", model="m", prompt_file=tmp_path / "p.md", extra_dir=tmp_path, cwd=tmp_path,
+                log=tmp_path / "spec.log")
+        assert len(calls) == 2 and stopped.value.credits == 2.0
 
     @pytest.mark.parametrize("second,works", [("<<<REPORT\nfound\nREPORT>>>\n", True), ("still talking\n", False)])
     def test_a_missing_report_is_asked_for_once_in_the_same_session(self, tmp_path, monkeypatch, second, works):
