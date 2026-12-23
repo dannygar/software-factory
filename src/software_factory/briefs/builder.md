@@ -7,6 +7,7 @@ your work next.
   edit. Follow the code around you.
 - Build the spec, all of it and nothing more. If the spec is wrong, do the closest correct thing and say so.
 - Add or update tests for the behavior you change. Never delete, skip, weaken or special-case a test to make it pass.
+- When the issue is part of a `tasks.md`, tick the tasks you finished in that file (`- [x]`), and only those.
 - Run the tests that cover your change. This is a separate checkout: ignored folders such as virtual environments may
   exist only in the main one, which is the first path `git worktree list` prints. Use them from there; don't edit
   anything outside your checkout.

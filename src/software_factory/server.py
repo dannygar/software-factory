@@ -24,6 +24,8 @@ ACTIONS = {
     "refresh": ("poke", {}),
     "run-issue": ("run_issue", {"number": int, "deploy": str}),
     "new-feature": ("new_feature", {"title": str, "body": str, "deploy": str}),
+    "add-spec": ("add_spec", {"path": str, "deploy": str}),
+    "accept-breakdown": ("accept_breakdown", {"job_id": str}),
     "approve": ("approve", {"job_id": str, "head": str}),
     "feedback": ("feedback", {"job_id": str, "text": str}),
     "answer": ("answer", {"job_id": str, "text": str}),
@@ -77,6 +79,8 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(engine.snapshot)
         elif url.path == "/api/models":
             self._reply(engine.available_models)
+        elif url.path == "/api/specs":
+            self._reply(engine.suggest_specs)
         elif url.path == "/api/file":
             self._reply(lambda: {"text": engine.store.read_file(query.get("job", ""), query.get("name", ""))})
         elif url.path == "/api/deploy-preview":

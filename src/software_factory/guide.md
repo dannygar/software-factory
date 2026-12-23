@@ -25,7 +25,8 @@ the steps in order, change only the files named here, and ask before committing.
 | `factory/jobs/` | Job state and logs. Ignored by git |
 | `.github/skills/factory/SKILL.md` | The `/factory` command in Copilot |
 
-Roles: `intake`, `spec`, `builder`, `reviewer-code`, `reviewer-ux`, `reviewer-ui`, `reviewer-security`, `approver`.
+Roles: `intake`, `breakdown` (cuts up a BRD or PRD), `spec`, `builder`, `reviewer-code`, `reviewer-ux`, `reviewer-ui`,
+`reviewer-security`, `approver`. With `hve.rpi` on, also `researcher` and `critic`.
 
 ## Path patterns
 
@@ -120,7 +121,8 @@ With a `uv.lock`, `uv run pytest` does this by itself.
 
 ## Agents and models
 
-- `models` sets the model for each role. Every role except `intake` can use one model, or one for each risk level:
+- `models` sets the model for each role. `breakdown` uses the `intake` model unless you
+  set its own. Every role except those two can use one model, or one for each risk level:
   `"builder": {"low": "...", "medium": "...", "high": "..."}`. The dashboard's **Models** button overrides them on one
   machine.
 - `surface_reviewers` maps what intake can flag to the reviewers it brings in. To add a reviewer named `data`, add it
@@ -130,6 +132,29 @@ With a `uv.lock`, `uv run pytest` does this by itself.
 - `blocked_commands` and `hidden_env` add to what agents may not run and which environment variables they and the checks
   can't see. The defaults cover pushing, `gh`, cloud tools, and names such as `AWS_*` and `*_TOKEN`. To lift one, name it
   in `allowed_commands` or `visible_env`; for example, `"visible_env": ["NPM_TOKEN"]` for a private registry.
+
+## HVE Core RPI
+
+```json
+"hve": { "rpi": true, "folder": "" }
+```
+
+- `rpi: true` makes the Spec, Build and code review stops work by HVE Core's Research, Plan, Implement, Review skills.
+  Install them with `copilot plugin marketplace add microsoft/hve-core`, then
+  `copilot plugin install hve-core@hve-core`. `factory doctor` shows which version it found.
+- `folder` names a copy of HVE Core to use instead of the installed plugin, absolute or from the repository root. A
+  person always merges changes to one in the repository.
+- The factory reads the skills when it starts, so restart it after you update HVE Core.
+- The skills never come from a job's checkout, so a branch can't change how it's reviewed.
+- `factory/agents/<role>.md` still adds your own rules.
+
+## Specs
+
+`factory add --spec <file>` takes a Markdown file on the base branch.
+
+- A file named `tasks.md`, or one with lines such as `- [ ] T001 Create the model`, is read as a Spec Kit task list. Each
+  `## ` section with open tasks becomes a job.
+- Any other file goes to the `breakdown` agent, and a person accepts its proposal. It proposes at most 20 jobs.
 
 ## The rest
 

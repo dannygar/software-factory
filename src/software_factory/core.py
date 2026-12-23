@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import json
 import os
@@ -16,9 +17,10 @@ ACTIVE = ("intake", "spec", "build", "gate", "review", "approve", "merging")
 FINISHED = ("done", "rejected")
 
 TRANSITIONS = {
-    "intake": {"spec", "needs-info", "rejected"},
+    "intake": {"spec", "needs-info", "planned", "rejected"},
     "needs-info": {"intake", "rejected"},
-    "spec": {"build", "rejected"},
+    "planned": {"intake", "done", "rejected"},
+    "spec": {"build", "needs-info", "rejected"},
     "build": {"gate", "needs-human", "rejected"},
     "gate": {"review", "build", "needs-human", "rejected"},
     "review": {"approve", "build", "needs-human", "rejected"},
@@ -33,6 +35,12 @@ TRANSITIONS = {
 }
 
 RISKS = ("low", "medium", "high")
+
+# Fields that came later, so jobs saved before them still load.
+# kind: "change", or "breakdown" for a document that becomes other jobs. spec: the file it came from.
+# part: names the piece of that file. after: the job that has to merge first. parts: what a breakdown
+# proposes. steps: what the Spec stop has finished.
+ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {}}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
@@ -73,7 +81,12 @@ def human_reasons(config: dict, job: dict, files: list[str], changed_lines: int)
     for surface in job.get("surfaces", []):
         if surface in rules["surfaces"]:
             reasons.append(f"It touches the {surface} surface.")
-    guarded = [path for path in files if matches(path.lower(), ALWAYS_GUARDED) or matches(path, rules["paths"])]
+    always = [*ALWAYS_GUARDED]
+    skills = config["hve"]["folder"]
+    if skills and not Path(skills).expanduser().is_absolute():
+        # Reviewers follow what's in there. The folder itself can change too, when it's a submodule.
+        always += [Path(skills).as_posix().lower(), (Path(skills) / "*").as_posix().lower()]
+    guarded = [path for path in files if matches(path.lower(), always) or matches(path, rules["paths"])]
     if guarded:
         shown = ", ".join(guarded[:5]) + (f" and {len(guarded) - 5} more" if len(guarded) > 5 else "")
         reasons.append(f"It changes guarded files: {shown}.")
@@ -98,17 +111,20 @@ class Models:
     def __init__(self, config: dict, path: Path):
         self.path = Path(path)
         self._lock = threading.Lock()
-        roles = ["intake", "spec", "builder", *(f"reviewer-{name}" for name in route(
-            config, list(config["surface_reviewers"]))), "approver"]
+        rpi = config["hve"]["rpi"]
+        # These run before intake has rated the risk, so they can't have a model for each.
+        unrated = ["intake", "breakdown"]
+        roles = [*unrated, *(["researcher"] if rpi else []), "spec", *(["critic"] if rpi else []), "builder",
+                 *(f"reviewer-{name}" for name in route(config, list(config["surface_reviewers"]))), "approver"]
         self.defaults: dict[str, str] = {}
         for role in roles:
             value = config["models"].get(role)
-            if isinstance(value, dict) and role != "intake" and set(value) == set(RISKS):
+            if isinstance(value, dict) and role not in unrated and set(value) == set(RISKS):
                 self.defaults.update({f"{role}.{risk}": value[risk] for risk in RISKS})
             elif isinstance(value, str):
                 self.defaults[role] = value
             else:
-                kinds = "a model" if role == "intake" else f"a model, or one for each of {', '.join(RISKS)}"
+                kinds = "a model" if role in unrated else f"a model, or one for each of {', '.join(RISKS)}"
                 raise FactoryError(f"factory/config.json: models.{role} needs {kinds}.")
         for key, model in self.defaults.items():
             self._check(key, model)
@@ -133,14 +149,20 @@ class Models:
         if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][\w./:-]*", model):
             raise FactoryError(f"{key}: {model!r} isn't a model name")
 
+    def _usual(self, key: str, chosen: dict[str, str]) -> str:
+        """The model without a choice of its own. The breakdown goes along with intake, as in the settings."""
+        if key == "breakdown" and self.defaults[key] == self.defaults["intake"]:
+            return chosen.get("intake", self.defaults[key])
+        return self.defaults[key]
+
     def pick(self, role: str, risk: str | None) -> str:
         key = role if role in self.defaults else f"{role}.{risk}"
         with self._lock:
-            return self._chosen.get(key, self.defaults[key])
+            return self._chosen.get(key, self._usual(key, self._chosen))
 
     def settings(self) -> list[dict]:
         with self._lock:
-            return [{"key": key, "model": self._chosen.get(key, default), "default": default}
+            return [{"key": key, "model": self._chosen.get(key, self._usual(key, self._chosen)), "default": default}
                     for key, default in self.defaults.items()]
 
     def save(self, chosen: dict[str, str], available: set[str]) -> None:
@@ -153,7 +175,7 @@ class Models:
             if available and model not in available and model not in (current[key], self.defaults[key]):
                 raise FactoryError(f"Copilot doesn't offer {model} to this account.")
         with self._lock:
-            differs = {key: model for key, model in chosen.items() if model != self.defaults[key]}
+            differs = {key: model for key, model in chosen.items() if model != self._usual(key, chosen)}
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.path.with_name(self.path.name + ".tmp")
             temp.write_text(json.dumps(differs, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -186,13 +208,14 @@ class Store:
             return self._read(job_id)
 
     def _read(self, job_id: str) -> dict:
-        return json.loads((self.folder(job_id) / "job.json").read_text(encoding="utf-8"))
+        saved = json.loads((self.folder(job_id) / "job.json").read_text(encoding="utf-8"))
+        return {**copy.deepcopy(ADDED), **saved}
 
     def _write(self, job: dict) -> None:
         job["updated"] = now()
         self.write(job["id"], "job.json", json.dumps(job, indent=2))
 
-    def create(self, issue: dict, deploy: str, worktree_root: Path) -> dict:
+    def create(self, issue: dict, deploy: str, worktree_root: Path, **fields) -> dict:
         with self._lock:
             for job in self.jobs():
                 if job["issue"] == issue["number"] and job["stage"] not in FINISHED:
@@ -214,7 +237,7 @@ class Store:
                 "build_reason": "", "builder_session": None, "agents": [],
                 "deploy": {"choice": deploy, "merge_commit": None, "files": [], "results": {}},
                 "history": [{"stage": "intake", "at": stamp, "note": ""}],
-                "created": stamp, "updated": stamp,
+                "created": stamp, "updated": stamp, **copy.deepcopy(ADDED), **fields,
             }
             self._write(job)
             return job
@@ -254,7 +277,9 @@ class Store:
 
     def files(self, job_id: str) -> list[dict]:
         folder = self.folder(job_id)
-        found = [p for p in folder.rglob("*") if p.is_file() and p.suffix in (".md", ".log")]
+        # skills/ holds what an agent was told to read, not what the job wrote.
+        found = [p for p in folder.rglob("*") if p.is_file() and p.suffix in (".md", ".log")
+                 and p.relative_to(folder).parts[0] != "skills"]
         found.sort(key=lambda p: p.stat().st_mtime)
         return [{"name": p.relative_to(folder).as_posix(), "size": p.stat().st_size} for p in found]
 

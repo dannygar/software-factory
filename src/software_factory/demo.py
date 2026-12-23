@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from .core import FactoryError, Stopped
+from .hve import ROLES, Skill, notes
 from .project import complete
 from .tools import AgentRun, extract_report
 
@@ -47,6 +49,47 @@ FILES = {
     103: ["api/auth/email.py", "web/src/profile.js"],
     106: ["docs-site/returns.html"],
 }
+
+PRD = "docs/prds/gift-cards.md"
+TASKS = "specs/001-wishlist/tasks.md"
+DOCUMENTS = {
+    PRD: """# Gift cards
+
+## Functional Requirements
+
+- FR-001: A customer can buy a gift card for a chosen amount.
+- FR-002: A customer can pay with a gift card at checkout.
+- FR-003: A customer can see what is left on a gift card.
+- FR-004: Support can block a gift card that was lost.
+""",
+    TASKS: """# Tasks: Wishlist
+
+## Phase 1: Setup (Shared Infrastructure)
+
+- [x] T001 Create the wishlist folder in web/src/wishlist/
+
+## Phase 2: Foundational (Blocking Prerequisites)
+
+- [ ] T002 Create the Wishlist model in api/wishlist/model.py
+
+## Phase 3: User Story 1 - Save an item for later (Priority: P1) MVP
+
+**Goal**: A customer saves an item from its page.
+
+**Independent Test**: Save an item, reload, and find it on the list.
+
+- [ ] T003 [P] [US1] Add the save endpoint in api/wishlist/routes.py
+- [ ] T004 [US1] Add the save button in web/src/item.js
+""",
+    "specs/001-wishlist/plan.md": "# Plan: Wishlist\n",
+    "specs/001-wishlist/spec.md": "# Feature Specification: Wishlist\n",
+}
+
+
+def demo_skills() -> dict[str, Skill]:
+    """Stand-ins, because the demo has to work without HVE Core."""
+    return {role: Skill(name, {"SKILL.md": f"The demo's stand-in for {name}.\n"}, notes(role))
+            for role, name in ROLES.items()}
 
 
 class DemoProcesses:
@@ -87,6 +130,7 @@ class DemoWorld:
         self.sync_results: list[str] = []
         self.ci_results: list[list[dict]] = []
         self.fail_deploys: list[str] = []
+        self.spent: dict[str, float] = {}
 
     def _pause(self, job_id: str, factor: float = 1.0) -> None:
         end = time.monotonic() + self.delay * factor
@@ -115,13 +159,13 @@ class DemoWorld:
         return {**self.issues[number], "comments": list(self.issues[number]["comments"]),
                 "labels": list(self.issues[number]["labels"])}
 
-    def create_issue(self, title, body):
+    def create_issue(self, title, body, queued=True):
         with self.lock:
             number = max(self.issues) + 1
             self.issues[number] = {**self.issues[101], "number": number, "title": title, "body": body, "comments": [],
                                    "state": "OPEN",
                                    "url": f"https://github.com/{self.config['repo']}/issues/{number}",
-                                   "labels": [self.config["labels"]["queue"]]}
+                                   "labels": [self.config["labels"]["queue"]] if queued else []}
             return number
 
     def add_queue_label(self, number):
@@ -224,7 +268,15 @@ class DemoWorld:
         return self.main
 
     def base_file(self, name):
-        return ""
+        return DOCUMENTS.get(name, "")
+
+    def documents(self):
+        return list(DOCUMENTS)
+
+    def spec(self, name):
+        if name not in DOCUMENTS:
+            raise FactoryError(f"{name} isn't on {self.upstream}.")
+        return DOCUMENTS[name]
 
     def contains(self, ancestor, commit, cwd=None):
         return True
@@ -262,8 +314,11 @@ class DemoWorld:
         body = self._story(role, number, turn, len(self.issues[number]["comments"]))
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(f"[demo] {role} on {model}\n<<<REPORT\n{body}\nREPORT>>>\n", encoding="utf-8")
-        credits = {"builder": 41.5, "spec": 12.0, "approver": 6.2, "intake": 4.1}.get(role, 2.4)
-        return AgentRun(extract_report(log.read_text(encoding="utf-8"), role), credits, session or "demo")
+        credits = {"builder": 41.5, "spec": 12.0, "researcher": 7.3, "critic": 5.8, "approver": 6.2,
+                   "intake": 4.1}.get(role, 2.4)
+        session = session or str(uuid.uuid4())
+        self.spent[session] = self.spent.get(session, 0) + credits
+        return AgentRun(extract_report(log.read_text(encoding="utf-8"), role), self.spent[session], session)
 
     def _story(self, role, number, turn, comments):
         title = self.issues[number]["title"]
@@ -278,6 +333,19 @@ class DemoWorld:
                 number, ("low", "none"))
             return (f"DECISION: ACCEPT\nRISK: {risk}\nSURFACES: {surfaces}\n\n## Summary\n- Worth building.\n"
                     f"- {title}.\n\n## Scope\nOnly what the issue asks for.")
+        if role == "breakdown":
+            return ("DECISION: ACCEPT\n\n## Summary\n- Two slices, each useful by itself.\n\n## Parts\n\n"
+                    "### 1. Buy a gift card\nCovers: FR-001\n\nA customer picks an amount and pays for it.\n\n"
+                    "### 2. Pay with a gift card\nCovers: FR-002, FR-003\n\nCheckout takes the code and shows "
+                    "what is left.")
+        if role == "researcher":
+            return (f"RESEARCH: READY\n\n## Summary\n- {title}.\n- The code already has what this needs.\n\n"
+                    "## Recommendation\nExtend the component that shows it today.")
+        if role == "critic":
+            if number == 103:
+                return ("VERDICT: REVISE\n\n## Summary\n- One gap.\n\n## Findings\n"
+                        "1. PC-001: The old address must keep working until the new one is confirmed.")
+            return "VERDICT: PASS\n\n## Summary\n- A builder can start from this."
         if role == "spec":
             return (f"SPEC: READY\n\n## Summary\n- {title}.\n- Three acceptance criteria, each with a test.\n\n"
                     "## Acceptance criteria\n1. The change is visible where the issue asks.\n"
