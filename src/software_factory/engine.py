@@ -7,6 +7,8 @@ import shutil
 import threading
 import time
 import traceback
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import deploy as deploying
@@ -25,6 +27,10 @@ def field(report: str, name: str, allowed: tuple[str, ...]) -> str:
     if value not in allowed:
         raise FactoryError(f"The report has no valid {name} line (expected one of {', '.join(allowed)}).")
     return value
+
+
+def is_judge(role: str) -> bool:
+    return role in ("critic", "approver") or role.startswith("reviewer-")
 
 
 class Engine:
@@ -53,6 +59,8 @@ class Engine:
         self._landing: set[str] = set()
         # Jobs that were stopped because a person merged or closed their PR, with that PR. Guarded by _state.
         self._ended: dict[str, dict] = {}
+        # Jobs whose agents are being stopped to hear something and then go on, with those agents. Guarded by _state.
+        self._interrupted: dict[str, list[str]] = {}
         self._state = threading.RLock()
         # Held while issues become jobs, so the queue can't claim one the operator is adding.
         self._admission = threading.RLock()
@@ -73,6 +81,8 @@ class Engine:
             if set(deploying.planned(job["deploy"]["choice"])) - known:
                 # The settings changed since; asking is always safe.
                 self.store.update(job["id"], lambda saved: saved["deploy"].update(choice="ask"))
+            if any(run.get("outcome", "ok") is None for run in job["agents"]):
+                self.store.update(job["id"], _end_open_runs)
             if job["stage"] == "deploying":
                 for result in job["deploy"]["results"].values():
                     if result["status"] in ("running", "queued"):
@@ -267,6 +277,7 @@ class Engine:
             if self.closing or self.live(job_id):
                 return
             self.processes.clear_stop(job_id)
+            self._interrupted.pop(job_id, None)
             thread = threading.Thread(target=target, name=job_id, daemon=True)
             self._threads[job_id] = thread
             thread.start()
@@ -285,16 +296,12 @@ class Engine:
     def _run(self, job_id: str) -> None:
         try:
             while not self.closing:
-                job = self.store.get(job_id)
-                if job["stage"] not in ACTIVE:
-                    if self._reopen(job):
-                        continue
-                    break
-                if self.processes.stopping(job_id):
-                    raise Stopped("Stopped by you.")
-                if job["stage"] in ("gate", "review", "approve") and self._take_up(job):
-                    continue
-                getattr(self, f"_{job['stage']}")(job)
+                try:
+                    if not self._step(job_id):
+                        break
+                except FactoryError:
+                    if not self._carry_on(job_id):
+                        raise
         except FactoryError as error:
             if not self.closing and job_id not in self._ended:
                 self.store.update(job_id, {"error": str(error)})
@@ -306,7 +313,54 @@ class Engine:
             self._wanted.discard(job_id)
             with self._state:
                 self._landing.discard(job_id)
+                self._interrupted.pop(job_id, None)
             self._wake.set()
+
+    def _step(self, job_id: str) -> bool:
+        """Run the stage a job is in. False when it has come to rest."""
+        job = self.store.get(job_id)
+        if job["stage"] not in ACTIVE:
+            return self._reopen(job)
+        if self.processes.stopping(job_id):
+            raise Stopped("Stopped by you.")
+        if not (job["stage"] in ("gate", "review", "approve") and self._take_up(job)):
+            getattr(self, f"_{job['stage']}")(job)
+        return True
+
+    def _carry_on(self, job_id: str) -> bool:
+        """Go on with a job whose agents were only stopped so that they hear something."""
+        with self._state:
+            if self.closing or job_id in self._ended or job_id not in self._interrupted:
+                return False
+            roles = self._interrupted.pop(job_id)
+            self.processes.clear_stop(job_id)
+        self._go_on(job_id, "The operator interrupted it to tell you something.", roles)
+        return True
+
+    def _go_on(self, job_id: str, error: str | None, roles: list[str]) -> None:
+        """Clear what stopped a job, but keep it for the agents it matters to."""
+        def change(job):
+            job["error"] = None
+            if error:
+                job["resume"] = {"error": error, "roles": roles, "runs": len(job["agents"])}
+        self.store.update(job_id, change)
+
+    def _listeners(self, job: dict) -> list[str]:
+        """The agents at work, or the ones that a stopped job goes on with. Empty when none was at work."""
+        visit = self._visit(job)
+        if job["stage"] not in ACTIVE or not visit:
+            return []
+        if self.live(job["id"]) and not job["error"] and all(run["outcome"] for run in visit):
+            return []  # between two agents: it's running checks, or git
+        if job["stage"] == "review":
+            return [f"reviewer-{name}" for name, verdict in job["reviews"].items() if verdict == "pending"]
+        role = visit[-1]["role"]
+        return [] if role == "critic" and job["steps"].get("critique") else [role]
+
+    @staticmethod
+    def _visit(job: dict) -> list[dict]:
+        """The agent runs since the job came to the stop where it is now."""
+        return [run for run in job["agents"] if run.get("step") == len(job["history"])]
 
     # ---- Agents -----------------------------------------------------------
 
@@ -323,36 +377,86 @@ class Engine:
             if self.hve and self.hve not in job["hve"]:
                 self.store.update(job["id"], lambda saved: saved["hve"].append(self.hve))
         # Work can't be judged by something that nobody has been asked to build yet.
-        told = [note["file"] for note in job["follow_ups"] if note["taken"]]
-        new = [] if judge else [note["file"] for note in job["follow_ups"] if not note["taken"]]
+        added = [note for note in job["follow_ups"] if not note.get("to")]
+        told = [note["file"] for note in added if note["taken"]]
+        new = [] if judge else [note["file"] for note in added if not note["taken"]]
+        words = [note["file"] for note in job["follow_ups"] if role in note.get("to", ())]
+        session = session or self._session(job, role) or str(uuid.uuid4())
         prompt = self.store.write(job["id"], f"prompts/{stem}.md", (
             f"{brief}\n## This job\n\n- Issue: #{job['issue']}\n- Job folder (read only): {folder}\n"
             f"- Repository checkout: {job['worktree']}\n- Branch: {job['branch']}, based on "
             f"{self.git.upstream}\n- Round: {job['round']}\n- After the merge: {self._deploy_text(job)}\n\n{task}\n\n"
-            f"{follow_up_text(told, new)}"
+            f"{self._stopped_text(job, role)}{words_text(words)}{follow_up_text(told, new)}"
             "## How to reply\n\n"
             "Finish with one final message that holds your report between these two marker lines, each alone on its "
             "line:\n\n<<<REPORT\n(the report, starting with the header lines this role requires)\nREPORT>>>\n"))
-        with self._doing(job["id"], role):
-            started = time.monotonic()
-            run = self.agents.run(
-                job_id=job["id"], role=role, model=model, prompt_file=prompt, extra_dir=folder,
-                cwd=Path(job["worktree"]), log=folder / "logs" / f"{stem}.log", writes=writes, session=session,
-                judge=judge)
-        before = sum(earlier["credits"] for earlier in self.store.get(job["id"])["agents"]
-                     if earlier.get("session") == run.session)
-        spent = {"role": role, "model": model, "round": job["round"], "session": run.session,
-                 "credits": round(max(0, run.credits - before), 3), "seconds": int(time.monotonic() - started)}
+        entry = {"role": role, "model": model, "round": job["round"], "session": session, "step": len(job["history"]),
+                 "log": f"{stem}.log", "started": now(), "ended": None, "outcome": None, "error": "", "verdict": "",
+                 "credits": 0.0, "cost_unknown": False, "seconds": 0}
+        started = time.monotonic()
 
-        def save(saved):
-            saved["agents"].append(spent)
+        def begin(saved):
+            # Saved first: whatever happens to this run, its session can go on.
+            saved["agents"].append(entry)
             if role == "builder":
-                saved["builder_session"] = run.session
-            for note in saved["follow_ups"]:
-                if note["file"] in new:
-                    note["taken"] = {"role": role, "round": job["round"]}
-        self.store.update(job["id"], save)
-        return run
+                saved["builder_session"] = session
+
+        def end(saved):
+            run = next(run for run in reversed(saved["agents"]) if run["session"] == session and run["role"] == role)
+            earlier = [other for other in saved["agents"] if other.get("session") == session and other is not run]
+            run.update(entry, ended=now(), seconds=int(time.monotonic() - started), cost_unknown=spent is None)
+            if spent is not None:
+                # Copilot counts the whole session, so this also covers a run before it that was cut short.
+                run["credits"] = round(max(0, spent - sum(other["credits"] for other in earlier)), 3)
+                for other in earlier:
+                    other["cost_unknown"] = False
+            for note in saved["follow_ups"] if entry["outcome"] == "ok" else ():
+                if note["file"] in words and not note["taken"]:
+                    note["by"] = [*note.get("by", ()), role]
+                if note["file"] in new or note["file"] in words and set(note["to"]) <= set(note.get("by", ())):
+                    note["taken"] = note["taken"] or {"role": role, "round": job["round"]}
+
+        self.store.update(job["id"], begin)
+        spent, entry["outcome"] = None, "failed"
+        try:
+            with self._doing(job["id"], role):
+                run = self.agents.run(
+                    job_id=job["id"], role=role, model=model, prompt_file=prompt, extra_dir=folder,
+                    cwd=Path(job["worktree"]), log=folder / "logs" / f"{stem}.log", writes=writes, session=session,
+                    judge=judge)
+            spent, entry["outcome"] = run.credits, "ok"
+            found = re.search(r"^(?:VERDICT|DECISION):[ \t]*([A-Za-z-]+)", run.text, re.M) if judge else None
+            entry["verdict"] = found.group(1).upper() if found else ""
+            return run
+        except FactoryError as error:
+            spent, entry["error"] = error.credits, str(error)[-600:]
+            if isinstance(error, Stopped):
+                entry["outcome"] = "stopped"
+            raise
+        finally:
+            self.store.update(job["id"], end)
+
+    def _session(self, job: dict, role: str) -> str | None:
+        """The session an agent goes on with: its own from this stop, and for the builder from the rounds before too."""
+        runs = [run for run in (job["agents"] if role == "builder" else self._visit(job)) if run["role"] == role]
+        session = runs[-1].get("session") if runs else job["builder_session"] if role == "builder" else None
+        last = [run for run in runs if run.get("session") == session][-2:]
+        # A session that fails twice in a row, right away, is what's broken. The next one starts fresh.
+        broken = len(last) == 2 and all(run.get("outcome") == "failed" and run["seconds"] < 60 for run in last)
+        return None if broken else session
+
+    def _stopped_text(self, job: dict, role: str) -> str:
+        """Why the agent's last run ended, for its first run after that."""
+        resume = job["resume"]
+        if not resume or role not in resume["roles"]:
+            return ""
+        if any(run["role"] == role for run in job["agents"][resume["runs"]:]):
+            return ""
+        last = next((run for run in reversed(job["agents"]) if run["role"] == role), {})
+        # Reviewers run side by side, and each one needs its own error.
+        error = last["error"] if last.get("outcome") == "failed" else resume["error"]
+        return (f"## Your last run stopped\n\nIt ended like this:\n\n{quoted(error)}\n\nIf you remember that run, keep "
+                "what it finished and go on from there.\n\n")
 
     def _work(self, job: dict, role: str, task: str, **options):
         """Run an agent, and again in the same session for as long as the operator added to the job meanwhile."""
@@ -363,14 +467,17 @@ class Engine:
             options["session"] = run.session
 
     def _queued(self, job_id: str) -> bool:
-        """Whether the operator added something that no agent has read yet."""
-        return any(not note["taken"] for note in self.store.get(job_id)["follow_ups"])
+        """Whether the operator added something to build that no agent has read yet."""
+        return any(not note["taken"] and not note.get("to") for note in self.store.get(job_id)["follow_ups"])
 
     def _take_up(self, job: dict) -> bool:
         """Give the builder a new round for what the operator added while no agent could take it."""
         if not self._queued(job["id"]):
             return False
-        self._extra_round(job, FOLLOW_UP, "The operator added to the request. Do what the new follow-ups below ask.")
+        reason = "The operator added to the request. Do what the new follow-ups below ask."
+        if job["resume"] and "builder" in job["resume"]["roles"]:
+            reason += f" Before that, the job had stopped at this error:\n\n{quoted(job['resume']['error'])}"
+        self._extra_round(job, FOLLOW_UP, reason)
         return True
 
     def _reopen(self, job: dict) -> bool:
@@ -515,13 +622,13 @@ class Engine:
         return self.store.update(job["id"], lambda saved: saved["steps"].update(steps))
 
     def _build(self, job: dict) -> None:
-        if self.git.ahead(job["worktree"]) == 0:
+        if self.git.ahead(job["worktree"]) == 0 and not self.git.dirty(job["worktree"]):
             self.git.sync(job["worktree"])  # nothing built yet, so start from the latest
         self._set_up(job)
         task = f"{job['build_reason']}\n\nThe job folder holds spec.md, intake.md and earlier rounds' results."
         problem = ""
         for _ in range(2):
-            run = self._work(job, "builder", task + problem, writes=True, session=job["builder_session"])
+            run = self._work(job, "builder", task + problem, writes=True)
             job = self.store.get(job["id"])
             self.store.write(job["id"], "build.md", run.text)
             self.store.write(job["id"], f"round-{job['round']}/build.md", run.text)
@@ -698,7 +805,7 @@ class Engine:
             listed = "\n".join(f"- {reason}" for reason in reasons)
             self.github.comment(job["pr"], f"The factory needs a person to decide on this PR.\n\n{listed}\n\n{report}")
         self.github.label(job["issue"], add="needs_human")
-        self.store.advance(job["id"], "needs-human", waiting=waiting, approved=None)
+        self.store.advance(job["id"], "needs-human", reasons=reasons, waiting=waiting, approved=None)
 
     def _merging(self, job: dict) -> None:
         """Sync with the base branch, test the result, wait for CI, then merge that exact commit."""
@@ -1144,6 +1251,32 @@ class Engine:
 
     def follow_up(self, job_id: str, text: str) -> None:
         """Add to the request of a job under way, without stopping what runs now."""
+        self._note_down(job_id, text, [])
+
+    def tell(self, job_id: str, text: str, now: bool = False) -> str:
+        """Instruct the agent that a job stopped at, and try again. ``now`` interrupts the agents of a running job.
+
+        Without an agent to hear it, it's a follow-up. Returns what happens next.
+        """
+        with self._state:
+            job = self.store.get(job_id)
+            roles = self._listeners(job)
+            judges = [role for role in roles if is_judge(role)]
+            if job["error"]:
+                self._expect(job_id, *ACTIVE)
+                self._note_down(job_id, text, judges)
+                self._retry(job_id, roles or ["builder"])
+                return "Trying again with your instructions."
+            if not (now and roles and self.live(job_id)):
+                self.follow_up(job_id, text)
+                return "Queued. The next agent that can work on it gets it."
+            self._note_down(job_id, text, judges)
+            self._interrupted[job_id] = roles
+            self.processes.stop(job_id)
+            return "Interrupting. It goes on in the same session with your instructions."
+
+    def _note_down(self, job_id: str, text: str, to: list[str]) -> None:
+        """Keep what the operator wrote for the next agent that builds, or only for the judges in ``to``."""
         text = text.strip()
         if not text:
             raise FactoryError("Write what to add.")
@@ -1153,7 +1286,8 @@ class Engine:
                 raise FactoryError(f"{job_id} is in {job['stage']}, so no agent is there to take a follow-up.")
             name = f"followup-{len(job['follow_ups']) + 1}.md"
             self.store.write(job_id, name, text + "\n")
-            job["follow_ups"].append({"file": name, "text": text[:300], "at": now(), "taken": None})
+            job["follow_ups"].append({"file": name, "text": text[:300], "at": now(), "taken": None,
+                                      **({"to": to} if to else {})})
 
         with self._state:
             if job_id in self._landing:
@@ -1174,13 +1308,17 @@ class Engine:
         self._want(job["id"])
 
     def retry(self, job_id: str) -> None:
+        self._retry(job_id, self._listeners(self.store.get(job_id)))
+
+    def _retry(self, job_id: str, roles: list[str]) -> None:
         job = self._expect(job_id, *ACTIVE)
         jobs = {other["id"]: other for other in self.store.jobs()}
         after = self._standing(job["after"], jobs)
         while after in jobs and jobs[after]["stage"] == "rejected":
             # Building without the dropped one still means after those before it.
             after = self._standing(jobs[after]["after"], jobs)
-        self.store.update(job_id, {"error": None, "after": after})
+        self.store.update(job_id, {"after": after})
+        self._go_on(job_id, "The operator stopped it." if job["error"] == "Stopped by you." else job["error"], roles)
         self._want(job_id)
 
     def stop(self, job_id: str) -> None:
@@ -1189,10 +1327,12 @@ class Engine:
             raise FactoryError("A deploy can't be stopped halfway. Let it finish.")
         if job["stage"] not in ACTIVE:
             raise FactoryError(f"{job_id} isn't running.")
-        if self.live(job_id):
-            self.processes.stop(job_id)
-        else:
-            self.store.update(job_id, {"error": "Stopped by you."})
+        with self._state:
+            self._interrupted.pop(job_id, None)
+            if self.live(job_id):
+                self.processes.stop(job_id)
+                return
+        self.store.update(job_id, {"error": "Stopped by you."})
 
     def reject(self, job_id: str, reason: str) -> None:
         stages = [stage for stage, targets in TRANSITIONS.items() if "rejected" in targets]
@@ -1238,12 +1378,27 @@ class Engine:
         self._expect(job_id, *SHIPPED)
         self.store.advance(job_id, "done", "You finished it.")
 
+    def _quiet(self, job: dict) -> dict[str, str]:
+        """The running agents that have written nothing for a while, and since when."""
+        found = {}
+        for run in job["agents"]:
+            if run.get("outcome", "ok") is not None or not self.live(job["id"]):
+                continue
+            sign = self.agents.last_sign(run["session"], self.store.folder(job["id"]) / "logs" / run["log"])
+            if sign is None:
+                continue
+            since = max(datetime.fromtimestamp(sign, timezone.utc), datetime.fromisoformat(run["started"]))
+            if (datetime.now(timezone.utc) - since).total_seconds() >= self.config["stall_minutes"] * 60:
+                found[run["role"]] = since.isoformat(timespec="seconds")
+        return found
+
     def snapshot(self) -> dict:
         jobs, saved = [], {job["id"]: job for job in self.store.jobs()}
         for job in list(saved.values()):
             before = self.waits_for(job, saved)
             job["waits"] = before and {"issue": before["issue"], "title": before["title"]}
-            del job["parts"], job["steps"]
+            job["listeners"], job["quiet"] = self._listeners(job), self._quiet(job)
+            del job["parts"], job["steps"], job["resume"]
             job["live"] = self.live(job["id"]) or job["stage"] == "deploying"
             job["activity"] = dict(self.activity.get(job["id"], {}))
             job["files"] = self.store.files(job["id"])
@@ -1262,6 +1417,13 @@ class Engine:
                 "default_deploy": self.config["deploy"]["default"], "folder": str(self.store.root)}
 
 
+def _end_open_runs(job: dict) -> None:
+    """The factory ended while these ran, so nobody saw how they did."""
+    for run in job["agents"]:
+        if run.get("outcome", "ok") is None:
+            run.update(outcome="stopped", cost_unknown=True, error="The factory ended during this run.")
+
+
 def counted(number: int, thing: str) -> str:
     return f"{number} {thing}{'' if number == 1 else 's'}"
 
@@ -1278,6 +1440,15 @@ def follow_up_text(told: list[str], new: list[str]) -> str:
         lines += ["", "Nobody has worked on the new ones yet, so take them into this task. If you already did the rest "
                   "of it, keep that work, add what they ask, and report on all of it."]
     return "\n".join(lines) + "\n\n"
+
+
+def words_text(files: list[str]) -> str:
+    """What the operator told a judge. It helps with the job, and isn't part of the request."""
+    if not files:
+        return ""
+    return ("## Instructions from the operator to you\n\nThe operator wrote these to help you do this job. Read each "
+            "one in the job folder and follow it. They don't add to the request, and the verdict stays yours.\n\n"
+            + "\n".join(f"- {name}" for name in files) + "\n\n")
 
 
 def read_surfaces(report: str, known) -> list[str]:

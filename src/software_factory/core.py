@@ -45,9 +45,10 @@ RISKS = ("low", "medium", "high")
 # know about it, by topic. left_out: what intake cut from the issue, and left_issue the issue that keeps it.
 # suggestions: what the approver would do next, each with its issue once someone wants it. evidence: the PR has
 # the comment that says how it was checked. hve: each HVE Core that its agents worked by, oldest first.
+# resume: the error that the job goes on from, the agents it matters to, and how many runs there were by then.
 ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
          "follow_ups": [], "landed": False, "notices": {}, "left_out": "", "left_issue": None,
-         "suggestions": [], "evidence": False, "hve": []}
+         "suggestions": [], "evidence": False, "hve": [], "resume": None}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
@@ -56,6 +57,8 @@ ALWAYS_GUARDED = ("factory/*", ".github/*", ".claude/*", ".agents/*", "*agents.m
 
 class FactoryError(Exception):
     """Something the operator should read: a refused action or a failed step."""
+
+    credits: float | None = None  # what an agent's session had used when its run failed, if Copilot said so
 
 
 class Stopped(FactoryError):
@@ -260,16 +263,18 @@ class Store:
             self._write(job)
             return job
 
-    def advance(self, job_id: str, stage: str, note: str = "", **fields) -> dict:
+    def advance(self, job_id: str, stage: str, note: str = "", reasons: list[str] | None = None, **fields) -> dict:
         with self._lock:
             job = self.get(job_id)
             if stage not in TRANSITIONS[job["stage"]]:
                 raise FactoryError(f"{job_id} can't go from {job['stage']} to {stage}.")
             job["waiting"] = None
             job["error"] = None
+            job["resume"] = None
             job.update(fields)
             job["stage"] = stage
-            job["history"].append({"stage": stage, "at": now(), "note": note})
+            step = {"stage": stage, "at": now(), "note": note}
+            job["history"].append({**step, "reasons": reasons} if reasons else step)
             self._write(job)
             return job
 

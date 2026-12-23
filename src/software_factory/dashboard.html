@@ -350,7 +350,7 @@ function track(job) {
       [kind, mark] = passed ? ['done', '✓'] : ['skip', ''];
     } else if (index === at) {
       if (job.stage === 'rejected' || job.error) [kind, mark, note] = ['bad', '!', job.error ? 'Stopped' : 'Dropped'];
-      else if (job.live) [kind, note] = ['now', Object.keys(job.activity).map(role => role.replace('reviewer-', '')).join(', ')];
+      else if (job.live) [kind, note] = ['now', Object.keys(job.activity).map(role => role.replace('reviewer-', '') + (job.quiet[role] ? ' (quiet)' : '')).join(', ')];
       else [kind, note] = ['hold', job.stage === 'needs-human' || job.stage === 'needs-info' ? 'Waiting' : job.waits ? `After #${job.waits.issue}` : job.wanted ? 'Next' : 'Paused'];
     }
     if (index === 2 && job.round > 1 && !note) note = `Round ${job.round}`;
@@ -457,15 +457,15 @@ function filesAt(job, node, number, steps) {
   const judged = job.agents.findLast(run => run.role === 'approver')?.round === number;
   const said = only(round + 'decision.md');
   const feedback = job.history.filter(step => step.note === 'Your feedback');
-  const told = job.follow_ups.filter(({taken}) => taken && (taken.round || 1) === number && RUNS_AT[node]?.test(taken.role)).map(note => note.file);
+  const told = job.follow_ups.filter(({taken, to}) => taken && (taken.round || 1) === number && (to || [taken.role]).some(role => RUNS_AT[node]?.test(role))).map(note => note.file);
   return {
     issue:() => only('issue.md'),
     intake:() => [...only('intake.md'), ...only(...told), ...agent('intake')],
     spec:() => [...only('spec.md', 'research.md', 'critique.md'), ...only(...told), ...agent('researcher|spec|critic')],
     build:() => [...only(round + 'build.md'), ...only(...told), ...agent('builder'), ...only('logs/setup.log')],
     tests:() => only(round + 'checks.md', round + 'checks.log'),
-    review:() => [...has(new RegExp(`^${round}review-.*\\.md$`)), ...agent('reviewer-[a-z0-9-]+?')],
-    decision:() => [...(said.length || !judged ? said : only('decision.md')), ...agent('approver')],
+    review:() => [...has(new RegExp(`^${round}review-.*\\.md$`)), ...only(...told), ...agent('reviewer-[a-z0-9-]+?')],
+    decision:() => [...(said.length || !judged ? said : only('decision.md')), ...only(...told), ...agent('approver')],
     merge:() => only(round + 'merge-checks.md', round + 'merge-checks.log', round + 'ci.log'),
     deploy:() => has(/^deploy\/.*\.log$/),
     you:() => only(...feedback.flatMap((step, index) => steps.includes(step) ? [`feedback-${index + 1}.md`] : [])),
@@ -484,7 +484,7 @@ function stepPanel(job, steps, next, number, node, state) {
   });
   // Your feedback opens the next round, so look for it there.
   const files = filesAt(job, node, number, stops);
-  const runs = RUNS_AT[node] ? job.agents.filter(run => RUNS_AT[node].test(run.role) && (run.round || 1) === number) : [];
+  const runs = RUNS_AT[node] ? job.agents.filter(run => run.outcome !== null && RUNS_AT[node].test(run.role) && (run.round || 1) === number) : [];
   const modelOf = role => data.models.find(setting => [role, `${role}.${job.risk}`].includes(setting.key))?.model;
   const running = state === 'now' ? Object.entries(job.activity) : [];
   const live = running.map(([role]) => files.findLast(name => name.startsWith(`logs/${role}`))).find(Boolean);
@@ -495,8 +495,7 @@ function stepPanel(job, steps, next, number, node, state) {
     state === 'bad' && !next && job.error && h('p', {class:'fail'}, job.error),
     node === 'you' && state === 'hold' && job.waiting && h('div', {}, markdown(job.waiting)),
     running.map(([role, since]) => h('p', {}, `${RUNS_AT[node]?.test(role) ? `${stageName(role)} is running on ${modelOf(role) || 'its model'}` : `Running: ${role}`}, since ${new Date(since).toLocaleTimeString([], {timeStyle:'short'})}.`)),
-    runs.length ? h('table', {}, h('caption', {hidden:true}, 'Finished agent runs at this stop'), h('thead', {}, h('tr', {}, h('th', {scope:'col'}, 'Agent'), h('th', {scope:'col'}, 'Model'), h('th', {class:'num', scope:'col'}, 'Time'), h('th', {class:'num', scope:'col'}, 'Credits'))),
-      h('tbody', {}, runs.map(run => h('tr', {}, h('td', {}, stageName(run.role)), h('td', {}, run.model), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.credits.toFixed(1)))))) : null);
+    runs.length ? runTable(runs, 'Finished agent runs at this stop') : null);
   if (files.length) {
     const short = name => fileName(name).replace(/^Round \d+: /, '').replace(/-r\d+(?:-(\d+))?$/, (_, count) => count ? ` ${count}` : '');
     const reader = fileReader(job, files, `Files from ${NODES[node][0]}, round ${number}`, short, name => { openStep.file = name; });
@@ -677,13 +676,15 @@ function actions(job) {
   if (finished(job)) return null;
   if (['deploy','deploy-failed'].includes(job.stage)) return deployPanel(job);
   const id = {job_id:job.id};
-  const text = h('textarea', {id:'reply'});
+  const text = h('textarea', {id:'reply', ...(job.error ? {'aria-describedby':'reply-hint'} : {})});
   const send = async (...what) => { if (await act(...what)) drafts.delete(`${job.id} reply`); };
   const drop = button('Drop this job', async () => {
     const reason = prompt('Why? This is posted on the issue.');
     if (reason?.trim()) await act('reject', {...id, reason}, 'Dropped.');
   }, 'danger');
-  if (job.error) return h('div', {class:'panel'}, h('h3', {}, 'This job stopped'), h('p', {class:'why'}, job.error), h('div', {class:'row'}, button('Try again', () => act('retry', id, 'Trying again.'), 'primary'), drop));
+  if (job.error) return h('div', {class:'panel'}, h('h3', {}, 'This job stopped'), h('p', {class:'why'}, job.error), h('div', {class:'row'}, button('Try again', () => act('retry', id, 'Trying again.'), 'primary'), drop),
+    h('label', {}, 'Or say what it should do', text), h('p', {class:'meta', id:'reply-hint'}, tellHint(job)),
+    h('div', {class:'row'}, button('Tell it and try again', () => send('tell', {...id, text:text.value, now:false}, 'Trying again with your instructions.'))));
   if (job.stage === 'needs-info') return h('div', {class:'panel'}, h('h3', {}, 'It has a question'), h('div', {class:'why'}, markdown(job.waiting || '')),
     h('label', {}, 'Your answer', text), h('p', {class:'meta'}, 'Posted on the issue as you.'),
     h('div', {class:'row'}, button('Send answer', () => send('answer', {...id, text:text.value}, 'Answer sent.'), 'primary'), drop));
@@ -699,11 +700,21 @@ function actions(job) {
     h('div', {class:'row'}, button('Send back to the builder', () => send('feedback', {...id, text:text.value}, 'Sent back.')), drop));
   if (job.stage === 'deploying') return h('div', {class:'panel'}, h('h3', {}, 'Deploying'), h('p', {}, 'This can’t be stopped halfway. Follow it in the deploy log below.'));
   const select = h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice));
-  return h('div', {class:'panel'}, job.waits && h('p', {}, `It builds on #${job.waits.issue}, ${job.waits.title}, and starts when that has merged.`),
+  return h('div', {class:'panel'}, quietText(job), job.waits && h('p', {}, `It builds on #${job.waits.issue}, ${job.waits.title}, and starts when that has merged.`),
     data.environments.length ? h('label', {}, 'After the merge', select) : null,
     h('div', {class:'row'}, job.waits ? drop : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
 }
 
+const JUDGES = /^(critic|approver|reviewer-.*)$/;
+const listed = roles => new Intl.ListFormat('en').format(roles.map(stageName));
+// Who hears it when a stopped job is told something.
+function tellHint(job) {
+  const who = job.listeners;
+  if (who.length) return `${listed(who)} ${who.length > 1 ? 'go' : 'goes'} on with this and the error above, in the same session.${who.some(role => JUDGES.test(role)) ? ' It helps with the review and doesn’t start a new round.' : ''}`;
+  if (['intake','spec'].includes(job.stage)) return `No agent was at work. The next one at ${stations()[lastStation(job)]} gets this.`;
+  return `No agent was at work. The builder gets this and the error above in ${job.stage === 'build' ? 'its next turn' : 'a new round'}.`;
+}
+const quietText = job => Object.entries(job.quiet).map(([role, since]) => h('p', {class:'warn'}, `${stageName(role)} has written nothing since ${new Date(since).toLocaleTimeString([], {timeStyle:'short'})}. It may be waiting for a long command. If it’s stuck, interrupt it under Follow-up.`));
 // What happens to a follow-up that is sent now.
 function followUpHint(job) {
   if (!job.live) return 'It waits here until this job goes on. The next agent that can work on it gets it.';
@@ -714,20 +725,24 @@ function followUps(job) {
   const open = job.stage in AT && !['needs-info','planned'].includes(job.stage);
   if (!open && !job.follow_ups.length) return null;
   const over = finished(job) || job.deploy.merge_commit;
-  const status = ({taken}) => taken ? `Picked up by ${stageName(taken.role)}${taken.round ? `, round ${taken.round}` : ''}` : over ? 'Not picked up: the job was over first' : 'Queued';
+  const status = ({taken, to, by = []}) => to ? taken ? `Read by ${listed(to)}` : over ? `Not read by ${listed(to.filter(role => !by.includes(role)))}` : `For ${listed(to.filter(role => !by.includes(role)))}, not read yet` : taken ? `Picked up by ${stageName(taken.role)}${taken.round ? `, round ${taken.round}` : ''}` : over ? 'Not picked up: the job was over first' : 'Queued';
   const text = h('textarea', {id:'follow-up', 'aria-describedby':'follow-up-hint'});
-  const send = button('Add to this job', async () => {
+  const sender = (label, action, more, done) => button(label, async () => {
     const value = text.value, draft = `${job.id} follow-up`;
     text.value = '';  // before the sheet is drawn again, which keeps what is typed
     drafts.delete(draft);
-    if (await act('follow-up', {job_id:job.id, text:value}, 'Follow-up queued.') || drafts.get(draft)) return;
+    if (await act(action, {job_id:job.id, text:value, ...more}, done) || drafts.get(draft)) return;
     drafts.set(draft, value);
     fillDrafts(job);
   });
+  const who = job.live && !job.error ? job.listeners : [];
+  const send = sender('Add to this job', 'follow-up', {}, 'Follow-up queued.');
+  const interrupt = who.length ? [h('p', {class:'meta', id:'interrupt-hint'}, `Or don’t wait: ${listed(who)} ${who.length > 1 ? 'stop' : 'stops'} now and ${who.length > 1 ? 'go' : 'goes'} on with this in the same session.${who.some(role => JUDGES.test(role)) ? ' It helps with the review and doesn’t start a new round. Finished reviews are kept.' : ''}`),
+    h('div', {class:'row'}, sender('Interrupt and tell it now', 'tell', {now:true}, 'Interrupting.'))] : [];
   return h('section', {class:'panel', 'aria-labelledby':'follow-ups-title'}, h('h3', {id:'follow-ups-title'}, 'Follow-ups'),
     job.follow_ups.length ? h('ol', {class:'told'}, job.follow_ups.map(note => h('li', {class:note.taken || over ? '' : 'waiting'},
       h('p', {}, note.text + (note.text.length === 300 ? '…' : '')), h('p', {class:'meta'}, `${status(note)}. Added ${clock(note.at)}.`)))) : null,
-    open && [h('label', {}, 'What else should it do?', text), h('p', {class:'meta', id:'follow-up-hint'}, followUpHint(job)), h('div', {class:'row'}, send)]);
+    open && [h('label', {}, 'What else should it do?', text), h('p', {class:'meta', id:'follow-up-hint'}, followUpHint(job)), h('div', {class:'row'}, send), ...interrupt]);
 }
 
 // The jobs that already build a next step of this one.
@@ -822,18 +837,20 @@ function reportView(job, name) {
   }, error => { body.textContent = error.message; });
   return h('article', {class:'report'}, h('h4', {}, reportTitle(name), verdict), body);
 }
-function runTable(runs) {
-  return h('table', {}, h('caption', {hidden:true}, 'Agent runs'), h('thead', {}, h('tr', {}, h('th', {scope:'col'}, 'Agent'), h('th', {scope:'col'}, 'Model'), h('th', {class:'num', scope:'col'}, 'Time'), h('th', {class:'num', scope:'col'}, 'Credits'))),
-    h('tbody', {}, runs.map(run => h('tr', {}, h('td', {}, stageName(run.role)), h('td', {}, run.model), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.credits.toFixed(1))))));
+function runTable(runs, caption = 'Agent runs') {
+  const ended = {failed:' (failed)', stopped:' (stopped)'};
+  return h('table', {}, h('caption', {hidden:true}, caption), h('thead', {}, h('tr', {}, h('th', {scope:'col'}, 'Agent'), h('th', {scope:'col'}, 'Model'), h('th', {class:'num', scope:'col'}, 'Time'), h('th', {class:'num', scope:'col'}, 'Credits'))),
+    h('tbody', {}, runs.map(run => h('tr', {}, h('td', {}, stageName(run.role) + (ended[run.outcome] || '')), h('td', {}, run.model), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.cost_unknown ? 'unknown' : run.credits.toFixed(1))))));
 }
 function phaseGroup(job, phase, group, current) {
   const names = [...group.reports, ...group.files], key = `${job.id} ${phase.key} ${group.round}`;
+  const runs = group.runs.map(index => job.agents[index]).filter(run => run.outcome !== null);
   const kids = group.reports.map(name => reportView(job, name));
-  if (names.length || group.runs.length) {
+  if (names.length || runs.length) {
     const reader = names.length && fileReader(job, names, `Files: ${phase.title}${group.round ? `, round ${group.round}` : ''}`, fileName, name => folds.set(`${key} file`, name));
     // While an agent runs, its log is what's new.
     const log = current && Object.keys(job.activity).map(role => names.findLast(name => name.startsWith(`logs/${role}`))).find(Boolean);
-    const files = fold(`${key} files`, 'Files, logs and cost', Boolean(log), [group.runs.length ? runTable(group.runs.map(index => job.agents[index])) : null,
+    const files = fold(`${key} files`, 'Files, logs and cost', Boolean(log), [runs.length ? runTable(runs) : null,
       group.runs.length && job.hve.length ? h('p', {class:'meta'}, `This job plans, builds and reviews with HVE Core ${job.hve.join(', then ')}.`) : null, reader].filter(Boolean));
     const load = () => { if (files.open && reader && !reader.current) reader.open(names.includes(folds.get(`${key} file`)) ? folds.get(`${key} file`) : log || names[0]); };
     files.addEventListener('toggle', load);
@@ -876,7 +893,7 @@ function drawSheet() {
   const job = data.jobs.find(found => found.id === openJob);
   if (!job) return;
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.length, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;

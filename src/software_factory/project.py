@@ -23,6 +23,7 @@ DEFAULTS = {
     "port": 0,
     "concurrency": 2,
     "max_rounds": 3,
+    "stall_minutes": 10,
     "worktree_root": "",
     "labels": {"queue": "factory", "needs_info": "factory:needs-info", "needs_human": "factory:needs-human"},
     "models": {
@@ -217,7 +218,7 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
             config[key] = value
     # Both read before anything is rated, so a project that chose a model for one has chosen for the other.
     config["models"].setdefault("breakdown", config["models"]["intake"])
-    for key in ("concurrency", "max_rounds"):
+    for key in ("concurrency", "max_rounds", "stall_minutes"):
         need(type(config[key]) is int and config[key] >= 1, f"{key} must be a whole number, 1 or more.")
     for key in ("auto", "admin"):
         need(type(config["merge"][key]) is bool, f"merge.{key} must be true or false.")

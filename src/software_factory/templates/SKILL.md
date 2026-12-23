@@ -21,8 +21,10 @@ Typing `/factory` with a request is permission to create the GitHub issue and st
 - **A spec file in this repository**, such as a Spec Kit `tasks.md`, a BRD or a PRD: use `--spec <file>`. Name the
   `tasks.md` when they point at a Spec Kit feature folder that has one. Don't split it yourself.
 - **Something that ends in a code change:** it becomes a new issue.
-- **More for a job that is still running:** don't add it as new work. They add it in the dashboard, under **Follow-ups**
-  in that job.
+- **More for a job that is still running, or instructions for one that stopped:** don't add it as new work. Find the job
+  with `factory status`, write their words to a UTF-8 file in the system temp folder, run
+  `factory tell <job> --text-file "<file>"`, then delete the file. A stopped job tries again with them. A running one
+  gets them as a follow-up. Add `--now` only when they want to interrupt the running agent. Show what the command says.
 - **Several unrelated requests:** add each one separately.
 - **A question about jobs:** run `factory status` and answer from it. Each job's reports are in `factory/jobs/<job>/`.
 - **Research, analysis, or anything that needs live systems or production data:** the factory can't do it. Its agents

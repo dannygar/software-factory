@@ -141,6 +141,8 @@ A merge on GitHub counts at any stage. It deploys by itself only when the merged
   here, give `reviewer-data` a model, write its whole brief in `factory/agents/reviewer-data.md`, and explain in
   `factory/agents/intake.md` when to flag its surface.
 - `agent_timeout_minutes` and `agent_max_credits` cap each run, by role or `default`.
+- `stall_minutes` (10) is how long a running agent may write nothing before the dashboard calls it quiet. Nothing is
+  stopped because of it. Remove this setting before you go back to a version older than 0.2.3, which doesn't know it.
 - `blocked_commands` and `hidden_env` add to what agents may not run and which environment variables they and the checks
   can't see. The defaults cover pushing, `gh`, cloud tools, and names such as `AWS_*` and `*_TOKEN`. To lift one, name it
   in `allowed_commands` or `visible_env`; for example, `"visible_env": ["NPM_TOKEN"]` for a private registry.

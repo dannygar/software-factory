@@ -29,6 +29,7 @@ ACTIONS = {
     "approve": ("approve", {"job_id": str, "head": str}),
     "feedback": ("feedback", {"job_id": str, "text": str}),
     "follow-up": ("follow_up", {"job_id": str, "text": str}),
+    "tell": ("tell", {"job_id": str, "text": str, "now": bool}),
     "answer": ("answer", {"job_id": str, "text": str}),
     "retry": ("retry", {"job_id": str}),
     "stop": ("stop", {"job_id": str}),

@@ -159,6 +159,7 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | See what needs you | The top of the dashboard, or `factory status` |
 | Answer a question, approve, or ask for changes | Open the job in the dashboard |
 | Add something to a job that is already running | **Follow-ups** in the job's details |
+| Tell a stopped or stuck agent what to do | Open the job in the dashboard, or `factory tell <job> --text-file <file>`. See [Help a job that is stuck](#help-a-job-that-is-stuck) |
 | Choose AI models for each stop | **Models** in the dashboard |
 | Stop it | `factory stop`. Jobs keep their progress |
 | Upgrade it | `factory stop` in each project where it's running, then `uv tool upgrade software-factory` |
@@ -196,6 +197,22 @@ The dashboard shows one line for each job. Choose a job to open its details:
 
 Intake and Spec run once, so later rounds start at Build. Rarer paths, such as a blocked builder or your follow-up,
 appear only when a round takes them.
+
+### Help a job that is stuck
+
+An agent keeps its session when it fails, times out or is stopped, so it can go on where it was.
+
+- **A job that stopped** shows the error. Write what to do and choose **Tell it and try again**. The agent that stopped
+  goes on with your words and the error. If no agent was at work, for example because setup failed, the builder gets both.
+- **A running agent** can be interrupted under **Follow-up** with **Interrupt and tell it now**. It loses only the step it
+  was in. Reviews that have finished are kept.
+- **A quiet agent** has written nothing for 10 minutes. The job's page says so, but nothing is stopped: it may be waiting
+  for a long command.
+
+What you tell a reviewer or the approver helps it judge. It doesn't change the request or start a new round.
+
+From a terminal, `factory tell <job> --text-file <file>` does the same for a stopped job. For a running one, it adds a
+follow-up, and `--now` interrupts.
 
 ### Good to know
 
@@ -312,7 +329,7 @@ word in the dashboard.
 | `hve.rpi is on, but HVE Core's RPI skills aren't in` | Install HVE Core, or set `hve.rpi` to `false` |
 | `hve.rpi is on, but HVE Core` … `lacks`, or `keeps its RPI skills where this factory doesn't look` | Update HVE Core and the factory, or set `hve.rpi` to `false` |
 | `isn't on origin/main` from `factory add --spec` | Merge the file to your main branch first |
-| A job stopped | Open it in the dashboard. It says why, and has **Try again** |
+| A job stopped | Open it in the dashboard. It says why. Choose **Try again**, or first [tell it what to do](#help-a-job-that-is-stuck) |
 
 ## Work on the factory itself
 

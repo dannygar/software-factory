@@ -34,6 +34,8 @@ HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
   factory add --issue 53    build an issue, starting the factory if needed
   factory add --spec FILE   build a Spec Kit tasks.md, or break down a BRD or PRD
   factory status            list the jobs
+  factory tell JOB --text-file FILE
+                            tell a stopped job what to do, and try again
   factory stop              stop a factory that runs in the background
   factory guide             print the setup guide, for you or a coding agent
 """
@@ -152,6 +154,15 @@ def add_spec(args) -> int:
         print("They're built in this order, each after the one before it has merged.")
     if state["environments"]:
         print(f"After each merge: {deploy}")
+    print(f"Dashboard: {factory.address}")
+    return 0
+
+
+def tell(args) -> int:
+    found = project()
+    text = args.text_file.read_text(encoding="utf-8-sig")
+    factory = client.connect(found) or client.start(found)
+    print(factory.act("tell", job_id=args.job, text=text, now=args.now))
     print(f"Dashboard: {factory.address}")
     return 0
 
@@ -352,6 +363,11 @@ def main() -> int:
     adder.add_argument("--body-file", type=Path, help="UTF-8 file that describes the new issue")
     adder.add_argument("--deploy", help="ask, none, all, or environment names separated by commas")
     adder.set_defaults(run=lambda args: add_spec(args) if args.spec else add(args))
+    teller = commands.add_parser("tell", help="tell a job's agent what to do")
+    teller.add_argument("job", help="the job's name, as `factory status` shows it")
+    teller.add_argument("--text-file", type=Path, required=True, help="UTF-8 file with your instructions")
+    teller.add_argument("--now", action="store_true", help="interrupt a running agent instead of waiting for its turn")
+    teller.set_defaults(run=tell)
     for name, run, text in (("init", init, "set up this project"), ("doctor", doctor, "check this machine"),
                             ("check", check, "run every check on a fresh checkout"),
                             ("status", status, "list the jobs"),
