@@ -1,7 +1,6 @@
 # Agentic Software Factory
 
-Describe a change in a sentence. AI agents write the spec, build it, test it, review it and open the pull request. You
-decide what gets merged and deployed.
+Describe a change in a sentence. AI agents write the spec, build it, test it, review it and open the pull request. You decide what gets merged and deployed.
 
 ![The dashboard: four jobs waiting for a person, each shown as a line of stops from intake to production](docs/dashboard.png)
 
@@ -19,8 +18,7 @@ decide what gets merged and deployed.
 
 ## What it is
 
-A coding assistant helps you while you write code. An agentic software factory takes a whole request and moves it along
-a production line, where each stop has one job and has to pass before the next one starts.
+A coding assistant helps you while you write code. An agentic software factory takes a whole request and moves it along a production line, where each stop has one job and has to pass before the next one starts.
 
 ```mermaid
 flowchart LR
