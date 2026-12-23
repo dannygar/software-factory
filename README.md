@@ -1,7 +1,6 @@
 # Agentic Software Factory
 
-Describe a change in a sentence. AI agents write the spec, build it, test it, review it and open the pull request. You
-decide what gets merged and deployed.
+Describe a change in a sentence. AI agents write the spec, build it, test it, review it and open the pull request. You decide what gets merged and deployed.
 
 ![The dashboard: four jobs waiting for a person, each shown as a line of stops from intake to production](docs/dashboard.png)
 
@@ -19,8 +18,7 @@ decide what gets merged and deployed.
 
 ## What it is
 
-A coding assistant helps you while you write code. An agentic software factory takes a whole request and moves it along
-a production line, where each stop has one job and has to pass before the next one starts.
+A coding assistant helps you while you write code. An agentic software factory takes a whole request and moves it along a production line, where each stop has one job and has to pass before the next one starts.
 
 ```mermaid
 flowchart LR
@@ -66,8 +64,7 @@ uv tool install git+https://github.com/dannygar/software-factory
 factory serve --demo
 ```
 
-The demo opens the real dashboard with pretend work, so you can try every button. It touches nothing. This repository
-is private, so your GitHub account needs access to it.
+The demo opens the real dashboard with pretend work, so you can try every button. It touches nothing.
 
 ## Start a new project
 
@@ -96,7 +93,8 @@ agents your stack, your layout and how to check their work.
    /factory Let people create a list and add items to it
    ```
 
-   "Build me a shop" is too big for one pull request. Intake cuts a request like that down to a first slice.
+   "Build me a shop" is too big for one pull request. Intake cuts a request like that down to a first slice. What it
+   leaves out becomes an issue of its own when that slice merges, so nothing you asked for gets lost.
 
 As the project grows, add new test commands and sensitive files to `factory/config.json`. The factory doesn't pick them
 up by itself.
@@ -164,22 +162,27 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | Choose AI models for each stop | **Models** in the dashboard |
 | Stop it | `factory stop`. Jobs keep their progress |
 | Upgrade it | `factory stop` in each project where it's running, then `uv tool upgrade software-factory` |
+| Go back to an earlier version | `factory stop`, then `uv tool install --force git+https://github.com/dannygar/software-factory@v0.1.0` with the [version](https://github.com/dannygar/software-factory/tags) you want. Leave out `@v0.1.0` to get the newest again |
 
 ### Inside a job
 
 The dashboard shows one line for each job. Choose a job to open its details:
 
-![A job's details: the deploy choices, then a flow diagram for each of its three rounds. Tests failed in round 1, a reviewer asked for changes in round 2, and round 3 merged and waits for a deploy choice](docs/job.png)
+![A job's details: the deploy choices, then a bar with its five phases, where Follow-up needs you. Review is open and shows what each reviewer and the approver said in round 3. The flow diagram of each round starts below](docs/job.png)
 
 - **What it needs from you:** answer a question, approve, send it back, try again or deploy. While a job is running, you
   can stop it here.
-- **Follow-ups:** add to the request while the job runs, without stopping it. The agent at Intake, Spec or Build finishes
-  its current turn, then carries on with your follow-up in the same session. At a later stop, the builder gets it in a
-  new round, and nothing merges before that. Each follow-up shows which agent picked it up.
+- **Five phases:** Research, Plan, Implementation, Review and Follow-up. Each shows how far it is, and opens to what its
+  agents wrote, with the verdict and summary first. Earlier rounds are folded below the newest. **Files, logs and cost**
+  has every file of that phase and the model, time and credits of its agent runs.
+- **Follow-ups,** under Follow-up: add to the request while the job runs, without stopping it. The agent at Intake, Spec
+  or Build finishes its current turn, then carries on with your follow-up in the same session. At a later stop, the
+  builder gets it in a new round, and nothing merges before that. Each follow-up shows which agent picked it up.
+- **Next steps,** also under Follow-up: after the merge, the issue for what intake left out and up to three suggestions
+  by the approver. Build one with a click, or leave it.
 - **Flow:** one diagram for each round, newest first. Each caption says how the round ended. Choose a box to see what ran
   there: when, on which model, for how many credits, with its report, its log and the instructions the agent got. The log
   of a running agent updates by itself.
-- **Files and agent runs:** every report and log the job wrote, then the model, time and credits of each agent run.
 
 | In a flow diagram | Means |
 |-------------------|-------|
@@ -287,6 +290,11 @@ word in the dashboard.
 - **A branch can't rewrite its own rules.** Checks and settings come from your checkout, and reviewers follow the main
   branch's instructions.
 - **The dashboard is local.** It listens on your computer only.
+- **Every merge leaves its story on the pull request.** One comment lists the rounds, the checks, each reviewer's summary,
+  the decision and the cost. In a public repository, everyone can read it.
+- **You can merge or close a pull request on GitHub at any time.** The factory notices within half a minute, stops the
+  job's agents and saves work that wasn't in the pull request. If you merged before the tests had passed, it deploys
+  nothing by itself.
 - **Nothing rolls back by itself.** A deploy that fails or is interrupted waits for you.
 - **Each job uses Copilot AI credits.** In three small test runs, one with the default models used about 220 credits, and
   two with cheaper models used 27 and 54. Every agent run has a credit cap and a time limit you can change.
@@ -323,6 +331,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `project.py`, `setup.py` | Settings, and `factory init` |
 | `core.py` | Job states, model choices, merge rules |
 | `engine.py` | Moves jobs along the line |
+| `phases.py` | Sorts a job's reports, files and agent runs into its five phases |
 | `tools.py` | git, GitHub, Copilot and the checks |
 | `specs.py` | Cuts a `tasks.md`, BRD or PRD into parts |
 | `hve.py` | Finds HVE Core's RPI skills and hands them to the agents |

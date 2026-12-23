@@ -12,6 +12,7 @@ from pathlib import Path
 from . import deploy as deploying
 from . import specs
 from .core import ACTIVE, FINISHED, RISKS, TRANSITIONS, FactoryError, Models, Stopped, Store, human_reasons, now, route
+from .phases import phases
 from .project import deploy_choice
 
 SHIPPED = ("deploy", "deploy-failed")
@@ -50,6 +51,8 @@ class Engine:
         self._wanted: set[str] = set()
         # Jobs whose merge is under way, when it's too late to add to them. Guarded by _state.
         self._landing: set[str] = set()
+        # Jobs that were stopped because a person merged or closed their PR, with that PR. Guarded by _state.
+        self._ended: dict[str, dict] = {}
         self._state = threading.RLock()
         # Held while issues become jobs, so the queue can't claim one the operator is adding.
         self._admission = threading.RLock()
@@ -109,6 +112,7 @@ class Engine:
             self._tick()
 
     def _tick(self) -> None:
+        self._finish_ended()
         self._start_ready_jobs()
         if time.monotonic() < self._next_poll:
             return
@@ -143,12 +147,78 @@ class Engine:
             issue = self.github.issue(job["issue"])
             if any(not c["factory"] and c["at"] > job["asked_at"] for c in issue["comments"]):
                 self._back_to_intake(job)
-        elif job["stage"] == "needs-human" and job["pr"]:
+        elif job["stage"] in (*ACTIVE, "needs-human") and job["pr"]:
             pr = self.github.pr(job["pr"])
-            if pr["state"] == "MERGED":
-                self._merged(job, pr["merge_commit"], "You merged the PR on GitHub.")
-            elif pr["state"] == "CLOSED":
+            if pr["state"] != "OPEN":
+                self._pr_ended(job["id"], pr)
+
+    def _pr_ended(self, job_id: str, pr: dict) -> None:
+        """Finish a job whose PR isn't open any more. One that still runs is stopped first, and finished later."""
+        with self._state:
+            job = self.store.get(job_id)  # GitHub took a while to answer, and the job may have moved on
+            if job["stage"] not in (*ACTIVE, "needs-human") or job_id in self._landing:
+                return
+            if self.live(job_id):
+                self._ended[job_id] = pr
+                self.processes.stop(job_id)
+                return
+        self._end_with_pr(job, pr)
+
+    def _finish_ended(self) -> None:
+        for job_id, pr in list(self._ended.items()):
+            if self.live(job_id):
+                continue
+            try:
+                self._pr_ended(job_id, pr)
+            except FactoryError as error:
+                self.store.update(job_id, {"error": str(error)})  # the next poll tries again
+            with self._state:
+                self._ended.pop(job_id, None)
+
+    def _end_with_pr(self, job: dict, pr: dict) -> None:
+        """Move a job on after its PR was merged or closed outside of :meth:`_land`."""
+        with self._state:
+            self._landing.add(job["id"])
+        try:
+            if not job["landed"]:
+                self._keep_leftovers(job, pr["head"])
+            if pr["state"] != "MERGED":
                 self._drop(job, "The PR was closed on GitHub.", close_pr=False)
+            else:
+                self._merged(job, pr, self._who(job) if job["landed"] else "You merged the PR on GitHub.")
+        finally:
+            with self._state:
+                self._landing.discard(job["id"])
+
+    @staticmethod
+    def _who(job: dict) -> str:
+        return "You approved it." if job["approved"] else "The factory approved it."
+
+    def _keep_leftovers(self, job: dict, head: str) -> None:
+        """Save what the checkout holds beyond the PR, because the checkout is about to go."""
+        try:
+            heads = [commit for commit in (head, job["head"]) if commit]
+            kept = self.git.save_leftovers(job["worktree"], heads, self.store.folder(job["id"]) / "leftovers.log")
+        except FactoryError as error:
+            self._notice(job["id"], "checkout", "Work that wasn't in the pull request could not be saved, so the "
+                                                f"checkout stays at {job['worktree']}. {error}")
+            return
+        if kept:
+            self._notice(job["id"], "leftovers", "Some work wasn't in the pull request, so it isn't on "
+                                                 f"{self.config['base_branch']}. It's in leftovers.log, which `git "
+                                                 "apply` can read.")
+
+    def _remove_checkout(self, job: dict) -> None:
+        if "checkout" not in self.store.get(job["id"])["notices"]:
+            self.git.remove_worktree(job)
+
+    def _notice(self, job_id: str, topic: str, text: str) -> None:
+        """Tell the operator something about a job. Empty text takes the notice away."""
+        def change(job):
+            job["notices"].pop(topic, None)
+            if text:
+                job["notices"][topic] = text
+        self.store.update(job_id, change)
 
     def live(self, job_id: str) -> bool:
         with self._state:
@@ -165,7 +235,7 @@ class Engine:
         for job in jobs.values():
             if self._free_slots() <= 0:
                 return
-            if job["stage"] not in ACTIVE or job["error"]:
+            if job["stage"] not in ACTIVE or job["error"] or job["id"] in self._ended:
                 continue
             before = self.waits_for(job, jobs)
             if before and before["stage"] == "rejected":
@@ -226,7 +296,7 @@ class Engine:
                     continue
                 getattr(self, f"_{job['stage']}")(job)
         except FactoryError as error:
-            if not self.closing:
+            if not self.closing and job_id not in self._ended:
                 self.store.update(job_id, {"error": str(error)})
         except Exception as error:  # noqa: BLE001 - surface it on the job instead of losing the thread
             self.store.write(job_id, "logs/crash.log", traceback.format_exc())
@@ -387,8 +457,9 @@ class Engine:
             return
         risk = field(report, "RISK", tuple(risk.upper() for risk in RISKS)).lower()
         surfaces = read_surfaces(report, self.config["surface_reviewers"])
+        left_out = read_left_out(report, bool(job["part"]))
         self.github.comment(job["issue"], f"The factory accepted this and started work.\n\n{report}")
-        self.store.advance(job["id"], "spec", risk=risk, surfaces=surfaces,
+        self.store.advance(job["id"], "spec", risk=risk, surfaces=surfaces, left_out=left_out,
                            reviewers=route(self.config, surfaces))
 
     def _ask_on_issue(self, job: dict, text: str, question: str) -> None:
@@ -600,6 +671,7 @@ class Engine:
         decision = field(report, "DECISION", ("APPROVE", "ESCALATE"))
         self.store.write(job["id"], "decision.md", report)
         self.store.write(job["id"], f"round-{job['round']}/decision.md", report)
+        self.store.update(job["id"], {"suggestions": [{"text": text, "issue": None} for text in read_steps(report)]})
         if self._take_up(job):
             return
         reasons = self._human_reasons(job)
@@ -631,11 +703,8 @@ class Engine:
     def _merging(self, job: dict) -> None:
         """Sync with the base branch, test the result, wait for CI, then merge that exact commit."""
         pr = self.github.pr(job["pr"])
-        if pr["state"] == "MERGED":
-            self._merged(job, pr["merge_commit"], "The PR was already merged.")
-            return
         if pr["state"] != "OPEN":
-            self._drop(job, "The PR was closed on GitHub.", close_pr=False)
+            self._end_with_pr(job, pr)
             return
         if self._take_up(job):
             return
@@ -692,7 +761,7 @@ class Engine:
                 continue  # main moved while CI ran; what was tested isn't what would land
             if pr["state"] != "MERGED":
                 raise FactoryError(f"GitHub accepted the merge, but PR #{job['pr']} is {pr['state'].lower()}.")
-            self._merged(job, pr["merge_commit"], "You approved it." if job["approved"] else "The factory approved it.")
+            self._merged(job, pr, self._who(job))
             return
         self._ask_human(job, [f"{self.git.upstream} moved three times while CI ran. Approve again to retry the merge."])
 
@@ -715,6 +784,7 @@ class Engine:
                                 return None
                             self._landing.add(job["id"])
                         self.github.merge(job["pr"], head)
+                        self.store.update(job["id"], {"landed": True})
                         return self.github.pr(job["pr"])
                 time.sleep(1)
 
@@ -742,19 +812,22 @@ class Engine:
 
     # ---- After the merge --------------------------------------------------
 
-    def _merged(self, job: dict, commit: str, note: str) -> None:
+    def _merged(self, job: dict, pr: dict, note: str) -> None:
         self.git.fetch()
+        commit = pr["merge_commit"]
         # After a rebase the merge commit holds only the last change, and GitHub lists at most 100 files.
-        files = sorted({*self.git.merged_files(commit), *self.github.pr(job["pr"]).get("files", []),
-                        *self.store.get(job["id"])["changed"]})
+        files = sorted({*self.git.merged_files(commit), *pr.get("files", []), *self.store.get(job["id"])["changed"]})
+        tested = self.store.get(job["id"])["tested_head"] == pr["head"]
         # Only these two keys: the operator may have changed the deploy choice while CI ran.
         self.store.update(job["id"], lambda saved: saved["deploy"].update(merge_commit=commit, files=files))
+        self._keep_left_out(job["id"])
+        self._post_evidence(job["id"], note)
         job = self.store.advance(job["id"], "deploy", note, waiting="Merged. Choose where to deploy it.")
         for other in self.store.jobs():
             if other["after"] == job["id"] and other["stage"] == "intake":
                 self._want(other["id"])
         self.github.label(job["issue"], remove=("needs_human", "needs_info"))
-        self.git.remove_worktree(job)
+        self._remove_checkout(job)
         self.git.delete_remote_branch(job)
         found = deploying.plan(self.config, files)
         targets, choice = found["targets"], self.store.get(job["id"])["deploy"]["choice"]
@@ -764,6 +837,10 @@ class Engine:
             self.store.advance(job["id"], "done", "Merged. Nothing in it needs a deploy.")
         elif choice == "none":
             self.store.advance(job["id"], "done", "Merged without a deploy, as you chose.")
+        elif not tested and choice != "ask":
+            self.store.update(job["id"], {
+                "waiting": "Merged on GitHub before the factory had tested that commit, so it deploys nothing by "
+                           "itself. Choose where to deploy it."})
         else:
             automatic = []
             for env in deploying.planned(choice):
@@ -774,6 +851,60 @@ class Engine:
             if automatic:
                 with self._main_lock:
                     self._launch(job["id"], automatic, self.git.fetch())
+
+    def _post_evidence(self, job_id: str, note: str) -> None:
+        """Leave the story of the job on its PR. The merge has happened, so a failure must not stop anything."""
+        job = self.store.get(job_id)
+        if job["evidence"]:
+            return
+        try:
+            self.github.comment(job["pr"], evidence(job, self.store, note.replace("You ", "A person ")))
+        except FactoryError as error:
+            self._notice(job_id, "evidence", f"The review summary could not be posted on the pull request. {error}")
+            return
+        self.store.update(job_id, {"evidence": True})
+
+    def _keep_left_out(self, job_id: str) -> None:
+        """Open an issue for what intake cut: the merge closes the one that asked for it."""
+        job = self.store.get(job_id)
+        if not job["left_out"] or job["left_issue"]:
+            return
+        marker = f"<!-- software-factory: rest of {job_id} -->"
+        try:
+            # A crash or a timeout may have hidden that it was created already.
+            number = self.github.find_issue(marker) or self.github.create_issue(
+                f"Rest of #{job['issue']}: {job['title']}"[:200],
+                f"The factory built a first part of #{job['issue']} in #{job['pr']}, and left this out:\n\n"
+                f"{job['left_out']}\n\n{marker}", queued=False)
+        except FactoryError as error:
+            self._notice(job_id, "left_out", f"The issue for what was left out could not be created. {error}")
+            return
+        self.store.update(job_id, {"left_issue": number})
+        self._notice(job_id, "left_out", "")
+
+    def create_next_step(self, job_id: str, index: int, build: bool) -> int:
+        """Turn a next step of a merged job into an issue: a suggestion, or with -1 what intake left out."""
+        with self._admission:
+            job = self.store.get(job_id)
+            if not job["deploy"]["merge_commit"]:
+                raise FactoryError(f"{job_id} isn't merged yet.")
+            if index == -1:
+                self._keep_left_out(job_id)
+                job = self.store.get(job_id)
+                number = job["left_issue"]
+                if not number:
+                    raise FactoryError(job["notices"].get("left_out", "Nothing was left out."))
+            elif 0 <= index < len(job["suggestions"]):
+                text = job["suggestions"][index]["text"]
+                number = job["suggestions"][index]["issue"] or self.github.create_issue(
+                    text if len(text) <= 120 else text[:119] + "…",
+                    f"{text}\n\nSuggested by the factory after #{job['issue']}, built in #{job['pr']}.", queued=False)
+                self.store.update(job_id, lambda saved: saved["suggestions"][index].update(issue=number))
+            else:
+                raise FactoryError("There is no such next step.")
+            if build:
+                self.run_issue(number, self.config["deploy"]["default"])
+            return number
 
     def deploy_preview(self, job_id: str) -> dict:
         job = self.store.get(job_id)
@@ -1082,7 +1213,7 @@ class Engine:
         if job["pr"] and close_pr:
             self.github.close_pr(job["pr"])
         self.store.advance(job["id"], "rejected", reason)
-        self.git.remove_worktree(job)
+        self._remove_checkout(job)
         if job["pr"]:
             self.git.delete_remote_branch(job)
 
@@ -1116,6 +1247,7 @@ class Engine:
             job["live"] = self.live(job["id"]) or job["stage"] == "deploying"
             job["activity"] = dict(self.activity.get(job["id"], {}))
             job["files"] = self.store.files(job["id"])
+            job["phases"] = phases(job, [file["name"] for file in job["files"]], job["live"])
             job["wanted"] = self.running or job["id"] in self._wanted
             targets = deploying.plan(self.config, job["deploy"].pop("files"))["targets"]
             job["deploy"]["environments"] = [env for env, names in targets.items() if names]
@@ -1159,6 +1291,24 @@ def read_surfaces(report: str, known) -> list[str]:
     return names
 
 
+def read_left_out(report: str, part: bool) -> str:
+    """What intake cut from the issue. Strict, because the merge closes the issue and the rest would be lost."""
+    if field(report, "RESCOPED", ("YES", "NO")) == "NO":
+        return ""
+    if part:
+        raise FactoryError("Intake cut a part of a spec. People chose its size, so it has to be built whole.")
+    text = section(report, "Left out")
+    if not text:
+        raise FactoryError("Intake cut the issue, but its report has no Left out section.")
+    return text
+
+
+def read_steps(report: str) -> list[str]:
+    """The approver's suggestions: at most three, one line each."""
+    found = re.findall(r"^(?:[-*]|\d+[.)]) +(.*\S)", section(report, "Next steps"), re.M)
+    return [text[:300] for text in found[:3]]
+
+
 def section(report: str, title: str) -> str:
     found = re.search(rf"^## {title}[ \t]*\r?\n(.*?)(?=^## |\Z)", report, re.S | re.M)
     return found.group(1).strip() if found else ""
@@ -1188,10 +1338,50 @@ def quote_issue(issue: dict) -> str:
     return "\n".join(parts) + "\n"
 
 
+def evidence(job: dict, store: Store, ending: str) -> str:
+    """How a merged change was checked, for its PR. Summaries only: anyone who can read the PR reads this."""
+    folder = store.folder(job["id"]) / f"round-{job['round']}"
+
+    def part(name: str, title: str) -> str:
+        path = folder / name
+        text = section(path.read_text(encoding="utf-8"), title) if path.is_file() else ""
+        return text.replace("</details", "&lt;/details")
+
+    # Every return to Build says why the round before it ended.
+    ends = [step["note"] or "Sent back" for step in job["history"] if step["stage"] == "build"][1:] + [ending]
+    checks = [text for text in (part("checks.md", "Results"), part("merge-checks.md", "Results")) if text]
+    reviews = []
+    for name, verdict in job["reviews"].items():
+        if verdict == "PASS":
+            reviews.append(f"**{name}: passed**\n\n{part(f'review-{name}.md', 'Summary')}")
+        else:
+            # What it found may still be open, so it doesn't belong in public.
+            reviews.append(f"**{name}: {'asked for changes' if verdict == 'CHANGES' else 'did not finish'}**")
+    runs: dict[tuple[str, str], list[float]] = {}
+    for run in job["agents"]:
+        runs.setdefault((run["role"], run["model"]), []).append(run["credits"])
+    left = [] if not job["left_out"] else ["### Left out", f"#{job['left_issue']}" if job["left_issue"] else
+                                           "The issue for it could not be created."]
+    total = sum(run["credits"] for run in job["agents"])
+    text = "\n\n".join([
+        f"**How the factory checked this:** {counted(job['round'], 'round')}, {total:.0f} credits. {ending}",
+        "<details><summary>Checks, reviews and decision</summary>",
+        "### Rounds", "\n".join(f"{number}. {end.rstrip('.')}." for number, end in enumerate(ends, 1)),
+        "### Checks in the last round", "\n".join(checks) or "None finished.",
+        "### Reviews in the last round", *(reviews or ["None finished."]),
+        "### Decision", part("decision.md", "Summary") or "The approver had not decided.",
+        *left,
+        "### Agents", "| Agent | Model | Runs | Credits |\n|---|---|---|---|\n" + "\n".join(
+            f"| {role} | {model} | {len(spent)} | {sum(spent):.1f} |" for (role, model), spent in runs.items())])
+    return f"{text[:60_000]}\n\n</details>"  # GitHub takes 65,536 characters
+
+
 def pr_body(job: dict, store: Store) -> str:
     folder = store.folder(job["id"])
     spec = (folder / "spec.md").read_text(encoding="utf-8")
     build = (folder / "build.md").read_text(encoding="utf-8")
+    left = (f"\n## Left out\n\n{job['left_out']}\n\nThe factory opens an issue for this when the pull request is "
+            "merged.\n") if job["left_out"] else ""
     return (f"Closes #{job['issue']}\n\nBuilt by the software factory as `{job['id']}`.\n\n"
             f"## What changed\n\n{section(build, 'Summary') or build}\n\n"
-            f"## Spec\n\n{section(spec, 'Summary') or spec}\n")
+            f"## Spec\n\n{section(spec, 'Summary') or spec}\n{left}")

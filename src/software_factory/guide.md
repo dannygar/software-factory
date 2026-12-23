@@ -93,6 +93,17 @@ With a `uv.lock`, `uv run pytest` does this by itself.
   you want exactly that.
 - `method` is `merge`, `squash` or `rebase`.
 
+### What a merge leaves behind
+
+- **On the pull request:** one comment with the rounds, the check results, each reviewer's summary, the decision, and the
+  models and credits. Full reports and logs stay in `factory/jobs/`. For a reviewer that asked for changes when you merged
+  anyway, it gives only the verdict.
+- **As an issue:** what intake cut from the request, without the `factory` label. Nothing builds it until you say so.
+- **In the job:** `leftovers.log`, when you merged or closed the pull request on GitHub while the checkout held more than
+  that. It's a patch for `git apply`.
+
+A merge on GitHub counts at any stage. It deploys by itself only when the merged commit had passed the factory's checks.
+
 ## Deploying
 
 ```json

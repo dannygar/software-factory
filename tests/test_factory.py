@@ -22,7 +22,7 @@ from software_factory import deploy as deploying
 from software_factory.core import FactoryError, InstanceLock, Models, Store, human_reasons
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
 from software_factory.deploy import Deployer
-from software_factory.engine import Engine, quote_issue
+from software_factory.engine import Engine, quote_issue, read_left_out
 from software_factory.project import Project, complete, deploy_choice, load_briefs
 from software_factory.server import Server
 from software_factory.setup import detect, init
@@ -65,6 +65,19 @@ def settle(engine, job_id):
             return job
         time.sleep(0.01)
     raise AssertionError(f"{job_id} is stuck in {engine.store.get(job_id)['stage']}")
+
+
+def finish(engine, job_id):
+    """Drive the whole loop, as a running factory does, until the job is over or waits after its merge."""
+    engine.poll_seconds = 0.05
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        engine.tick()
+        job = engine.store.get(job_id)
+        if job["stage"] in ("deploy", "done", "rejected") and not engine.live(job_id):
+            return job
+        time.sleep(0.01)
+    raise AssertionError(f"{job_id} is stuck in {engine.store.get(job_id)['stage']}: {engine.store.get(job_id)}")
 
 
 def run(engine, number, deploy="ask"):
@@ -246,6 +259,142 @@ class TestPipeline:
         engine._poll_waiting()
         assert engine.store.get(job["id"])["stage"] == "deploy"
 
+    def test_a_merge_by_hand_stops_the_agents_and_keeps_what_was_not_in_it(self, engine, world, monkeypatch):
+        agent, started = world._agent, []
+
+        def merge_during_review(**call):
+            started.append(call["role"])
+            if call["role"] == "reviewer-code":
+                pr = world.prs[301]
+                world.merge(301, pr["head"])
+                world.heads[str(call["cwd"])] = "e" * 40
+                engine._poll_waiting()
+            return agent(**call)
+        monkeypatch.setattr(world, "_agent", merge_during_review)
+        job_id = engine.run_issue(101, "staging,production")
+        job = finish(engine, job_id)
+        assert job["stage"] == "deploy" and job["round"] == 1 and "approver" not in started
+        assert [call[2] for call in names(world, "deploy")] == ["staging"], "the merged commit had passed its tests"
+        assert "leftovers.log" in job["notices"]["leftovers"]
+        assert "Later commits" in engine.store.read_file(job_id, "leftovers.log")
+
+    def test_an_untested_merge_by_hand_deploys_nothing_by_itself(self, engine, world, monkeypatch):
+        monkeypatch.setattr(world, "_checks", lambda **_: [{"name": "x", "ok": False, "seconds": 0, "tail": "no"}])
+        job_id = run(engine, 101, "staging")["id"]
+        engine.store.advance(job_id, "build", round=4, last_round=9)
+        engine.store.update(job_id, {"error": "The builder failed."})
+        world.merge(301, world.prs[301]["head"])
+        engine._poll_waiting()
+        job = engine.store.get(job_id)
+        assert job["stage"] == "deploy" and "before the factory had tested" in job["waiting"] and not job["error"]
+        assert not names(world, "deploy")
+
+    def test_closing_the_pr_by_hand_stops_the_builder_and_keeps_its_work(self, engine, world, monkeypatch):
+        agent = world._agent
+
+        def close_during_build(**call):
+            if call["role"] == "builder" and world.prs:
+                world.close_pr(302)
+                world.leftovers = "Not committed yet.\n"
+                engine._poll_waiting()
+            return agent(**call)
+        monkeypatch.setattr(world, "_agent", close_during_build)
+        job = finish(engine, engine.run_issue(102, "ask"))
+        assert job["stage"] == "rejected" and job["round"] == 2
+        assert engine.store.read_file(job["id"], "leftovers.log") == "Not committed yet.\n"
+        assert job["worktree"] not in world.heads
+
+    def test_what_intake_cuts_becomes_one_unlabeled_issue_at_the_merge(self, engine, world, monkeypatch):
+        create, bodies, tries = world.create_issue, [], []
+        open_pr = world.open_pr
+        monkeypatch.setattr(world, "open_pr", lambda job, body: bodies.append(body) or open_pr(job, body))
+
+        def flaky(*args, **options):
+            tries.append(args)
+            if len(tries) == 1:
+                raise FactoryError("GitHub is down.")
+            return create(*args, **options)
+        monkeypatch.setattr(world, "create_issue", flaky)
+        job = run(engine, 102)
+        assert "Zooming" in bodies[0] and job["stage"] == "deploy"
+        assert "GitHub is down" in job["notices"]["left_out"] and not job["left_issue"]
+        number = engine.create_next_step(job["id"], -1, False)
+        rest = world.issues[number]
+        assert rest["title"].startswith("Rest of #102") and "Zooming" in rest["body"] and not rest["labels"]
+        engine.store.update(job["id"], {"left_issue": None})  # as after a crash before it was saved
+        assert engine.create_next_step(job["id"], -1, False) == number and len(tries) == 2
+        assert not engine.store.get(job["id"])["notices"]
+
+    @pytest.mark.parametrize("line, part, says", [
+        ("", None, "RESCOPED"), ("RESCOPED: yes", None, "Left out"), ("RESCOPED: yes\n\n## Left out\nX", "p", "whole")])
+    def test_unclear_cuts_stop_the_job(self, line, part, says):
+        with pytest.raises(FactoryError, match=says):
+            read_left_out(f"DECISION: ACCEPT\n{line}\n", bool(part))
+
+    def test_the_pr_tells_how_an_automatic_merge_was_checked(self, engine, world):
+        job = run(engine, 102)
+        [(_, _, text)] = [call for call in names(world, "comment") if call[1] == job["pr"]]
+        assert "3 rounds" in text and "The factory approved it." in text and f"#{job['left_issue']}" in text
+        assert "1. The tests failed." in text and "2. Reviewers asked for changes: ux." in text
+        assert all(f"**{name}: passed**" in text for name in job["reviews"]) and "- web: passed" in text
+        assert "Meets the spec" in text and "| builder |" in text
+
+    def test_a_merge_stands_without_its_summary_and_open_findings_stay_private(self, engine, world, monkeypatch):
+        agent, comment, posted = world._agent, world.comment, []
+
+        def merge_against_the_reviewer(**call):
+            if call["role"] == "approver":
+                engine.store.update(call["job_id"], lambda job: job["reviews"].update(ux="CHANGES", ui="pending"))
+                world.merge(301, world.prs[301]["head"])
+                engine._poll_waiting()
+            return agent(**call)
+
+        def refuse(number, text):
+            if number == 301:
+                posted.append(text)
+                raise FactoryError("GitHub is down.")
+            comment(number, text)
+        monkeypatch.setattr(world, "_agent", merge_against_the_reviewer)
+        monkeypatch.setattr(world, "comment", refuse)
+        job = finish(engine, engine.run_issue(101, "ask"))
+        assert job["stage"] == "deploy" and "GitHub is down" in job["notices"]["evidence"] and len(posted) == 1
+        assert "A person merged the PR on GitHub." in posted[0]
+        assert posted[0].endswith("</details>") and "**ui: did not finish**\n\n###" in posted[0]
+        assert "**ux: asked for changes**\n\n**ui" in posted[0], "nothing about what it found"
+
+    def test_a_suggestion_becomes_an_issue_only_when_someone_wants_it(self, engine, world):
+        before = set(world.issues)
+        job = run(engine, 101)
+        assert set(world.issues) == before and job["suggestions"][0]["issue"] is None
+        number = engine.create_next_step(job["id"], 0, True)
+        assert engine.create_next_step(job["id"], 0, False) == number and set(world.issues) == before | {number}
+        assert settle(engine, engine.store.jobs()[-1]["id"])["issue"] == number
+        with pytest.raises(FactoryError, match="no such"):
+            engine.create_next_step(job["id"], 5, False)
+
+    def test_a_checkout_stays_when_its_work_cannot_be_saved(self, engine, world, monkeypatch):
+        def fail(*_):
+            raise FactoryError("The disk is full.")
+        job = run(engine, 103)
+        monkeypatch.setattr(world, "save_leftovers", fail)
+        world.close_pr(job["pr"])
+        engine._poll_waiting()
+        job = engine.store.get(job["id"])
+        assert job["stage"] == "rejected" and "disk is full" in job["notices"]["checkout"]
+        assert job["worktree"] in world.heads
+
+    def test_the_factorys_own_merge_is_finished_once(self, engine, world, monkeypatch):
+        merge = world.merge
+
+        def poll_after(number, head):
+            merge(number, head)
+            engine._poll_waiting()
+        monkeypatch.setattr(world, "merge", poll_after)
+        job = finish(engine, engine.run_issue(101, "staging"))
+        engine._pr_ended(job["id"], world.pr(301))
+        assert engine.store.get(job["id"])["history"] == job["history"] and not job["notices"]
+        assert len(names(world, "deploy")) == 1
+
     def test_the_queue_respects_concurrency(self, engine, world):
         world.delay = 0.3
         engine.running = True
@@ -393,6 +542,71 @@ class TestFollowUps:
         monkeypatch.setattr(world, "_checks", fail)
         job = run(engine, 101)
         assert job["stage"] == "deploy" and job["round"] == CONFIG["max_rounds"] + 1
+
+
+class TestPhases:
+    @staticmethod
+    def told(engine, job_id):
+        return {phase["key"]: phase for phase in next(
+            job for job in engine.snapshot()["jobs"] if job["id"] == job_id)["phases"]}
+
+    @staticmethod
+    def states(found):
+        return [phase["state"] for phase in found.values()]
+
+    def test_each_round_has_its_reports_and_no_file_is_lost(self, engine):
+        job = run(engine, 102)
+        found = self.told(engine, job["id"])
+        assert list(found) == ["research", "plan", "implementation", "review", "follow-up"]
+        assert self.states(found) == ["done", "done", "done", "done", "needs-you"]
+        built, reviewed = found["implementation"], found["review"]
+        assert [group["round"] for group in built["groups"]] == [3, 2, 1] and built["rounds"] == 3
+        ends = [group["end"] for group in built["groups"]]
+        assert ends == ["", "Reviewers asked for changes: ux", "The tests failed"]
+        assert [group["round"] for group in reviewed["groups"]] == [3, 2] and reviewed["rounds"] == 2
+        assert built["groups"][2]["reports"] == ["round-1/build.md", "round-1/checks.md"]
+        assert reviewed["groups"][0]["reports"][-1] == "round-3/decision.md"
+        assert "No separate research" in found["research"]["note"]
+        groups = [group for phase in found.values() for group in phase["groups"]]
+        shown = sorted(name for group in groups for name in group["reports"] + group["files"])
+        assert shown == sorted({file["name"] for file in engine.store.files(job["id"])} - {"build.md", "decision.md"})
+        assert sorted(index for group in groups for index in group["runs"]) == list(range(len(job["agents"])))
+
+    def test_the_phase_that_waits_for_a_person_says_so(self, world, tmp_path, monkeypatch):
+        story = world._story
+        monkeypatch.setattr(world, "_story", lambda role, *rest: "VERDICT: BLOCKED\n\n## Question\nWhich one?"
+                            if role == "critic" else story(role, *rest))
+        engine = Engine({**world.config, "hve": {"rpi": True, "folder": ""}}, Store(tmp_path / "jobs"),
+                        briefs=load_briefs(None), processes=world.processes, git=world, github=world, agents=world,
+                        checks=world, deployer=world, worktree_root=tmp_path / "wt", skills=demo_skills())
+        asked = self.told(engine, run(engine, 101)["id"])
+        assert self.states(asked) == ["done", "needs-you", "waiting", "waiting", "waiting"]
+        assert not asked["research"]["note"] and asked["plan"]["groups"][0]["reports"] == ["spec.md", "critique.md"]
+
+    def test_going_back_and_skipping_are_told_apart(self, engine, world):
+        job = run(engine, 103)
+        assert self.states(self.told(engine, job["id"])) == ["done", "done", "done", "needs-you", "waiting"]
+        engine.store.advance(job["id"], "build", "Your feedback", round=2)
+        assert self.states(self.told(engine, job["id"]))[2:] == ["waiting", "sent-back", "waiting"]
+        engine.store.advance(job["id"], "deploy")  # merged by hand during the build
+        found = self.told(engine, job["id"])
+        assert "merged on GitHub" in found["implementation"]["note"]
+        assert self.states(self.told(engine, run(engine, 105)["id"])) == ["dropped", *["skipped"] * 4]
+
+    def test_breakdowns_and_jobs_of_an_older_version_have_phases(self, engine):
+        [plan] = engine.add_spec(PRD, "ask")
+        settle_planned(engine, plan)
+        found = self.told(engine, plan)
+        assert list(found) == ["research", "plan", "follow-up"] and found["plan"]["state"] == "needs-you"
+        assert found["plan"]["groups"][0]["reports"] == ["breakdown.md"]
+        job = run(engine, 101)
+        folder = engine.store.folder(job["id"])
+        (folder / "round-1" / "decision.md").unlink()  # it came later
+        saved = json.loads((folder / "job.json").read_text(encoding="utf-8"))
+        for key in ("notices", "left_out", "suggestions", "steps", "follow_ups"):
+            del saved[key]
+        (folder / "job.json").write_text(json.dumps(saved), encoding="utf-8")
+        assert "decision.md" in self.told(engine, job["id"])["review"]["groups"][0]["reports"]
 
 
 class TestDeploy:
@@ -1383,6 +1597,20 @@ class TestGit:
         git("worktree", "remove", job["worktree"], cwd=tool.repo)
         tool.add_worktree(job)
         assert (Path(job["worktree"]) / "a.txt").is_file()
+
+    def test_work_beyond_the_pr_is_saved_as_a_patch_that_applies(self, repo, tmp_path):
+        git, _, tool, job = repo
+        tool.add_worktree(job)
+        tree, patch = Path(job["worktree"]), tmp_path / "leftovers.log"
+        self.commit(git, tree, "b.txt", "in the PR\n")
+        head = tool.head(tree)
+        assert not tool.save_leftovers(tree, ["f" * 40, head], patch) and not patch.exists(), "updated on GitHub"
+        self.commit(git, tree, "c.txt", "committed later\n")
+        (tree / "d.txt").write_bytes(b"not committed \xe9\n")
+        assert tool.save_leftovers(tree, [head], patch)
+        git("reset", "--hard", head, cwd=tree)
+        git("apply", str(patch), cwd=tree)
+        assert (tree / "c.txt").is_file() and b"not committed \xe9" in (tree / "d.txt").read_bytes()
 
     def test_a_guarded_file_cannot_hide_behind_a_rename(self, repo):
         git, _, tool, job = repo

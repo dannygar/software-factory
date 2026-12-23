@@ -36,3 +36,5 @@ What not to touch.
 ## Risks
 What could break for users or in production, and how the change avoids it.
 ```
+
+The summary is posted on the pull request, which may be public, so never quote secrets or private data in it.
