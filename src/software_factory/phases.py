@@ -17,11 +17,11 @@ PHASE_OF = {"intake": "research", "planned": "plan", "spec": "plan", "build": "i
 ASKS = ("needs-info", "needs-human", "planned", "deploy", "deploy-failed")
 ROLES = {"intake": "research", "breakdown": "research", "challenger": "research", "researcher": "research",
          "spec": "plan", "critic": "plan", "tester": "implementation", "builder": "implementation",
-         "setup": "implementation", "refiner": "review", "approver": "review"}
+         "diagnoser": "implementation", "setup": "implementation", "refiner": "review", "approver": "review"}
 # What to read, in this order. Everything else is a file to look up.
 REPORTS = {"research": ("issue.md", "intake.md", "challenge.md", "research.md"),
            "plan": ("breakdown.md", "spec.md", "critique.md"),
-           "implementation": ("tests.md", "tests-before.md", "build.md", "checks.md"),
+           "implementation": ("tests.md", "tests-before.md", "build.md", "checks.md", "diagnosis.md"),
            "review": ("pictures.md", "review-", "refine.md", "comments.md", "decision.md", "merge-checks.md")}
 
 
@@ -125,7 +125,7 @@ def _place(name: str) -> tuple[str, int, str]:
         return phase, int(log[2] or 0), ""
     round_file = re.fullmatch(r"round-(\d+)/(.+)", name)
     number, short = (int(round_file[1]), round_file[2]) if round_file else (0, name)
-    if short.startswith(("build.", "checks.", "tests.", "tests-before.")):
+    if short.startswith(("build.", "checks.", "tests.", "tests-before.", "diagnosis.")):
         return "implementation", number, short
     if short.startswith("earlier/"):
         return "plan", 0, short

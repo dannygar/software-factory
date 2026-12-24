@@ -28,7 +28,7 @@ the steps in order, change only the files named here, and ask before committing.
 
 Roles: `intake`, `breakdown` (cuts up a BRD or PRD), `spec`, `builder`, `reviewer-code`, `reviewer-ux`, `reviewer-ui`,
 `reviewer-security`, `approver`. With `hve.rpi` or `execution` on, also `researcher` and
-`critic`; with `execution`, also `challenger` and `refiner`; with `acceptance_tests`, `tester`. With `second_opinion`, also
+`critic`; with `execution`, also `challenger` and `refiner`; with `acceptance_tests`, `tester`; with `recovery`, `diagnoser`. With `second_opinion`, also
 `reviewer-rubber-duck`.
 
 ## Path patterns
@@ -240,6 +240,37 @@ With this on, a test engineer reads the plan and commits acceptance tests before
 Most tools name a single test in their own way. When yours can't take a file and a test in one argument, tell the tester in
 `factory/agents/tester.md` to name only files, with one criterion in each.
 
+## When a round fails
+
+```json
+"recovery": { "on": true, "max_replans": 2 },
+"retries": { "times": 2, "wait_seconds": [60, 300] }
+```
+
+Without `recovery`, a failed round goes back to the builder. With it, the factory first asks why:
+
+| Cause | Found by | Goes to |
+|-------|----------|---------|
+| A mistake in the code | a rule for the first failure, then the diagnoser | the builder |
+| A conflict with newer code | a rule | the builder |
+| The plan lacked facts | the diagnoser | more research, then a new plan |
+| The plan can't work | the builder or the diagnoser | a new plan |
+| The request is unclear | the diagnoser | a question on the issue |
+| The tests ask for the wrong thing | the diagnoser | the tester, or the builder without `acceptance_tests` |
+| The same failure for the third time | a rule | you |
+
+- **The diagnoser** is one more agent. It runs from the second failed round, and when the builder is blocked. It may only
+  pick from this list, and anything but a mistake in the code needs a file that shows it.
+- **A new plan keeps the commits.** Research and tests that still fit stay too. Reviews and approvals of the old plan don't
+  count any more, and a critical job asks you about the new plan. It comes with `max_rounds` new rounds.
+- After `max_replans` new plans, the next one needs you. A round that you ask for starts the count again.
+- The job shows each cause under **Implementation**.
+
+`retries` is about something else: a lost connection, or a service that's down for a moment. The job then waits without
+taking a slot, and the agent goes on in its session. **Try now** ends the wait. `wait_seconds` says how long to wait before
+each try. A push, a merge, a deploy and anything that creates something on GitHub are never tried again by themselves,
+and neither are a refused sign-in or a limit of yours.
+
 ## Who can approve
 
 Approving a plan or a merge, deploying, accepting a breakdown, choosing models and raising limits work only in a browser that
@@ -418,6 +449,8 @@ to `factory/config.json`:
 "execution": { "profile": "auto" },
 "evidence": { "require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"] },
 "acceptance_tests": { "paths": ["tests/*"], "run": "uv run pytest -q {test}", "passed": "[1-9][0-9]* passed", "config": ["*conftest.py", "*pyproject.toml"] },
+"recovery": { "on": true, "max_replans": 2 },
+"retries": { "times": 2, "wait_seconds": [60, 300] },
 "sandbox": { "builder": true },
 "second_opinion": { "risks": ["medium", "high"] },
 "decisions": { "write": true }
@@ -437,6 +470,6 @@ After a few weeks, `factory stats` shows what each reviewer finds and what it co
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
 An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
-`acceptance_tests` came with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
+`recovery` and `retries` came with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
 `decisions` came with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits`
 and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

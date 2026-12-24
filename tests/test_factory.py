@@ -19,9 +19,9 @@ from pathlib import Path
 
 import pytest
 
-from software_factory import cli, client, evidence, hve, profiles, sandbox, specs, stats
+from software_factory import cli, client, evidence, hve, profiles, recovery, sandbox, specs, stats
 from software_factory import deploy as deploying
-from software_factory.core import FactoryError, InstanceLock, Models, Stopped, Store, human_reasons
+from software_factory.core import FactoryError, Passing, InstanceLock, Models, Stopped, Store, human_reasons
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
 from software_factory.deploy import Deployer
 from software_factory.engine import Engine, quote_issue, read_left_out
@@ -2925,6 +2925,163 @@ class TestAcceptance:
         assert [passes(repo, name) for name in ("test_total", "test_later", "test_gone")] == [True, False, False]
         ours.drop(folder)
         assert not folder.exists() and "place" not in git("worktree", "list", cwd=repo)
+
+
+class TestRecovery:
+    LEFT = {"plans_left": True, "rounds_left": True, "tester": True, "can_ask": True}
+
+    def make(self, world, tmp_path, says=None, fails=0, tail="Expected 3 but got 4 in 12 ms", **changes):
+        """An engine that looks for causes. The checks fail in the first ``fails`` rounds."""
+        engine = TestEvidence().make(world, tmp_path, says, recovery={"on": True, "max_replans": 2}, **changes)
+        engine.config["evidence"] = DEMO["evidence"]
+        checks = world._checks
+
+        def check(**call):
+            turn = int(call["log"].parent.name.split("-")[1])
+            return [{"name": "web", "ok": False, "seconds": turn, "tail": tail.replace("12", str(turn))}
+                    ] if turn <= fails else checks(**call)
+        world._checks = check
+        return engine
+
+    def ran(self, world):
+        return [call[2] for call in names(world, "agent") if not call[2].startswith("reviewer-")]
+
+    @pytest.mark.parametrize(("kind", "same", "before", "diagnosis", "left", "found"), [
+        ("tests", 0, 0, None, {}, ("defect", "script", "builder")),
+        ("conflict", 0, 1, None, {}, ("conflict", "script", "builder")),
+        ("review", 0, 1, None, {}, ("", "script", "diagnoser")),
+        ("tests", 1, 1, None, {}, ("repeated", "script", "diagnoser")),
+        ("tests", 2, 2, None, {}, ("repeated", "script", "person")),
+        ("blocked", 0, 0, None, {}, ("", "script", "diagnoser")),
+        ("blocked", 0, 0, "defect", {}, ("defect", "diagnoser", "person")),
+        ("replan", 0, 0, None, {}, ("wrong-design", "builder", "spec")),
+        ("replan", 0, 0, None, {"plans_left": False}, ("wrong-design", "builder", "person")),
+        ("tests", 0, 1, "wrong-design", {"rounds_left": False}, ("wrong-design", "diagnoser", "spec")),
+        ("tests", 0, 1, "missing-facts", {}, ("missing-facts", "diagnoser", "research")),
+        ("tests", 0, 1, "unclear-requirement", {}, ("unclear-requirement", "diagnoser", "question")),
+        ("tests", 0, 1, "unclear-requirement", {"can_ask": False}, ("unclear-requirement", "diagnoser", "person")),
+        ("tests", 0, 1, "weak-tests", {}, ("weak-tests", "diagnoser", "tester")),
+        ("tests", 0, 1, "weak-tests", {"tester": False}, ("weak-tests", "diagnoser", "builder")),
+        ("tests", 0, 1, "bad luck", {}, ("defect", "diagnoser", "builder")),
+        ("tests", 0, 1, "defect", {"rounds_left": False}, ("defect", "diagnoser", "person"))])
+    def test_each_cause_has_its_way_back(self, kind, same, before, diagnosis, left, found):
+        seen = [{"kind": "tests", "mark": "m" if number < same else "other"} for number in range(before)]
+        assert recovery.decide(kind, "m", seen, diagnosis, **{**self.LEFT, **left}) == found
+
+    def test_the_same_failure_is_known_by_its_words(self):
+        def mark(tail):
+            return recovery.mark([{"name": "web", "ok": False, "tail": tail}, {"name": "api", "ok": True, "tail": "x"}])
+        first = mark("\x1b[31mFAILED C:\\work\\a-1\\cart.js:14 total is 3 (took 1.52 s)")
+        assert first == mark("FAILED D:\\work\\b-2\\cart.js:19 total is 4 (took 0.98 s)")
+        assert first != mark("FAILED D:\\work\\b-2\\cart.js:19 total is missing (took 0.98 s)")
+
+    def test_the_diagnoser_comes_from_the_second_failure_and_the_third_like_it_comes_to_a_person(self, world, tmp_path):
+        job = run(self.make(world, tmp_path, fails=3), 101)
+        assert self.ran(world)[2:] == ["builder", "builder", "diagnoser", "builder"]
+        assert job["stage"] == "needs-human" and "failed three times in the same way" in job["waiting"]
+        assert [(found["cause"], found["by"], found["to"]) for found in job["failures"]] == [
+            ("defect", "script", "builder"), ("defect", "diagnoser", "builder"), ("repeated", "script", "person")]
+
+    def test_a_project_without_the_rule_gets_no_diagnoser(self, world, tmp_path):
+        engine = self.make(world, tmp_path, fails=2)
+        engine.config["recovery"] = DEMO["recovery"]
+        job = run(engine, 101)
+        assert self.ran(world) == ["intake", "spec", "builder", "builder", "builder", "approver"]
+        assert job["stage"] == "deploy" and job["failures"] == []
+
+    def test_a_plan_that_cannot_work_is_written_again_and_twice_at_most(self, world, tmp_path):
+        def give_up(role, turn, report):
+            return "STATUS: REPLAN\n\n## Replan\nThere is no gallery." if role == "builder" and turn != 2 else report
+        engine = self.make(world, tmp_path, give_up, fails=9, acceptance_tests=TestAcceptance.SETTINGS)
+        job = run(engine, 101)
+        assert self.ran(world)[1:] == ["spec", "tester", "builder", "spec", "builder", "builder", "spec", "builder"]
+        assert job["replans"] == 2 and "It needs another plan, and the ones before failed too." in job["waiting"]
+        assert world.heads[job["worktree"]] != "0" * 40 and job["approved"] is None and job["tested_head"] is None
+        assert len(list((engine.store.folder(job["id"]) / "earlier").glob("spec-*.md"))) == 2
+
+    def test_missing_facts_are_looked_up_first(self, world, tmp_path):
+        world.causes = ["missing-facts"]
+        job = run(self.make(world, tmp_path, fails=2), 101)
+        assert self.ran(world)[4:7] == ["diagnoser", "researcher", "spec"] and job["stage"] == "deploy"
+
+    def test_a_question_comes_back_to_the_plan_and_to_intake_when_the_rating_changed(self, world, tmp_path):
+        def rate(role, turn, report):
+            again = role == "spec" and turn == 2
+            return report.replace("SPEC: READY", "SPEC: READY\nRATING: CHANGED") if again else report
+        world.causes = ["unclear-requirement"]
+        engine = self.make(world, tmp_path, rate, fails=2)
+        job = run(engine, 101)
+        assert job["stage"] == "needs-info" and "outside the gallery" in job["waiting"]
+        engine.answer(job["id"], "Only in the gallery.")
+        job = settle(engine, job["id"])
+        assert self.ran(world)[5:8] == ["spec", "intake", "spec"] and job["stage"] == "deploy"
+        assert "Only in the gallery." in engine.store.read_file(job["id"], "issue.md")
+
+    def test_weak_tests_go_to_the_tester(self, world, tmp_path):
+        world.causes = ["weak-tests"]
+        job = run(self.make(world, tmp_path, fails=2, acceptance_tests=TestAcceptance.SETTINGS), 101)
+        assert self.ran(world)[3:8] == ["builder", "builder", "diagnoser", "tester", "builder"]
+        assert job["idle_round"] == 3 and job["stage"] == "deploy"
+
+    def test_a_cause_without_evidence_counts_as_a_defect(self, world, tmp_path):
+        def vague(role, turn, report):
+            return report.replace("spec.md: names", "It names") if role == "diagnoser" else report
+        world.causes = ["wrong-design"]
+        job = run(self.make(world, tmp_path, vague, fails=2), 101)
+        assert job["failures"][1]["cause"] == "defect" and self.ran(world).count("spec") == 1
+
+
+class TestRetries:
+    RULES = {"times": 2, "wait_seconds": [0]}
+
+    def break_down(self, world, role, error, times):
+        agent, left = world._agent, [error] * times
+
+        def run_agent(**call):
+            if call["role"] == role and left:
+                world.calls.append(("broke", call["session"]))
+                raise left.pop()
+            return agent(**call)
+        world._agent = run_agent
+
+    @pytest.mark.parametrize(("times", "stops"), [(2, False), (3, True)])
+    def test_a_lost_connection_is_tried_again_in_the_same_session_and_not_forever(self, world, tmp_path, times, stops):
+        self.break_down(world, "builder", Passing("network fetch failed"), times)
+        engine = make_engine(world, tmp_path, retries=self.RULES)
+        job = run(engine, 101)
+        assert (job["error"], job["stage"]) == ("network fetch failed", "build") if stops else job["stage"] == "deploy"
+        assert len({call[1] for call in names(world, "broke")}) == 1 and len(names(world, "broke")) == times
+
+    def test_a_held_job_waits_without_a_slot_and_can_go_on_now(self, world, tmp_path):
+        self.break_down(world, "intake", Passing("network fetch failed"), 1)
+        engine = make_engine(world, tmp_path, retries={"times": 1, "wait_seconds": [600]})
+        job_id = engine.run_issue(101, "ask")
+        engine._start_ready_jobs()
+        while engine.live(job_id):
+            time.sleep(0.01)
+        shown = engine.snapshot()["jobs"][0]
+        assert shown["held"] == "later" and shown["hold"]["why"] == "network fetch failed" and not shown["error"]
+        engine._start_ready_jobs()
+        assert not engine.live(job_id) and engine._events(engine.store.get(job_id)) == {}
+        engine.retry(job_id)
+        assert settle(engine, job_id)["stage"] == "deploy"
+
+    def test_anything_else_stops_the_job_at_once(self, world, tmp_path):
+        self.break_down(world, "builder", FactoryError("The model isn't there."), 1)
+        assert run(make_engine(world, tmp_path, retries=self.RULES), 101)["error"] == "The model isn't there."
+
+    @pytest.mark.parametrize(("command", "said", "passing"), [
+        (("pr", "view"), "error connecting to api.github.com", True),
+        (("pr", "view"), "HTTP 401: Bad credentials", False),
+        (("pr", "merge"), "error connecting to api.github.com", False), (("issue", "create"), "HTTP 502", False)])
+    def test_only_reading_from_github_is_tried_again(self, tmp_path, command, said, passing):
+        class Broken:
+            def run(self, *_, **__):
+                return Result(1, "", said)
+        github = GitHub(Broken(), complete({}, repo="a/b"), tmp_path)
+        with pytest.raises(FactoryError) as caught:
+            github._gh(*command)
+        assert isinstance(caught.value, Passing) == passing
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")

@@ -21,7 +21,7 @@ import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 
-from .core import WRITERS, FactoryError, Stopped, agent_cap, matches
+from .core import WRITERS, FactoryError, Passing, Stopped, agent_cap, matches
 from .evidence import test_file
 from .project import fill, placeholders
 
@@ -46,6 +46,21 @@ class Result:
     code: int
     out: str
     err: str = ""
+
+
+# What tools say when a connection or a service fails for a while. Nothing else is tried again.
+PASSING = re.compile("|".join((
+    r"network fetch failed", r"error sending request for url",  # Copilot CLI, before and during a session
+    r"\bECONNRESET\b", r"\bETIMEDOUT\b", r"\bEAI_AGAIN\b", r"socket hang up",  # Node.js, so Copilot CLI and npm
+    r"error connecting to \S+", r"dial tcp \S+", r"TLS handshake timeout",  # GitHub CLI
+    r"HTTP 50[234]\b", r"API rate limit exceeded", r"secondary rate limit",  # GitHub's API, through GitHub CLI
+    r"Could not resolve host", r"Failed to connect to \S+", r"requested URL returned error: 50[234]")), re.I)  # git
+READS = (("issue", "view"), ("issue", "list"), ("pr", "view"), ("pr", "list"), ("pr", "checks"), ("run", "view"))
+
+
+def failure(text: str, output: str) -> FactoryError:
+    """The error for a failed program: a passing one when its output says so."""
+    return (Passing if PASSING.search(output) else FactoryError)(text)
 
 
 class TookTooLong(FactoryError):
@@ -264,7 +279,9 @@ class Git:
     def __call__(self, *args, cwd=None, check=True, timeout=600) -> str:
         result = self._run(args, cwd, timeout)
         if check and result.code != 0:
-            raise FactoryError(f"git {' '.join(args[:3])} failed: {(result.err or result.out).strip()[-600:]}")
+            said = (result.err or result.out).strip()[-600:]
+            # A push can have arrived. Fetching twice does no harm.
+            raise failure(f"git {' '.join(args[:3])} failed: {said}", said if args[0] == "fetch" else "")
         return result.out.strip()
 
     def _run(self, args, cwd=None, timeout=600) -> Result:
@@ -529,7 +546,9 @@ class GitHub:
                 args += ["--body-file", str(path)]
             result = self.processes.run(["gh", *args], self.root, timeout=180, merge=False)
         if check and result.code != 0:
-            raise FactoryError(f"gh {' '.join(args[:2])} failed: {(result.err or result.out).strip()[-600:]}")
+            said = (result.err or result.out).strip()[-600:]
+            # Creating or merging something twice could do harm, so only what reads is tried again.
+            raise failure(f"gh {' '.join(args[:2])} failed: {said}", said if tuple(args[:2]) in READS else "")
         return result
 
     def _json(self, *args):
@@ -845,7 +864,7 @@ class Agents:
                     spent = spent if known is None else known
                 if result.code != 0:
                     detail = (result.err or result.out).strip()[-600:]
-                    raise FactoryError(f"The {role} agent failed (exit {result.code}): {detail}")
+                    raise failure(f"The {role} agent failed (exit {result.code}): {detail}", detail)
                 if REPORT.search(result.out) or ask == self.REMINDER:
                     return AgentRun(extract_report(result.out, role), spent, session)
             except FactoryError as error:

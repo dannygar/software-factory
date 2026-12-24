@@ -97,6 +97,8 @@ TOUR = {
     "evidence": {"require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"]},
     "acceptance_tests": {**DEMO["acceptance_tests"], "paths": ["*/tests/*"], "passed": "passed",
                          "run": ["npm", "test", "--", "{test}"]},
+    "recovery": {"on": True, "max_replans": 2},
+    "retries": {"times": 2, "wait_seconds": [5, 15]},
     "limits": {"job_credits": 220, "day_credits": 6000, "job_minutes": 480},
     "second_opinion": {"risks": ["medium", "high"]},
     "preview": {**DEMO["preview"], "run": ["demo"]},
@@ -203,6 +205,7 @@ class DemoWorld:
         self.answers = False  # whether the builder answers comments by itself
         self.spent: dict[str, float] = {}
         self.sizes: dict[int, int] = {}  # how many lines a job changes
+        self.causes: list[str] = []  # what the diagnoser finds next. Without any, a mistake in the code
         self.contents: dict[str, str] = {}  # what someone changed in an acceptance test, by its file
         self.passes = lambda name, without: not without  # whether an acceptance test passes, also without the change
 
@@ -502,6 +505,11 @@ class DemoWorld:
         if role == "challenger":
             return ("VERDICT: PASS\n\n## Summary\n- The request makes sense. One thing is easy to get wrong.\n\n"
                     "## Open points\n1. What happens to orders that are on their way to the old address?")
+        if role == "diagnoser":
+            cause = self.causes.pop(0) if self.causes else "defect"
+            return (f"CAUSE: {cause}\n\n## Summary\n- The keys are handled for the whole page, not for the gallery.\n\n"
+                    "## Evidence\n- spec.md: names the gallery only.\n\n## Advice\nListen on the gallery.\n\n"
+                    "## Question\nShould the keys also work outside the gallery?")
         if role == "refiner":
             return "VERDICT: PASS\n\n## Summary\n- Nothing can go without losing something."
         if role == "critic":

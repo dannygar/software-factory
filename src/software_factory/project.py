@@ -34,6 +34,7 @@ DEFAULTS = {
         "spec": "claude-opus-5.6",
         "critic": "claude-opus-5.6",
         "tester": "claude-sonnet-5.6",
+        "diagnoser": "claude-opus-5.6",
         "builder": "claude-opus-5.6",
         "reviewer-code": {"low": "claude-haiku-5.5", "medium": "claude-sonnet-5.6", "high": "claude-opus-5.6"},
         "reviewer-ux": "claude-sonnet-5.6",
@@ -58,6 +59,8 @@ DEFAULTS = {
     "evidence": {"require": [], "critical": []},
     "acceptance_tests": {"paths": [], "run": "", "passed": "", "config": [], "cwd": ".", "python": ".venv",
                          "timeout_minutes": 30},
+    "recovery": {"on": False, "max_replans": 2},
+    "retries": {"times": 0, "wait_seconds": [60, 300]},
     "limits": {"job_credits": 0, "day_credits": 0, "job_minutes": 0},
     "notify": {"command": [], "on": ["question", "decision", "stopped", "quiet", "limit", "deploy", "deploy-failed"]},
     "blocked_commands": ["git push", "gh", "az", "azd", "aws", "gcloud", "kubectl", "terraform", "docker"],
@@ -76,7 +79,8 @@ DEFAULTS = {
 # Sections whose keys are fixed, so an unknown one is a typo worth stopping for.
 FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox",
          "second_opinion", "preview", "copilot_review", "decisions", "execution",
-         "evidence", "acceptance_tests")
+         "evidence", "acceptance_tests",
+         "recovery", "retries")
 EVENTS = (*DEFAULTS["notify"]["on"], "finished")
 
 # What GitHub says a review costs on average, in credits. The real cost can't be read.
@@ -273,6 +277,13 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
                  "acceptance_tests.passed must match what your test tool prints when a test ran and passed.")
         except re.error as error:
             raise FactoryError(f"factory/config.json: acceptance_tests.passed: {error}.") from None
+    recovery, retries = config["recovery"], config["retries"]
+    need(type(recovery["on"]) is bool, "recovery.on must be true or false.")
+    for where, value in (("recovery.max_replans", recovery["max_replans"]), ("retries.times", retries["times"])):
+        need(type(value) is int and 0 <= value <= 10, f"{where} must be a whole number from 0 to 10.")
+    waits = retries["wait_seconds"]
+    need(isinstance(waits, list) and waits and all(type(wait) is int and 1 <= wait <= 3600 for wait in waits),
+         "retries.wait_seconds must be a list of whole numbers from 1 to 3600.")
     depth = config["execution"]
     known = ("off", "auto", *PROFILES)
     need(depth["profile"] in known, f"execution.profile must be {', '.join(known)}.")

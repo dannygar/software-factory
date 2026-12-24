@@ -203,6 +203,14 @@ The dashboard shows one line for each job. Choose a job to open its details:
 Intake and Spec run once, so later rounds start at Build. Rarer paths, such as a blocked builder or your follow-up,
 appear only when a round takes them.
 
+### When a round fails
+
+The first failure goes back to the builder. From the second one, new projects ask why before they try again. A mistake in the
+code goes to the builder, a plan that can't work gets a new plan, missing facts get looked up, and an unclear request becomes a
+question for you. Work that still fits stays. The same failure three times in a row comes to you.
+
+When only a connection was lost, the job waits a moment and tries again by itself.
+
 ### Help a job that is stuck
 
 An agent keeps its session when it fails, times out or is stopped, so it can go on where it was.
@@ -442,6 +450,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `project.py`, `setup.py` | Settings, and `factory init` |
 | `core.py` | Job states, model choices, merge rules |
 | `profiles.py` | How deep each job is worked on |
+| `recovery.py` | Why a round failed, and where the job goes from there |
 | `evidence.py` | What proves each acceptance criterion, and how far a document is |
 | `engine.py` | Moves jobs along the line |
 | `phases.py` | Sorts a job's reports, files and agent runs into its five phases |
