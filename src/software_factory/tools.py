@@ -197,9 +197,16 @@ def program(args: list[str], cwd: Path, env: dict[str, str] | None) -> list[str]
     return [found, *args[1:]]
 
 
+def home_of(worktree: Path) -> Path:
+    """The Copilot home folder of a sandboxed builder. It holds its sessions, so it lasts as long as the job."""
+    return Path(worktree).parent / "_copilot" / Path(worktree).name
+
+
 class Git:
     def __init__(self, processes: Processes, base: str, repo: Path):
         self.processes, self.repo, self.base = processes, Path(repo), base
+        self._common: Path | None = None
+        self._own_settings = False
 
     def __call__(self, *args, cwd=None, check=True, timeout=600) -> str:
         result = self._run(args, cwd, timeout)
@@ -208,9 +215,40 @@ class Git:
         return result.out.strip()
 
     def _run(self, args, cwd=None, timeout=600) -> Result:
+        if cwd and Path(cwd).is_dir() and Path(cwd).resolve() != self.repo.resolve():
+            self._check_link(Path(cwd))
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"}
         return self.processes.run(
             ["git", "-c", "core.longpaths=true", *args], cwd or self.repo, env=env, timeout=timeout, merge=False)
+
+    def _check_link(self, worktree: Path) -> None:
+        """Refuse a checkout that points at another repository.
+
+        A builder writes in its checkout, and git runs programs that a repository's settings name. A changed link would
+        make our git, which no sandbox holds, run what a builder chose.
+        """
+        if not self._common:
+            self._common = Path(self("rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+            self._own_settings = self("config", "--bool", "extensions.worktreeConfig", check=False) == "true"
+        link = worktree / ".git"
+        try:
+            data = (worktree / link.read_text(encoding="utf-8").strip().removeprefix("gitdir:").strip()).resolve()
+            ours = (not link.is_symlink() and data.parent == self._common / "worktrees"
+                    and (data / (data / "commondir").read_text(encoding="utf-8").strip()).resolve() == self._common
+                    and (data / (data / "gitdir").read_text(encoding="utf-8").strip()).resolve() == link.resolve())
+        except OSError:
+            ours = False
+        if not ours:
+            raise FactoryError(f"{worktree} isn't a checkout of this repository any more: its .git file is missing or "
+                               "was changed. Look at it before you delete it.")
+        if self._own_settings and (data / "config.worktree").is_file():
+            # Copilot's sandbox lets a builder write this one. Sparse checkouts need it, but only for these.
+            names = self("config", "--file", str(data / "config.worktree"), "--name-only", "--list", check=False)
+            other = set(names.lower().split()) - {"core.sparsecheckout", "core.sparsecheckoutcone", "index.sparse",
+                                                  "core.bare"}
+            if other:
+                raise FactoryError(f"Something set {', '.join(sorted(other))} in {data / 'config.worktree'}, which git "
+                                   "would follow. Look at it before you go on.")
 
     @property
     def upstream(self) -> str:
@@ -297,6 +335,7 @@ class Git:
         self("worktree", "remove", "--force", job["worktree"], check=False)
         self("worktree", "prune", check=False)
         self("branch", "-D", job["branch"], check=False)
+        shutil.rmtree(home_of(job["worktree"]), ignore_errors=True)
 
     def delete_remote_branch(self, job: dict) -> None:
         self("push", "origin", "--delete", job["branch"], check=False)
@@ -516,8 +555,8 @@ class Agents:
                 "again in one message: a line that is exactly <<<REPORT, the report, then a line that is exactly "
                 "REPORT>>>.")
 
-    def __init__(self, processes: Processes, config: dict):
-        self.processes, self.config = processes, config
+    def __init__(self, processes: Processes, config: dict, sandbox=None):
+        self.processes, self.config, self.sandbox = processes, config, sandbox
         self._models: list[dict] = []
         self._models_read = 0.0
         self._models_lock = threading.Lock()
@@ -546,6 +585,11 @@ class Agents:
         if judge:
             # Otherwise Copilot follows instruction files in the checkout, which the branch may have rewritten.
             args.append("--no-custom-instructions")
+        env = self.sealed_env()
+        if self.sandbox and role == "builder":
+            # Copilot never runs a command outside the sandbox after this, not even when it can't start one.
+            args.append("--sandbox")
+            env.update(self.sandbox.prepare(Path(cwd), Path(extra_dir)))
         minutes, spent = self.config["agent_timeout_minutes"], None
         # The work is done by the time a report turns out to be missing, so ask for it before giving up.
         for ask in (f"Read the file {prompt_file} in full and do exactly what it says.", self.REMINDER):
@@ -553,7 +597,7 @@ class Agents:
             try:
                 try:
                     result = self.processes.run(
-                        [*args, "-p", ask], cwd, job_id=job_id, env=self.sealed_env(), log=log, merge=False,
+                        [*args, "-p", ask], cwd, job_id=job_id, env=env, log=log, merge=False,
                         timeout=60 * minutes.get(role, minutes["default"]))
                 finally:
                     known = read_credits(usage)
@@ -567,16 +611,17 @@ class Agents:
                 error.credits = spent
                 raise
 
-    @staticmethod
-    def home() -> Path:
-        """Where Copilot keeps its sessions."""
+    def home(self, role: str, worktree: Path) -> Path:
+        """Where Copilot keeps an agent's sessions."""
+        if self.sandbox and role == "builder":
+            return home_of(worktree)
         return Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
 
-    def last_sign(self, session: str, log: Path) -> float | None:
+    def last_sign(self, session: str, log: Path, role: str, worktree: Path) -> float | None:
         """When a running agent last wrote something. None when nobody can tell."""
         try:
             # The log stays empty until Copilot replies, but it keeps notes of every step here.
-            times = [path.stat().st_mtime for path in (self.home() / "session-state" / session).iterdir()]
+            times = [path.stat().st_mtime for path in (self.home(role, worktree) / "session-state" / session).iterdir()]
             return max([*times, log.stat().st_mtime])
         except OSError:
             return None

@@ -331,7 +331,9 @@ class DemoWorld:
         self.spent[session] = self.spent.get(session, 0) + credits
         return AgentRun(extract_report(log.read_text(encoding="utf-8"), role), self.spent[session], session)
 
-    def last_sign(self, session, log):
+    sandbox = None
+
+    def last_sign(self, session, log, role, worktree):
         return log.stat().st_mtime if log.is_file() else None
 
     def _story(self, role, number, turn, comments):

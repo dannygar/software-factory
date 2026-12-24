@@ -409,7 +409,8 @@ class Engine:
             "line:\n\n<<<REPORT\n(the report, starting with the header lines this role requires)\nREPORT>>>\n"))
         entry = {"role": role, "model": model, "round": job["round"], "session": session, "step": len(job["history"]),
                  "log": f"{stem}.log", "started": now(), "ended": None, "outcome": None, "error": "", "verdict": "",
-                 "credits": 0.0, "cost_unknown": False, "seconds": 0}
+                 "credits": 0.0, "cost_unknown": False, "seconds": 0,
+                 "sandbox": bool(self.agents.sandbox) and role == "builder"}
         used = sum(run["credits"] for run in job["agents"] if run.get("session") == session)
         started = time.monotonic()
 
@@ -507,6 +508,8 @@ class Engine:
         """The session an agent goes on with: its own from this stop, and for the builder from the rounds before too."""
         runs = [run for run in (job["agents"] if role == "builder" else self._visit(job)) if run["role"] == role]
         session = runs[-1].get("session") if runs else job["builder_session"] if role == "builder" else None
+        if role == "builder" and runs and runs[-1].get("sandbox", False) != bool(self.agents.sandbox):
+            return None  # a sandboxed builder has a Copilot home of its own, and sessions don't move
         last = [run for run in runs if run.get("session") == session][-2:]
         # A session that fails twice in a row, right away, is what's broken. The next one starts fresh.
         broken = len(last) == 2 and all(run.get("outcome") == "failed" and run["seconds"] < 60 for run in last)
@@ -1535,7 +1538,8 @@ class Engine:
         for run in job["agents"]:
             if run.get("outcome", "ok") is not None or not self.live(job["id"]):
                 continue
-            sign = self.agents.last_sign(run["session"], self.store.folder(job["id"]) / "logs" / run["log"])
+            sign = self.agents.last_sign(run["session"], self.store.folder(job["id"]) / "logs" / run["log"],
+                                         run["role"], Path(job["worktree"]))
             if sign is None:
                 continue
             since = max(datetime.fromtimestamp(sign, timezone.utc), datetime.fromisoformat(run["started"]))

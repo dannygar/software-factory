@@ -316,9 +316,14 @@ word in the dashboard.
 
 ## Safety and cost
 
-- **It's a guardrail, not a sandbox.** Agents can't push, merge or deploy: those commands are blocked, and GitHub, cloud
-  and git sign-ins are hidden from them. But the builder runs commands as you and can read your files, and checks run
-  code that agents wrote. Use it where you'd run a colleague's branch.
+- **Agents can't push, merge or deploy.** Those commands are blocked, and GitHub, cloud and git sign-ins are hidden from
+  them.
+- **The builder works in a sandbox** in new projects. Your operating system keeps its commands from writing outside the
+  job's checkout, and from reading your other folders. Older projects turn it on with `"sandbox": { "builder": true }`.
+  `factory doctor --sandbox` proves that it holds on your computer.
+- **The sandbox doesn't cover everything.** The network stays open. Your checks run outside it, and they run code that
+  agents wrote. The builder can read your main checkout, except for `.env` files and what you deny. So use the factory
+  where you'd run a colleague's branch.
 - **Labels are the front door.** Only issues labeled `factory` run, and only people with triage access can add labels.
   Agents get issue text as quoted data, not as instructions.
 - **A branch can't rewrite its own rules.** Checks and settings come from your checkout, and reviewers follow the main
@@ -347,6 +352,7 @@ word in the dashboard.
 | `hve.rpi is on, but HVE Core's RPI skills aren't in` | Install HVE Core, or set `hve.rpi` to `false` |
 | `hve.rpi is on, but HVE Core` … `lacks`, or `keeps its RPI skills where this factory doesn't look` | Update HVE Core and the factory, or set `hve.rpi` to `false` |
 | `isn't on origin/main` from `factory add --spec` | Merge the file to your main branch first |
+| `The sandbox doesn't hold here` | See The sandbox in `factory guide`, or set `sandbox.builder` to `false` |
 | A job stopped | Open it in the dashboard. It says why. Choose **Try again**, or first [tell it what to do](#help-a-job-that-is-stuck) |
 
 ## Work on the factory itself
@@ -370,6 +376,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `tools.py` | git, GitHub, Copilot and the checks |
 | `specs.py` | Cuts a `tasks.md`, BRD or PRD into parts |
 | `hve.py` | Finds HVE Core's RPI skills and hands them to the agents |
+| `sandbox.py` | What the builder's commands may reach, and the proof that it holds |
 | `deploy.py` | Deployment |
 | `server.py`, `dashboard.html` | The dashboard |
 | `briefs/` | What each agent is told |

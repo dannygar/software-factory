@@ -12,7 +12,7 @@ import threading
 import webbrowser
 from pathlib import Path
 
-from . import __version__, client, hve
+from . import __version__, client, hve, sandbox
 from .core import FINISHED, FactoryError, InstanceLock, Models, Store, matches
 from .demo import DEMO, DemoWorld, demo_skills
 from .deploy import Deployer
@@ -29,6 +29,7 @@ HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
 
   factory init              set up the project in this folder
   factory doctor            check this machine and the settings
+  factory doctor --sandbox  prove that the builder's sandbox holds here
   factory check             run setup and every check on a fresh checkout
   factory serve             open the dashboard (starts nothing by itself)
   factory serve --demo      try it with pretend work, in any folder
@@ -48,7 +49,8 @@ def project() -> Project:
 
 def build(found: Project) -> Engine:
     config, processes = found.config, Processes()
-    git, agents = Git(processes, config["base_branch"], found.root), Agents(processes, config)
+    walls = sandbox.Sandbox(config, found.root, found.main) if config["sandbox"]["builder"] else None
+    git, agents = Git(processes, config["base_branch"], found.root), Agents(processes, config, walls)
     return Engine(
         config, Store(found.state), briefs=load_briefs(found.folder), processes=processes, git=git,
         github=GitHub(processes, config, found.root), agents=agents,
@@ -198,7 +200,8 @@ def init(_args) -> int:
     print("\n".join(init_project(find_root(Path.cwd()))))
     print("\nNext:\n  1. Describe the project in factory/project.md. Every agent reads it.\n"
           "  2. Review checks and human_required in factory/config.json. `factory guide` explains every setting.\n"
-          "  3. Run `factory doctor`, then `factory check`.\n"
+          "  3. Run `factory doctor`, then `factory check`. The builder works in a sandbox, and not\n"
+          "     every machine can run one, so run `factory doctor --sandbox` too.\n"
           "  4. Commit the new files. In Copilot chat, type /factory and what you want built.")
     return 0
 
@@ -240,7 +243,37 @@ def check(_args) -> int:
     return 1 if dirty or not all(result["ok"] for result in results) else 0
 
 
-def doctor(_args) -> int:
+def doctor_sandbox() -> int:
+    found = project()
+    config, processes = found.config, Processes()
+    git = Git(processes, config["base_branch"], found.root)
+    agents = Agents(processes, config, sandbox.Sandbox(config, found.root, found.main))
+    print("A small agent now tries what a builder may and may not do here. That takes about a minute and less than two "
+          "credits.", flush=True)
+    failed = 0
+    for name, trouble in sandbox.probe(config, found.root, found.main, found.worktrees, agents, git):
+        print(f"{'FAIL' if trouble else 'ok  '}  {name}{f': {trouble}' if trouble else ''}")
+        failed += bool(trouble)
+    if failed:
+        print("\nThe sandbox doesn't hold here, or a builder couldn't work in it. `factory guide` says what it needs. "
+              "To go without it, set sandbox.builder to false.")
+        return 1
+    sandbox.remember(found.state, _copilot_version())
+    print("\nThe sandbox works here. It doesn't cover the network, and your checks run outside it."
+          + ("" if config["sandbox"]["builder"] else " Turn it on with \"sandbox\": { \"builder\": true }."))
+    return 0
+
+
+def _copilot_version() -> str:
+    said = subprocess.run([*copilot_command(), "--version"], capture_output=True, text=True, timeout=60,
+                          stdin=subprocess.DEVNULL)
+    return (said.stdout.strip().splitlines() or ["unknown"])[0]
+
+
+def doctor(args) -> int:
+    if args.sandbox:
+        return doctor_sandbox()
+
     def version(*command):
         done = subprocess.run([shutil.which(command[0]) or command[0], *command[1:]], capture_output=True, text=True,
                               timeout=60, stdin=subprocess.DEVNULL)
@@ -336,6 +369,14 @@ def doctor(_args) -> int:
         print("note  HVE Core is installed. Set hve.rpi to true to plan, build and review with its RPI skills.")
     if not config["checks"]:
         print("todo  There are no checks. Add your lint and test commands.")
+    tested = sandbox.remembered(found.state)
+    if not config["sandbox"]["builder"]:
+        print("note  The builder's commands run without a sandbox. `factory doctor --sandbox` checks whether this "
+              "machine can run one.")
+    elif not tested:
+        print("todo  The sandbox is on, but was never tested on this machine. Run `factory doctor --sandbox`.")
+    elif tested["copilot"] != _copilot_version():
+        print(f"note  The sandbox was tested with {tested['copilot']}. Run `factory doctor --sandbox` again.")
     open_ended = [key.split("_")[0] for key, value in config["limits"].items() if not value]
     if open_ended:
         print(f"todo  There is no credit limit for a {' or a '.join(open_ended)}. New projects start with \"limits\": "
@@ -381,7 +422,10 @@ def main() -> int:
     teller.add_argument("--text-file", type=Path, required=True, help="UTF-8 file with your instructions")
     teller.add_argument("--now", action="store_true", help="interrupt a running agent instead of waiting for its turn")
     teller.set_defaults(run=tell)
-    for name, run, text in (("init", init, "set up this project"), ("doctor", doctor, "check this machine"),
+    checker = commands.add_parser("doctor", help="check this machine")
+    checker.add_argument("--sandbox", action="store_true", help="try the builder's sandbox with a real, small agent")
+    checker.set_defaults(run=doctor)
+    for name, run, text in (("init", init, "set up this project"),
                             ("check", check, "run every check on a fresh checkout"),
                             ("status", status, "list the jobs"),
                             ("stop", stop, "stop a background factory"), ("guide", guide, "print the setup guide")):
