@@ -12,7 +12,7 @@ import threading
 import webbrowser
 from pathlib import Path
 
-from . import __version__, client, hve, sandbox, stats
+from . import __version__, client, evidence, hve, sandbox, specs, stats
 from .core import FINISHED, SECOND_OPINION, FactoryError, InstanceLock, Models, Store, matches
 from .demo import DEMO, TOUR, DemoWorld, demo_skills, tour
 from .deploy import Deployer
@@ -39,6 +39,7 @@ HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
   factory open              open the dashboard in a browser that can approve
   factory status            list the jobs
   factory stats             what jobs cost, where they fail, and what each reviewer finds
+  factory trace FILE        how far each requirement of a document is, and what proves it
   factory tell JOB --text-file FILE
                             tell a stopped job what to do, and try again
   factory stop              stop a factory that runs in the background
@@ -225,6 +226,23 @@ def show_stats(args) -> int:
         raise FactoryError("--days needs a whole number, 1 or more.")
     found = stats.collect(Store(project().state), args.days)
     print(json.dumps(found, indent=2) if args.json else stats.report(found))
+    return 0
+
+
+def trace(args) -> int:
+    found = project()
+    store = Store(found.state)
+    job = next((job for job in store.jobs() if job["id"] == args.what), None)
+    if job and not job["spec"]:
+        raise FactoryError(f"{args.what} didn't come from a document. The dashboard shows what proves it.")
+    path = job["spec"] if job else args.what
+    if not job:
+        full = (Path.cwd() / path).resolve()
+        if full.is_relative_to(found.root.resolve()):
+            path = full.relative_to(found.root.resolve()).as_posix()
+    path = specs.clean_path(path)
+    result = evidence.trace(store, path, Git(Processes(), found.config["base_branch"], found.root).base_file(path))
+    print(json.dumps(result, indent=2) if args.json else evidence.report(result))
     return 0
 
 
@@ -466,6 +484,10 @@ def main() -> int:
     counter.add_argument("--days", type=int, help="only jobs that began in the last so many days")
     counter.add_argument("--json", action="store_true", help="the numbers as JSON")
     counter.set_defaults(run=show_stats)
+    tracer = commands.add_parser("trace", help="how far each requirement of a document is, and what proves it")
+    tracer.add_argument("what", metavar="FILE", help="a document in this repository, or a job that came from one")
+    tracer.add_argument("--json", action="store_true", help="the same as JSON")
+    tracer.set_defaults(run=trace)
     teller = commands.add_parser("tell", help="tell a job's agent what to do")
     teller.add_argument("job", help="the job's name, as `factory status` shows it")
     teller.add_argument("--text-file", type=Path, required=True, help="UTF-8 file with your instructions")

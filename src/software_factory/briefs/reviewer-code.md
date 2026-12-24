@@ -22,6 +22,10 @@ VERDICT: PASS | CHANGES
 ## Summary
 Two to four short bullets.
 
+## Acceptance criteria
+Each criterion from the spec, one line each: `- AC-01: accepted` or `- AC-01: rejected: <why>`. Accept one only when you
+saw the code that makes it true. A rejected one belongs under Blocking too.
+
 ## Blocking
 Numbered: file and line, what goes wrong, and what would fix it (CHANGES only).
 

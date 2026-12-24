@@ -36,6 +36,7 @@ TRANSITIONS = {
 }
 
 RISKS = ("low", "medium", "high")
+PROOF = ("built", "tested", "reviewed")  # what a criterion can need before a merge
 PROFILES = ("express", "standard", "thorough", "critical")  # how deep a job is worked on, least first
 
 # Fields that came later, so jobs saved before them still load.

@@ -142,12 +142,12 @@ details.finished>summary{cursor:pointer;font-size:1.125rem;font-weight:650;paddi
 dialog{border:0;color:var(--text);background:var(--surface);padding:0}
 dialog::backdrop{background:rgb(0 0 0/.55)}
 #sheet{margin:0 0 0 auto;width:min(56rem,100vw);max-width:none;height:100dvh;max-height:none;overflow:auto}
-#compose,#models,#stats{width:min(38rem,calc(100vw - 2rem));border-radius:.7rem;padding:1.5rem}
-#stats{width:min(56rem,calc(100vw - 2rem))}#stats>label{margin:1rem 0;max-width:18rem}#stats h3{margin:1.5rem 0 .4rem;font-size:1rem}#stats .row{margin-top:1.25rem}
-#stats .wide{overflow-x:auto}#stats td,#stats th{white-space:nowrap}#stats td:first-child{white-space:normal;min-width:9rem}
+#compose,#models,#stats,#trace{width:min(38rem,calc(100vw - 2rem));border-radius:.7rem;padding:1.5rem}
+#stats,#trace{width:min(56rem,calc(100vw - 2rem))}#trace h3{margin:1.25rem 0 .4rem;font-size:1rem}#trace .row{margin-top:1.25rem}.wide ul{margin:0;padding-left:1.1rem}#stats>label{margin:1rem 0;max-width:18rem}#stats h3{margin:1.5rem 0 .4rem;font-size:1rem}#stats .row{margin-top:1.25rem}
+.wide{overflow-x:auto}.proof td{vertical-align:top;overflow-wrap:anywhere;min-width:7rem}.gaps>div{margin:.75rem 0}.gaps .row{align-items:end;margin-top:.4rem}.gaps label{flex:1 1 18rem;margin:0}#stats td,#stats th{white-space:nowrap}#stats td:first-child{white-space:normal;min-width:9rem}
 .facts{display:grid;gap:.6rem;margin:0}.facts dt{color:var(--soft);font-size:.875rem}.facts dd{margin:0;font-weight:600}
 .sheet-head{position:sticky;top:0;z-index:1;background:var(--surface);display:flex;gap:1rem;align-items:start;padding:1.25rem 1.5rem .9rem;border-bottom:1px solid var(--line)}
-.sheet-head div{flex:1} .sheet-head h2,#compose h2,#models h2,#stats h2{font-size:1.3125rem;line-height:1.3}
+.sheet-head div{flex:1} .sheet-head h2,#compose h2,#models h2,#stats h2,#trace h2{font-size:1.3125rem;line-height:1.3}
 .sheet-body{padding:1.25rem 1.5rem 3rem;display:grid;gap:1.75rem}
 .panel{background:var(--raised);border-radius:.6rem;padding:1.1rem 1.25rem;display:grid;gap:.9rem}
 .panel h3{font-size:1.0625rem}
@@ -255,6 +255,12 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
   <label>Jobs that began<select id="stats-days"><option value="">at any time</option><option value="7">in the last 7 days</option><option value="30">in the last 30 days</option></select></label>
   <div id="stats-body" aria-live="polite"></div>
   <div class="row"><button class="button" type="button" id="stats-close">Close</button></div>
+</dialog>
+
+<dialog id="trace" aria-labelledby="trace-title">
+  <h2 id="trace-title">Progress of a document</h2>
+  <div id="trace-body" aria-live="polite"></div>
+  <div class="row"><button class="button" type="button" id="trace-close">Close</button></div>
 </dialog>
 
 <dialog id="locked" aria-labelledby="locked-title">
@@ -769,8 +775,10 @@ function actions(job) {
     h('div', {class:'row'}, button('Accept and build', () => act('accept-breakdown', id, 'Accepted. Building the first part.'), 'primary')),
     h('label', {}, 'Or say what should change', text),
     h('div', {class:'row'}, button('Ask for another breakdown', () => send('feedback', {...id, text:text.value}, 'Sent back.')), drop));
+  const gaps = (job.proof || []).filter(item => item.lacks.length);
   if (job.stage === 'needs-human') return h('div', {class:'panel'}, h('h3', {}, 'It needs your decision'), h('div', {class:'why'}, markdown(job.waiting || '')),
-    job.pr && h('div', {class:'row'}, button('Approve and merge', () => act('approve', {...id, head:job.head}, 'Approved. Testing once more, then merging.'), 'primary'), link(job.pr_url + '/files', 'Read the changes on GitHub')),
+    job.pr && gaps.length ? gapPanel(job, gaps) : null,
+    job.pr && h('div', {class:'row'}, gaps.length ? null : button('Approve and merge', () => act('approve', {...id, head:job.head}, 'Approved. Testing once more, then merging.'), 'primary'), link(job.pr_url + '/files', 'Read the changes on GitHub')),
     h('label', {}, 'Or say what should change', text),
     job.open_comments ? h('div', {class:'row'}, h('span', {}, `${job.open_comments === 1 ? '1 comment is' : `${job.open_comments} comments are`} open on the pull request.`), button('Address the comments', () => act('address-comments', id, 'Sent to the builder.'))) : null,
     h('div', {class:'row'}, button('Send back to the builder', () => send('feedback', {...id, text:text.value}, 'Sent back.')), drop));
@@ -780,6 +788,27 @@ function actions(job) {
     data.environments.length ? h('label', {}, 'After the merge', select) : null,
     job.deeper.length ? h('label', {}, 'How thoroughly', h('select', {onchange:event => event.target.value && act('set-profile', {...id, profile:event.target.value}, 'It goes deeper at the next plan, or once this build is done.')}, h('option', {value:''}, depthText(job)), job.deeper.map(name => h('option', {value:name}, DEPTHS[name])))) : null,
     h('div', {class:'row'}, job.waits ? [job.waits.blocks && button('Build it anyway', () => act('build-anyway', id, 'Building it.')), drop].filter(Boolean) : job.held ? [button('Stop this job', () => act('stop', id, 'Stopped.'), 'danger'), drop] : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
+}
+
+const PROOF = {built:'built', tested:'tested', reviewed:'accepted by the code reviewer'};
+const LACKS = {built:'nothing in the change builds it', tested:'no test proves it', reviewed:'the code reviewer didn’t accept it'};
+const inWords = items => new Intl.ListFormat('en').format(items);
+const capital = text => text[0].toUpperCase() + text.slice(1);
+function gapPanel(job, gaps) {
+  return h('section', {class:'gaps', 'aria-label':'Criteria without proof'}, h('p', {}, 'You can approve once every criterion has its proof, or you let it go without. Your reason stays in the job’s record until its files change.'),
+    gaps.map(item => {
+      const id = `gap-${item.id}`, reason = h('input', {id, type:'text', maxlength:'1000'});
+      return h('div', {}, h('p', {}, h('b', {}, item.id), ` ${item.text} `, h('span', {class:'fail'}, `${capital(inWords(item.lacks.map(kind => LACKS[kind])))}.`)),
+        h('div', {class:'row'}, h('label', {}, `Why ${item.id} can merge without that`, reason), button(`Accept ${item.id} without it`, async () => { if (await act('accept-gap', {job_id:job.id, criterion:item.id, reason:reason.value}, 'Accepted.')) drafts.delete(`${job.id} ${id}`); })));
+    }));
+}
+// What proves each criterion. The names come from the builder, and a script has checked them.
+function proofTable(job) {
+  if (!job.proof || !job.round) return null;
+  const list = names => names.length ? h('ul', {}, names.map(name => h('li', {}, h('code', {}, name)))) : 'none';
+  return h('section', {}, h('h3', {}, 'What proves each criterion'), h('div', {class:'wide', tabindex:'0', role:'region', 'aria-label':'What proves each criterion'}, h('table', {class:'proof'}, h('thead', {}, h('tr', {}, ['Criterion','Files','Tests','Proof'].map(text => h('th', {scope:'col'}, text)))),
+    h('tbody', {}, job.proof.map(item => h('tr', {}, h('td', {}, h('b', {}, item.id), item.covers.length ? ` (${item.covers.join(', ')})` : '', ` ${item.text}`), h('td', {}, list(item.files)), h('td', {}, list(item.tests.map(test => test.name))),
+      h('td', {}, item.has.length ? `${capital(inWords(item.has.map(kind => PROOF[kind])))}. ` : 'Nothing yet. ', item.lacks.length && !job.live ? h('span', {class:'fail'}, `Still needed: ${inWords(item.lacks.map(kind => PROOF[kind]))}. `) : '', item.exception ? `You let it go: ${item.exception.reason}` : '')))))));
 }
 
 const JUDGES = /^(challenger|critic|refiner|approver|reviewer-.*)$/;
@@ -867,9 +896,9 @@ function fileReader(job, names, label, title, picked) {
 }
 // What someone typed and hasn't sent, by job and field. It outlives the field: a section that is closed has none.
 const drafts = new Map();
-$('sheet').addEventListener('input', event => { if (['reply','follow-up'].includes(event.target.id)) drafts.set(`${openJob} ${event.target.id}`, event.target.value); });
+$('sheet').addEventListener('input', event => { if (['reply','follow-up'].includes(event.target.id) || event.target.id.startsWith('gap-')) drafts.set(`${openJob} ${event.target.id}`, event.target.value); });
 function fillDrafts(job) {
-  for (const id of ['reply','follow-up']) if ($(id) && drafts.has(`${job.id} ${id}`)) $(id).value = drafts.get(`${job.id} ${id}`);
+  for (const id of ['reply','follow-up', ...(job.proof || []).map(item => `gap-${item.id}`)]) if ($(id) && drafts.has(`${job.id} ${id}`)) $(id).value = drafts.get(`${job.id} ${id}`);
 }
 // Which folds someone opened or closed, so drawing them again doesn't undo that.
 const folds = new Map();
@@ -965,7 +994,7 @@ function phaseView(job) {
     h('b', {}, phase.title), h('span', {}, phaseState(job, phase)))));
   const running = chosen.state === 'active' ? Object.entries(job.activity).map(([role, since]) => h('p', {}, `Running now: ${stageName(role)}, since ${new Date(since).toLocaleTimeString([], {timeStyle:'short'})}.`)) : [];
   const groups = chosen.groups.filter(group => group.reports.length || group.files.length || group.runs.length);
-  const extra = chosen.key === 'follow-up' ? [followUps(job), nextSteps(job)].filter(Boolean) : [];
+  const extra = chosen.key === 'follow-up' ? [followUps(job), nextSteps(job)].filter(Boolean) : chosen.key === 'review' ? [proofTable(job)].filter(Boolean) : [];
   const [latest, ...earlier] = groups;
   const kids = !groups.length || chosen.state === 'skipped' && !groups.some(group => group.reports.length)
     ? extra.length || running.length || chosen.note ? [] : [h('p', {class:'meta'}, chosen.state === 'skipped' ? 'This job ended without it.' : 'Nothing here yet.')]
@@ -978,7 +1007,7 @@ function drawSheet() {
   const job = data.jobs.find(found => found.id === openJob);
   if (!job) return;
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.at_limit, job.open_comments, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, job.profile, job.asked_profile, job.plan, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.at_limit, job.open_comments, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, job.profile, job.asked_profile, job.plan, job.proof, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
@@ -991,7 +1020,7 @@ function drawSheet() {
   const facts = [`${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${job.profile ? `Worked on as ${job.profile}: ${job.profile_why[0].toLowerCase()}${job.profile_why.slice(1)} ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
   const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:'live', running:'deploying', queued:'next', failed:'failed', unknown:'unknown'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})`));
   $('sheet').replaceChildren(
-    h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`)),
+    h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`), job.spec && button(`Progress of ${job.spec}`, () => openTrace(job.spec))),
       h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
     h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), results), Object.values(job.notices).map(text => h('p', {class:'warn'}, inline(text))), actions(job), phaseView(job), job.kind === 'breakdown' ? null : flow(job)));
   fillDrafts(job);
@@ -1120,6 +1149,23 @@ async function drawStats() {
 $('open-stats').addEventListener('click', () => { if (data) { $('stats').showModal(); drawStats(); } });
 $('stats-days').addEventListener('change', drawStats);
 $('stats-close').addEventListener('click', () => $('stats').close());
+
+// How far each requirement of a document is, over all its jobs.
+async function openTrace(spec) {
+  const body = $('trace-body');
+  $('trace-title').textContent = `Progress of ${spec}`;
+  body.replaceChildren(h('p', {class:'meta'}, 'Reading it…'));
+  $('trace').showModal();
+  let found;
+  try { found = await get('/api/trace?spec=' + encodeURIComponent(spec)); } catch (error) { body.replaceChildren(h('p', {class:'fail'}, error.message)); return; }
+  const STATES = {'no job':'No job yet', waiting:'Waiting', 'under way':'Under way', merged:'Merged', live:'Live'};
+  if (!found.requirements.length) { body.replaceChildren(h('p', {}, 'It has no numbered requirements such as FR-001, so there’s nothing to follow.')); return; }
+  const proof = job => job.criteria.map(item => `${item.id} ${item.exception ? 'accepted without proof' : item.has.length ? inWords(item.has) : 'not proven'}`).join('; ');
+  body.replaceChildren(h('p', {}, `${Object.entries(found.counts).filter(([, count]) => count).map(([state, count]) => `${count} ${STATES[state].toLowerCase()}`).join(', ')}.`),
+    statsTable('Requirements', [['Requirement'], ['State'], ['Jobs and proof']], found.requirements.map(row => [row.id + (row.in_document ? '' : ' (gone from the document)'), STATES[row.state],
+      row.jobs.length ? h('ul', {}, row.jobs.map(job => h('li', {}, link(job.url, `#${job.issue}`), job.pr ? [', ', link(job.pr_url, `PR #${job.pr}`)] : '', job.live.length ? `, live in ${inWords(job.live.map(envLabel))}` : '', job.criteria.length ? `: ${proof(job)}` : ''))) : ''])));
+}
+$('trace-close').addEventListener('click', () => $('trace').close());
 
 // Desktop notifications, while this page is open. What was shown is remembered, so a reload doesn't repeat it.
 const NEWS = {question:'It has a question', decision:'It needs your decision', stopped:'It stopped', quiet:'An agent went quiet', limit:'It reached a credit limit', deploy:'Ready to deploy', 'deploy-failed':'The deploy failed', finished:'Finished'};

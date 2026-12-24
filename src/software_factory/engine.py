@@ -17,9 +17,10 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import deploy as deploying
-from . import profiles, specs
+from . import evidence, profiles, specs
 from .core import (ACTIVE, FINISHED, LEAST_CREDITS, PROFILES, RISKS, TRANSITIONS, FactoryError, LimitReached, Models,
                    Stopped, Store, SECOND_OPINION, agent_cap, costs, human_reasons, now, ran_on, route)
+from .evidence import section
 from .phases import phases
 from .hve import Skill
 from .project import PACKAGE, REVIEW_CREDITS, deploy_choice
@@ -73,6 +74,7 @@ class Engine:
         self._files = threading.Lock()
         # Held from asking how many credits are left until an agent has them.
         self._credits = threading.Lock()
+        self._proof = threading.Lock()  # held while a job's evidence changes
         self.activity: dict[str, dict[str, str]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._wanted: set[str] = set()
@@ -821,7 +823,7 @@ class Engine:
             job = self._finished(job, research=True)
         # Before 0.2.9, only the critique was remembered.
         if not (job["steps"].get("spec") or job["steps"].get("critique")):
-            self.store.write(job["id"], "spec.md", self._work(job, "spec", task()).text)
+            self._write_plan(job, task())
             job = self._finished(job, spec=True)
         if "critique" in wanted and not job["steps"].get("critique"):
             read = ", ".join(name for name in ("issue.md", "intake.md", "challenge.md", "research.md")
@@ -836,15 +838,69 @@ class Engine:
             self._ask_on_issue(job, question, question)
             return
         if job["steps"].get("critique") == "REVISE":
-            self.store.write(job["id"], "spec.md", self._work(
-                job, "spec", f"{task()} spec.md is your plan and critique.md is what its critic found. Fix every "
-                "finding, or say under Risks why it doesn't hold, and report the whole plan again.").text)
+            self._write_plan(job, f"{task()} spec.md is your plan and critique.md is what its critic found. Fix every "
+                             "finding, or say under Risks why it doesn't hold, and report the whole plan again.")
             job = self._finished(job, critique="REVISED")
         plan = self._plan(job["id"])
         if "approval" in wanted and job["plan_approved"] != plan:
             self._ask_plan(job, plan)
         else:
             self._start_build(job)
+
+    def _write_plan(self, job: dict, task: str) -> None:
+        def trouble(text: str) -> str:
+            try:
+                return "" if evidence.criteria(text) else (
+                    "the plan has no criteria such as `- AC-01: ...` under `## Acceptance criteria`.")
+            except FactoryError as error:
+                return str(error)
+        self.store.write(job["id"], "spec.md", self._strict(
+            self._work, job, "spec", task, trouble if self._asks_proof() else lambda text: ""))
+
+    def _strict(self, run, job: dict, role: str, task: str, trouble, **options) -> str:
+        """An agent's report. One that the rest can't work with goes back once, in the same session."""
+        found = run(job, role, task, **options)
+        wrong = trouble(found.text)
+        if wrong:
+            found = run(job, role, f"{task}\n\nYour last report can't be used: {wrong} Fix that, and send the whole "
+                        "report again.", session=found.session, **options)
+            wrong = trouble(found.text)
+        if wrong:
+            raise FactoryError(f"The report of {role} can't be used: {wrong}")
+        return found.text
+
+    def _asks_proof(self) -> bool:
+        return any(self.config["evidence"].values())
+
+    def _wanted_proof(self, job: dict) -> list[str]:
+        """What each criterion of a job needs before it may merge."""
+        critical = job["profile"] == "critical" or not job["profile"] and job["risk"] == "high"
+        return self.config["evidence"]["critical" if critical else "require"]
+
+    def _gaps(self, job: dict) -> list[dict]:
+        return evidence.gaps(evidence.load(self.store, job["id"]), self._wanted_proof(job))
+
+    def _prove(self, job_id: str, change) -> None:
+        """Change the record of a job that has one."""
+        with self._proof:
+            record = evidence.load(self.store, job_id)
+            if record:
+                change(record)
+                evidence.save(self.store, job_id, record)
+
+    def _new_record(self, job: dict) -> None:
+        """Start the record for the plan as it is now. A plan without numbered criteria has none."""
+        try:
+            record = evidence.start(job, self.store.read_file(job["id"], "spec.md"),
+                                    evidence.load(self.store, job["id"]))
+        except FactoryError:
+            if self._asks_proof():
+                raise
+            record = None
+        if record:
+            evidence.save(self.store, job["id"], record)
+        else:
+            (self.store.folder(job["id"]) / evidence.NAME).unlink(missing_ok=True)
 
     def _plan(self, job_id: str) -> str:
         """A name for the plan as it is now. Any change to it makes another one."""
@@ -864,6 +920,7 @@ class Engine:
     def _start_build(self, job: dict, **fields) -> None:
         """Hand the plan to the builder: in round one, or in a new round with a fresh budget after a new plan."""
         again, number = job["replan"], job["round"] + 1
+        self._new_record(job)
         self.store.advance(
             job["id"], "build", again["note"] if again else "", round=number, replan=None, reviews={}, approved=None,
             last_round=job["round"] + self.config["max_rounds"], idle_round=number if again and job["round"] else 0,
@@ -915,18 +972,28 @@ class Engine:
             if field(run.text, "STATUS", ("READY", "BLOCKED")) == "BLOCKED":
                 self._ask_human(job, [section(run.text, "Blocked") or "The builder is blocked. Read build.md."])
                 return
-            refusal = self._unanswered(job, run.text) or self._unfinished(self.store.get(job["id"]))
+            refusal = (self._unanswered(job, run.text) or self._unfinished(self.store.get(job["id"]))
+                       or self._unproven(job, run.text))
             if not refusal:
                 break
             problem = f"\n\nYour last run ended too early: {refusal} Fix that, then report again."
         else:
             raise FactoryError(f"The builder said READY, but {refusal}")
-        head = self.git.head(job["worktree"])
+        head, checkout = self.git.head(job["worktree"]), job["worktree"]
+        self._prove(job["id"], lambda record: evidence.built(
+            record, run.text, head, self.git.changed(checkout)[0], lambda name: self.git.has(checkout, name),
+            lambda commit: self.git.touched(checkout, commit)))
         self.git.push(job)
         if not job["pr"]:
             number, url = self.github.open_pr(job, pr_body(job, self.store))
             job = self.store.update(job["id"], {"pr": number, "pr_url": url})
         self.store.advance(job["id"], "gate", head=head)
+
+    def _unproven(self, job: dict, report: str) -> str:
+        """Why a builder's answers about the criteria can't be used, in a project that asks for proof."""
+        record = evidence.load(self.store, job["id"]) if self._asks_proof() else None
+        wrong = evidence.answers(report, record)[1] if record else ""
+        return f"your report can't be used: {wrong} " if wrong else ""
 
     def _set_up(self, job: dict) -> None:
         """Run the project's setup in a new checkout, and again whenever it takes in more of the base branch."""
@@ -993,6 +1060,7 @@ class Engine:
             saved["tested_head"] = head if passed else None
             saved["checks_run"] = len(results)
         self.store.update(job["id"], save)
+        self._prove(job["id"], lambda record: evidence.tested(record, head, self.config["checks"], results))
         return passed
 
     def _review(self, job: dict) -> None:
@@ -1004,18 +1072,22 @@ class Engine:
         rules = self._base_rules(job)
         sight, pictures = self._pictures(job, folder)
         errors: list[Exception] = []
+        record = evidence.load(self.store, job["id"]) if self._asks_proof() else None
 
         def review(name: str) -> None:
             try:
                 sees = name in PICTURED
                 leave = (" Another agent looks for what could be simpler, so leave that out."
                          if refines and name == SECOND_OPINION else "")
-                report = self._agent(job, f"reviewer-{name}",
-                                     f"Read spec.md, build.md and round-{number}/diff.patch in the job folder. Open "
-                                     f"the changed files in the checkout for context. {rules}{leave}"
-                                     f"{sight if sees else ''}",
-                                     judge=True, most=share, pictures=pictures if sees else ()).text
+                report = self._strict(
+                    self._agent, job, f"reviewer-{name}",
+                    f"Read spec.md, build.md and round-{number}/diff.patch in the job folder. Open the changed files "
+                    f"in the checkout for context. {rules}{leave}{sight if sees else ''}",
+                    lambda text: evidence.answers(text, record)[1] if record and name == "code" else "",
+                    judge=True, most=share, pictures=pictures if sees else ())
                 field(report, "VERDICT", ("PASS", "CHANGES"))
+                if name == "code":
+                    self._prove(job["id"], lambda proof: evidence.reviewed(proof, report))
                 self.store.write(job["id"], f"round-{number}/review-{name}.md", report)
                 self._note_review(job["id"], name, report)
             except Exception as error:  # noqa: BLE001 - re-raised below once every reviewer is in
@@ -1296,7 +1368,7 @@ class Engine:
         self.store.update(job["id"], {"suggestions": [{"text": text, "issue": None} for text in read_steps(report)]})
         if self._take_up(job):
             return
-        reasons = self._human_reasons(job)
+        reasons = [*map(evidence.told, self._gaps(job)), *self._human_reasons(job)]
         if decision == "ESCALATE":
             reasons.insert(0, section(report, "Question") or "The approver wants you to decide. Read decision.md.")
         if reasons:
@@ -1349,7 +1421,8 @@ class Engine:
                 self._next_round(job, f"The tests failed after merging the latest main. Read round-{job['round']}/"
                                       "merge-checks.md in the job folder and fix the cause.")
                 return
-            reasons = [] if job["approved"] else self._human_reasons(job)
+            # An approval doesn't stand in for proof. A person lets that go for each criterion, with a reason.
+            reasons = [*map(evidence.told, self._gaps(job)), *([] if job["approved"] else self._human_reasons(job))]
             if reasons:
                 self._ask_human(job, reasons)
                 return
@@ -1444,6 +1517,8 @@ class Engine:
         tested = self.store.get(job["id"])["tested_head"] == pr["head"]
         # Only these two keys: the operator may have changed the deploy choice while CI ran.
         self.store.update(job["id"], lambda saved: saved["deploy"].update(merge_commit=commit, files=files))
+        missing = [gap["id"] for gap in self._gaps(self.store.get(job["id"]))]
+        self._prove(job["id"], lambda record: record.update(pr=job["pr"], merged=commit, gaps=missing))
         self._keep_left_out(job["id"])
         self._post_evidence(job["id"], note)
         job = self.store.advance(job["id"], "deploy", note, waiting="Merged. Choose where to deploy it.")
@@ -1482,7 +1557,7 @@ class Engine:
         if job["evidence"]:
             return
         try:
-            self.github.comment(job["pr"], evidence(job, self.store, note.replace("You ", "A person ")))
+            self.github.comment(job["pr"], story(job, self.store, note.replace("You ", "A person ")))
         except FactoryError as error:
             self._notice(job_id, "evidence", f"The review summary could not be posted on the pull request. {error}")
             return
@@ -1588,6 +1663,7 @@ class Engine:
                     with self._doing(job_id, f"deploy {self._label(env)}"):
                         note = self.deployer.deploy(job_id=job_id, env=env, commit=commit, targets=targets, log=log)
                     record(env, status="ok", note=note)
+                    self._went_live(job_id, env, commit)
             except Exception as error:  # noqa: BLE001 - a deploy failure must always reach the operator
                 record(env, status="failed", note=str(error))
                 self.store.advance(job_id, "deploy-failed", self._label(env),
@@ -1603,6 +1679,12 @@ class Engine:
             self.store.advance(job_id, "done", f"Deployed to {labels}.")
         else:
             self.store.advance(job_id, "deploy", waiting=f"Live in {labels}. Deploy it further, or finish here.")
+
+    def _went_live(self, job_id: str, env: str, commit: str) -> None:
+        def add(record):
+            for item in record["criteria"]:
+                item["deployed"].append({"environment": env, "at": now(), "commit": commit})
+        self._prove(job_id, add)
 
     # ---- What the operator can do ----------------------------------------
 
@@ -1652,6 +1734,10 @@ class Engine:
         with self._admission:
             self.github.ensure_labels()
             return self.run_issue(self.github.create_issue(title.strip(), body.strip()), deploy)
+
+    def trace(self, path: str) -> dict:
+        path = specs.clean_path(path)
+        return evidence.trace(self.store, path, self.git.base_file(path))
 
     def suggest_specs(self) -> dict:
         return {"specs": specs.likely(self.git.documents())}
@@ -1772,10 +1858,31 @@ class Engine:
             raise FactoryError(f"It's already worked on as {job['profile']}. A job can only go deeper.")
         self.store.update(job_id, {"asked_profile": profile})
 
+    def accept_gap(self, job_id: str, criterion: str, reason: str) -> None:
+        """Let one criterion merge without its proof. That holds until a commit changes its files."""
+        job = self._expect(job_id, "needs-human")
+        if not reason.strip():
+            raise FactoryError("Say why it can merge without that.")
+        if not job["pr"] or not job["head"]:
+            raise FactoryError("Nothing is built yet. Send feedback instead.")
+        if criterion not in [gap["id"] for gap in self._gaps(job)]:
+            raise FactoryError(f"{criterion} lacks no proof.")
+
+        def accept(record):
+            item = next(item for item in record["criteria"] if item["id"] == criterion)
+            item["exception"] = {"reason": reason.strip()[:1000], "at": now(), "commit": job["head"]}
+        self._prove(job_id, accept)
+        left = [line for line in (job["waiting"] or "").split("\n") if not line.startswith(f"{criterion} has no proof")]
+        self.store.update(job_id, {"waiting": "\n".join(left).strip()
+                                   or "You accepted every gap. Approve it, or send it back to the builder."})
+
     def approve(self, job_id: str, head: str) -> None:
         job = self._expect(job_id, "needs-human")
         if not job["pr"] or not job["head"]:
             raise FactoryError("There is no PR to approve yet. Send feedback instead.")
+        open_gaps = self._gaps(job)
+        if open_gaps:
+            raise FactoryError(f"{evidence.told(open_gaps[0])} Accept that first, or send it back to the builder.")
         if head != job["head"] or self.github.pr(job["pr"])["head"] != head:
             raise FactoryError("The PR changed since you opened it. Review the latest commit, then approve.")
         if self.git.head(job["worktree"]) != head:
@@ -2075,6 +2182,9 @@ class Engine:
             job["events"] = [{"key": f"{job['id']} {key}", "event": event, "reason": reason}
                              for key, (event, reason) in self._events(job).items()]
             del job["parts"], job["steps"], job["resume"], job["notified"], job["replan"]
+            record, wanted = evidence.load(self.store, job["id"]), self._wanted_proof(job)
+            job["proof"] = record and [{**item, "has": evidence.has(item, record),
+                                        "lacks": evidence.lacks(item, record, wanted)} for item in record["criteria"]]
             job["live"] = self.live(job["id"]) or job["stage"] == "deploying"
             job["activity"] = dict(self.activity.get(job["id"], {}))
             job["files"] = self.store.files(job["id"])
@@ -2116,7 +2226,7 @@ def intake_plan(report: str) -> str:
     """The plan of work too small for one of its own: what intake wrote about it."""
     parts = [f"## {title}\n\n{text}" for title, text in (
         ("Summary", section(report, "Summary")), ("Change", section(report, "Scope")),
-        ("Acceptance criteria", section(report, "Acceptance criteria"))) if text]
+        ("Acceptance criteria", evidence.numbered(section(report, "Acceptance criteria")))) if text]
     return "\n\n".join(("SPEC: READY", "This is small work, so intake's scope is the plan.", *parts)) + "\n"
 
 
@@ -2176,11 +2286,6 @@ def read_steps(report: str) -> list[str]:
     return [text[:300] for text in found[:3]]
 
 
-def section(report: str, title: str) -> str:
-    found = re.search(rf"^## {title}[ \t]*\r?\n(.*?)(?=^## |\Z)", report, re.S | re.M)
-    return found.group(1).strip() if found else ""
-
-
 def now_utc_z() -> str:
     # GitHub timestamps end in Z; matching the format keeps string comparison valid.
     return now().replace("+00:00", "Z")
@@ -2223,7 +2328,7 @@ def quote_issue(issue: dict) -> str:
     return "\n".join(parts) + "\n"
 
 
-def evidence(job: dict, store: Store, ending: str) -> str:
+def story(job: dict, store: Store, ending: str) -> str:
     """How a merged change was checked, for its PR. Summaries only: anyone who can read the PR reads this."""
     folder = store.folder(job["id"]) / f"round-{job['round']}"
 
@@ -2255,6 +2360,12 @@ def evidence(job: dict, store: Store, ending: str) -> str:
         seen = ["### GitHub Copilot's review", f"It read commit {talk['reviewed']}.{later}"]
     if talk["old"]:
         seen.append(f"{counted(len(talk['old']), 'comment')} answered on this pull request.")
+    record, proven = evidence.load(store, job["id"]), []
+    if record:
+        proven = ["### Proof for each criterion",
+                  f"```json\n{json.dumps(evidence.public(record), indent=1).replace('```', '')}\n```"]
+    if job["hve"]:
+        proven.append(f"It was planned, built and reviewed with HVE Core {', then '.join(job['hve'])}.")
     text = "\n\n".join([
         f"**How the factory checked this:** {counted(job['round'], 'round')}, {total:.0f} credits. {ending}"
         + (f" It was worked on as {job['profile']}. {job['profile_why']}" if job["profile"] else ""),
@@ -2263,7 +2374,7 @@ def evidence(job: dict, store: Store, ending: str) -> str:
         "### Checks in the last round", "\n".join(checks) or "None finished.",
         "### Reviews in the last round", *(reviews or ["None finished."]),
         "### Decision", part("decision.md", "Summary") or "The approver had not decided.",
-        *seen, *left,
+        *seen, *left, *proven,
         "### Agents", "| Agent | Model | Runs | Credits |\n|---|---|---|---|\n" + "\n".join(
             f"| {role} | {model} | {len(spent)} | {sum(spent):.1f} |" for (role, model), spent in runs.items())])
     return f"{text[:60_000]}\n\n</details>"  # GitHub takes 65,536 characters

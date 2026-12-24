@@ -26,8 +26,8 @@ Typing `/factory` with a request is permission to create the GitHub issue and st
   `factory tell <job> --text-file "<file>"`, then delete the file. A stopped job tries again with them. A running one
   gets them as a follow-up. Add `--now` only when they want to interrupt the running agent. Show what the command says.
 - **Several unrelated requests:** add each one separately.
-- **A question about jobs:** run `factory status` and answer from it, or `factory stats` when it's about cost, time or
-  reviewers. Each job's reports are in `factory/jobs/<job>/`.
+- **A question about jobs:** run `factory status` and answer from it. Use `factory trace <file>` when it's about a
+  document's requirements, and `factory stats` when it's about cost, time or reviewers. Each job's reports are in `factory/jobs/<job>/`.
 - **Research, analysis, or anything that needs live systems or production data:** the factory can't do it. Its agents
   only change code and have no access to live services. Say so, and offer to do it here instead.
 - **Nothing after `/factory`:** ask what to build.

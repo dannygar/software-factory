@@ -164,6 +164,7 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | Tell a stopped or stuck agent what to do | Open the job in the dashboard, or `factory tell <job> --text-file <file>`. See [Help a job that is stuck](#help-a-job-that-is-stuck) |
 | Choose AI models for each stop | **Models** in the dashboard |
 | See what jobs cost, and what each reviewer finds | **Stats** in the dashboard, or `factory stats` |
+| See how far a document's requirements are | `factory trace <file>`, or **Progress of** in one of its jobs |
 | Hear when a job needs you | **Notify me** in the dashboard, or [a command of your own](#limits-and-notifications) |
 | Stop it | `factory stop`. Jobs keep their progress |
 | Upgrade it | `factory stop` in each project where it's running, then `uv tool upgrade software-factory` |
@@ -247,6 +248,15 @@ In new projects, rules choose the steps for each job from what intake rated:
 
 A job that turns out bigger or riskier than it looked goes deeper by itself, and never the other way. **How thoroughly** in
 a job's details asks for more. Older projects turn this on with `"execution": { "profile": "auto" }`.
+
+### Follow every requirement
+
+Each plan numbers its acceptance criteria. For each one, the factory keeps which files build it, which tests prove it, whether
+the code reviewer accepted it and where it runs. You see that under **Review**. In new projects, a criterion without its proof
+never merges by itself: you get the job, and can let that one go with a reason.
+
+For a whole BRD, PRD or `tasks.md`, `factory trace <file>` shows which requirements have no job yet, and which are merged or
+live. The dashboard shows the same in a job from that document. Older projects turn the rule on under `evidence`.
 
 ### Stronger reviews
 
@@ -426,6 +436,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `project.py`, `setup.py` | Settings, and `factory init` |
 | `core.py` | Job states, model choices, merge rules |
 | `profiles.py` | How deep each job is worked on |
+| `evidence.py` | What proves each acceptance criterion, and how far a document is |
 | `engine.py` | Moves jobs along the line |
 | `phases.py` | Sorts a job's reports, files and agent runs into its five phases |
 | `tools.py` | git, GitHub, Copilot and the checks |

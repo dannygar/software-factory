@@ -36,7 +36,11 @@ Three to five short bullets a busy person can skim. This becomes the pull reques
 File by file, what changed and why.
 
 ## Acceptance criteria
-Each criterion from the spec: met or not, and how you know.
+Each criterion from the spec, one line each:
+`- AC-01: met; files: src/orders.py; tests: tests/test_orders.py::test_cancel; tasks: P02-T03`
+Write `not met` when it isn't. `files` are the changed files that make it true, and `tests` the tests that would fail
+without it, each starting with its file. Separate names with commas. Leave `tasks` out when the plan has no task numbers. A
+script checks these claims.
 
 ## Verification
 The commands you ran and their results. Say what you didn't check.

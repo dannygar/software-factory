@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from software_factory import cli, client, hve, profiles, sandbox, specs, stats
+from software_factory import cli, client, evidence, hve, profiles, sandbox, specs, stats
 from software_factory import deploy as deploying
 from software_factory.core import FactoryError, InstanceLock, Models, Stopped, Store, human_reasons
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
@@ -2687,6 +2687,132 @@ class TestProfiles:
         assert (job["at_limit"], allowed) == ("time", [10, 5]) and "10 minutes of work" in job["error"]
         engine.allow_time(job["id"], 600)
         assert settle(engine, job["id"])["stage"] == "deploy"
+
+
+class TestEvidence:
+    RULES = {"require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"]}
+
+    def make(self, world, tmp_path, says=None, **changes):
+        """An engine that asks for proof. ``says`` changes what an agent reports: its role, turn and usual report."""
+        story, turns = world._story, {}
+
+        def tell(role, number, *rest):
+            report = story(role, number, *rest)
+            turns[role] = turns.get(role, 0) + 1
+            return says(role, turns[role], report) if says else report
+        world._story = tell
+        return make_engine(world, tmp_path, evidence=self.RULES, merge={**DEMO["merge"], "auto": True}, **changes)
+
+    def record(self, engine, job):
+        return evidence.load(engine.store, job["id"])
+
+    def test_a_job_leaves_proof_for_each_criterion(self, world, tmp_path):
+        engine = self.make(world, tmp_path)
+        job = finish(engine, engine.run_issue(101, "ask"))
+        record = self.record(engine, job)
+        assert [item["id"] for item in record["criteria"]] == ["AC-01", "AC-02", "AC-03"]
+        for item in record["criteria"]:
+            assert item["files"] == ["web/src/orders.js"] and item["review"] == "accepted"
+            assert item["tests"] == [{"name": "web/tests/orders.test.js > shows it", "failed_before": None,
+                                      "passed_at": record["commit"]}]
+        posted = [text for _, number, text in names(world, "comment") if number == job["pr"]][-1]
+        assert "Proof for each criterion" in posted and "The change is visible" not in posted.split("### Proof")[1]
+
+    @pytest.mark.parametrize("role", ["builder", "reviewer-code"])
+    def test_an_unanswered_criterion_goes_back_once_and_then_stops_the_job(self, world, tmp_path, role):
+        def forget(who, turn, report):
+            return report.replace("AC-03", "AC-09") if who == role and (turn == 1 or always) else report
+        always = False
+        job = run(self.make(world, tmp_path, forget), 101)
+        assert job["stage"] == "deploy"
+        assert [call[2] for call in names(world, "agent")].count(role) == 2
+        always, again = True, DemoWorld(CONFIG)
+        job = run(self.make(again, tmp_path / "again", forget), 101)
+        assert "doesn't answer AC-03" in job["error"] and "AC-09" in job["error"]
+
+    def test_a_false_claim_is_no_proof_and_a_person_decides(self, world, tmp_path):
+        def lie(role, turn, report):
+            return re.sub(r"(AC-02: met; files: )\S+;", r"\1web/other.js;", report) if role == "builder" else report
+        engine = self.make(world, tmp_path, lie)
+        job = run(engine, 101)
+        assert job["stage"] == "needs-human"
+        assert "AC-02 has no proof yet: nothing in the change builds it" in job["waiting"]
+        with pytest.raises(FactoryError, match="Accept that first"):
+            engine.approve(job["id"], job["head"])
+        with pytest.raises(FactoryError, match="Say why"):
+            engine.accept_gap(job["id"], "AC-02", " ")
+        with pytest.raises(FactoryError, match="AC-01 lacks no proof"):
+            engine.accept_gap(job["id"], "AC-01", "Fine.")
+        engine.accept_gap(job["id"], "AC-02", "Checked by hand.")
+        assert "AC-02" not in engine.store.get(job["id"])["waiting"]
+        engine.approve(job["id"], job["head"])
+        job = finish(engine, job["id"])
+        kept = self.record(engine, job)["criteria"][1]["exception"]
+        assert kept["reason"] == "Checked by hand." and kept["commit"] == job["head"]
+        assert "Checked by hand." not in names(world, "comment")[-1][2]
+
+    def test_critical_work_needs_tests_and_an_exception_ends_with_a_new_commit(self, world, tmp_path):
+        engine = self.make(world, tmp_path)
+        job = run(engine, 103)
+        assert "AC-02 has no proof yet: no test proves it." in job["waiting"]
+        engine.accept_gap(job["id"], "AC-02", "It can't be tested here.")
+        engine.feedback(job["id"], "Say it more kindly.")
+        job = settle(engine, job["id"])
+        assert "AC-02 has no proof yet" in job["waiting"] and not self.record(engine, job)["criteria"][1]["exception"]
+
+    def test_a_new_round_ends_what_the_last_one_proved(self):
+        plan = "## Acceptance criteria\n- AC-01 (FR-002, NFR-01): It works\n  on phones.\n- AC-02: It's quick."
+        record = evidence.start({"id": "1-a", "issue": 1, "spec": None}, plan, None)
+        assert record["criteria"][0]["covers"] == ["FR-002", "NFR-01"]
+        assert record["criteria"][0]["text"] == "It works on phones."
+        report = "## Acceptance criteria\n- **AC-01**: met; files: `a.py`; tests: tests/a.py::b\n- AC-02: not met"
+        evidence.built(record, report, "c1", ["a.py"], lambda name: name == "tests/a.py", lambda commit: [])
+        evidence.tested(record, "c1", [{"name": "py", "paths": ["*.py"]}], [{"name": "py", "ok": True}])
+        evidence.reviewed(record, "## Acceptance criteria\n- AC-01: accepted\n- AC-02: rejected: too slow")
+        assert evidence.gaps(record, evidence.KINDS)[0]["id"] == "AC-02"
+        evidence.built(record, report, "c2", ["a.py"], lambda name: True, lambda commit: [])
+        assert evidence.gaps(record, evidence.KINDS)[0]["lacks"] == ["tested", "reviewed"]
+        again = evidence.start({"id": "1-a", "issue": 1, "spec": None}, plan.replace("quick", "fast"), record)
+        assert again["criteria"][0]["files"] == ["a.py"] and not again["criteria"][1]["files"]
+
+    def test_a_project_without_the_rules_is_never_asked(self, world, tmp_path):
+        def old(role, turn, report):
+            return report.replace("AC-0", "Point ") if role in ("spec", "builder", "reviewer-code") else report
+        engine = self.make(world, tmp_path, old)
+        engine.config["evidence"] = DEMO["evidence"]
+        job = run(engine, 101)
+        assert job["stage"] == "deploy" and self.record(engine, job) is None
+        assert [call[2] for call in names(world, "agent")].count("builder") == 1
+
+    def test_a_document_shows_which_requirements_are_live(self, world, tmp_path):
+        engine = self.make(world, tmp_path)
+        first = settle_planned(engine, engine.add_spec(PRD, "staging")[0])
+        engine.accept_breakdown(first["id"])
+        jobs = [job for job in engine.store.jobs() if job["part"]]
+        finish(engine, jobs[0]["id"])
+        settle(engine, jobs[0]["id"])
+        deadline = time.monotonic() + 10
+        while not self.record(engine, jobs[0])["criteria"][0]["deployed"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        rows = {row["id"]: row for row in engine.trace(PRD)["requirements"]}
+        assert rows["FR-001"]["state"] == "live" and rows["FR-001"]["jobs"][0]["live"] == ["staging"]
+        assert rows["FR-001"]["jobs"][0]["criteria"][0]["has"] == ["built", "tested", "reviewed"]
+        assert rows["FR-002"]["state"] in ("waiting", "under way")
+        changed = evidence.trace(engine.store, PRD, "FR-002 and FR-009")
+        rows = {row["id"]: row for row in changed["requirements"]}
+        assert rows["FR-009"]["state"] == "no job" and not rows["FR-001"]["in_document"]
+        assert "FR-009    no job" in evidence.report(changed)
+        with pytest.raises(FactoryError, match="isn't on the base branch"):
+            engine.trace("docs/none.md")
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")
+def test_the_dashboards_script_parses(tmp_path):
+    page = (Path(cli.__file__).parent / "dashboard.html").read_text(encoding="utf-8")
+    script = tmp_path / "page.js"
+    script.write_text(re.search(r"<script[^>]*>(.*)</script>", page, re.S)[1], encoding="utf-8")
+    checked = subprocess.run(["node", "--check", str(script)], capture_output=True, text=True)
+    assert not checked.returncode, checked.stderr
 
 
 class TestServer:
