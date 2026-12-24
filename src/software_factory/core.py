@@ -51,12 +51,13 @@ RISKS = ("low", "medium", "high")
 # talk: the comments on the PR. requests counts Copilot's reviews and rounds the rounds for comments, both since a
 # person last asked for a round. reviewed is the commit that Copilot saw last, asked what the builder has to answer,
 # answers what it said, and old what was answered before. open_comments: how many wait while a person decides.
+# blocked_by: the open issues that GitHub says come first, and anyway: a person had it built regardless.
 ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
          "follow_ups": [], "landed": False, "notices": {}, "left_out": "", "left_issue": None,
          "suggestions": [], "evidence": False, "hve": [], "resume": None, "more_credits": 0,
          "at_limit": False, "hold": None, "notified": None,
          "talk": {"requests": 0, "rounds": 0, "reviewed": None, "asked": [], "answers": {}, "old": []},
-         "open_comments": 0}
+         "open_comments": 0, "blocked_by": [], "anyway": False}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
@@ -141,7 +142,8 @@ def human_reasons(config: dict, job: dict, files: list[str], changed_lines: int)
     for surface in job.get("surfaces", []):
         if surface in rules["surfaces"]:
             reasons.append(f"It touches the {surface} surface.")
-    always = [*ALWAYS_GUARDED]
+    # A decision steers every later agent.
+    always = [*ALWAYS_GUARDED, f"{config['decisions']['folder'].lower()}/*"]
     skills = config["hve"]["folder"]
     if skills and not Path(skills).expanduser().is_absolute():
         # Reviewers follow what's in there. The folder itself can change too, when it's a submodule.
@@ -345,9 +347,9 @@ class Store:
 
     def files(self, job_id: str) -> list[dict]:
         folder = self.folder(job_id)
-        # skills/ holds what an agent was told to read, not what the job wrote.
+        # skills/ and decisions/ hold what an agent was told to read, not what the job wrote.
         found = [p for p in folder.rglob("*") if p.is_file() and p.suffix in (".md", ".log", ".png")
-                 and p.relative_to(folder).parts[0] != "skills"]
+                 and p.relative_to(folder).parts[0] not in ("skills", "decisions")]
         found.sort(key=lambda p: p.stat().st_mtime)
         return [{"name": p.relative_to(folder).as_posix(), "size": p.stat().st_size} for p in found]
 

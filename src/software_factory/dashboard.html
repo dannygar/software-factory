@@ -373,7 +373,7 @@ function stageText(job) {
   if (job.stage === 'deploying') return 'Deploying';
   if (needsYou(job)) return 'Waiting for you';
   if (job.held) return `${job.kind === 'breakdown' ? 'Breaking it down' : stations()[lastStation(job)]}, ${HELD[job.held]}`;
-  if (job.waits) return `Starts when #${job.waits.issue} has merged`;
+  if (job.waits) return `Starts when #${job.waits.issue} ${job.waits.blocks ? 'is closed' : 'has merged'}`;
   if (job.kind === 'breakdown') return `Breaking it down${idle(job) ? job.wanted ? ', waiting for a free slot' : ', paused' : ''}`;
   return `${stations()[lastStation(job)]}${idle(job) ? job.wanted ? ', waiting for a free slot' : ', paused' : ''}`;
 }
@@ -610,7 +610,8 @@ function drawBoard() {
     data.notice && h('p', {class:'notice', role:'alert'}, data.notice)].filter(Boolean));
   const queue = data.queue.length ? h('section', {}, h('h2', {}, 'In the queue ', h('span', {}, String(data.queue.length))),
     h('ul', {class:'queue'}, data.queue.map(issue => h('li', {}, link(issue.url, `#${issue.number} ${issue.title}`),
-      button('Build this now', () => act('run-issue', {number:issue.number, deploy:data.default_deploy}, `Building #${issue.number}.`)))))) : null;
+      issue.blocked_by.length ? [h('span', {class:'meta'}, `Waits for ${issue.blocked_by.map(first => `#${first.number}`).join(', ')}`), button('Build it anyway', () => act('run-anyway', {number:issue.number, deploy:data.default_deploy}, `Building #${issue.number}.`))]
+        : button('Build this now', () => act('run-issue', {number:issue.number, deploy:data.default_deploy}, `Building #${issue.number}.`)))))) : null;
   const parts = [
     jobs.length ? h('div', {class:'stations', 'aria-hidden':'true'}, h('span', {}, 'Job'), h('div', {class:'track'}, stations().map(name => h('span', {}, name)))) : null,
     group('Needs you', waiting, 'needs'), group('On the line', moving), queue,
@@ -720,9 +721,9 @@ function actions(job) {
     h('div', {class:'row'}, button('Send back to the builder', () => send('feedback', {...id, text:text.value}, 'Sent back.')), drop));
   if (job.stage === 'deploying') return h('div', {class:'panel'}, h('h3', {}, 'Deploying'), h('p', {}, 'This can’t be stopped halfway. Follow it in the deploy log below.'));
   const select = h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice));
-  return h('div', {class:'panel'}, quietText(job), job.held && h('p', {}, `It’s ${HELD[job.held]}, and goes on by itself.${job.held === 'day' ? ' You can allow more for today at the top of the board.' : ''}`), job.waits && h('p', {}, `It builds on #${job.waits.issue}, ${job.waits.title}, and starts when that has merged.`),
+  return h('div', {class:'panel'}, quietText(job), job.held && h('p', {}, `It’s ${HELD[job.held]}, and goes on by itself.${job.held === 'day' ? ' You can allow more for today at the top of the board.' : ''}`), job.waits && h('p', {}, job.waits.blocks ? 'GitHub says that ' : 'It builds on ', link(job.waits.url, `#${job.waits.issue} ${job.waits.title}`), job.waits.blocks ? `${job.blocked_by.length > 1 ? ` and ${job.blocked_by.length - 1} more` : ''} comes first. It starts when that is closed.` : ', and starts when that has merged.'),
     data.environments.length ? h('label', {}, 'After the merge', select) : null,
-    h('div', {class:'row'}, job.waits ? drop : job.held ? [button('Stop this job', () => act('stop', id, 'Stopped.'), 'danger'), drop] : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
+    h('div', {class:'row'}, job.waits ? [job.waits.blocks && button('Build it anyway', () => act('build-anyway', id, 'Building it.')), drop].filter(Boolean) : job.held ? [button('Stop this job', () => act('stop', id, 'Stopped.'), 'danger'), drop] : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
 }
 
 const JUDGES = /^(critic|approver|reviewer-.*)$/;

@@ -19,11 +19,13 @@ from . import specs
 from .core import (ACTIVE, FINISHED, LEAST_CREDITS, RISKS, TRANSITIONS, FactoryError, LimitReached, Models, Stopped,
                    Store, SECOND_OPINION, agent_cap, costs, human_reasons, now, ran_on, route)
 from .phases import phases
-from .project import REVIEW_CREDITS, deploy_choice
+from .hve import Skill
+from .project import PACKAGE, REVIEW_CREDITS, deploy_choice
 
 SHIPPED = ("deploy", "deploy-failed")
 FOLLOW_UP = "Your follow-up"
 COMMENTS = "Comments on the pull request"
+RECORDERS = ("spec", "builder", "reviewer-code")  # who names, writes and checks a new decision
 PICTURED = ("ux", "ui")  # the reviewers who judge what a page looks like
 
 
@@ -61,6 +63,10 @@ class Engine:
         self.notice = ""
         self.notifier, self.untold = notifier, ""
         self.preview = preview
+        adr = PACKAGE / "skills" / "adr"
+        self._adr = Skill("adr", {name: (adr / name).read_text(encoding="utf-8")
+                                  for name in ("SKILL.md", "LICENSE")}, "")
+        self._files = threading.Lock()
         # Held from asking how many credits are left until an agent has them.
         self._credits = threading.Lock()
         self.activity: dict[str, dict[str, str]] = {}
@@ -145,6 +151,8 @@ class Engine:
             for issue in self.queue:
                 if self._free_slots() <= 0 or self._short():
                     break
+                if issue["blocked_by"]:
+                    continue
                 self._start(self.store.create(issue, self.config["deploy"]["default"], self.worktree_root)["id"])
         self.notice = "\n".join(problems)
 
@@ -169,6 +177,8 @@ class Engine:
             issue = self.github.issue(job["issue"])
             if any(not c["factory"] and c["at"] > job["asked_at"] for c in issue["comments"]):
                 self._back_to_intake(job)
+        elif job["stage"] == "intake" and job["blocked_by"]:
+            self.store.update(job["id"], {"blocked_by": self._blockers(job, self.github.issue(job["issue"]))})
         elif job["stage"] in (*ACTIVE, "needs-human") and job["pr"]:
             pr = self.github.pr(job["pr"])
             if pr["state"] != "OPEN":
@@ -273,8 +283,19 @@ class Engine:
             if before and before["stage"] == "rejected":
                 self.store.update(job["id"], {"error": f"It builds on #{before['issue']}, which was dropped. Try again "
                                                        "to build it anyway, or drop it too."})
-            elif not before and (self.running or job["id"] in self._wanted):
+            elif not before and not self.blocked(job) and (self.running or job["id"] in self._wanted):
                 self._start(job["id"])
+
+    @staticmethod
+    def blocked(job: dict) -> bool:
+        """Whether a job waits for an issue that GitHub says comes first."""
+        return job["stage"] == "intake" and bool(job["blocked_by"]) and not job["anyway"]
+
+    def _blockers(self, job: dict, issue: dict) -> list[dict]:
+        """What blocks an issue. Between parts of one spec only ``after`` counts, so a dropped one holds nothing."""
+        # By address: a blocker can be in another repository, with the same number.
+        parts = {other["url"] for other in self.store.jobs() if job["part"] and other["spec"] == job["spec"]}
+        return [found for found in issue["blocked_by"] if found["url"] not in parts]
 
     @staticmethod
     def waits_for(job: dict, jobs: dict[str, dict]) -> dict | None:
@@ -399,8 +420,15 @@ class Engine:
             stem += f"-{sum(1 for run in job['agents'] if run['role'] == role) + 1}"
         folder = self.store.folder(job["id"])
         brief = self.briefs[role]
+        # An agent can have two methods to work by: its RPI phase, and how to write down a decision.
+        guide = self._decisions(role, folder)
+        handed = [self.skills[role]] if self.rpi and role in self.skills else []
+        records = self.config["decisions"]["write"] and role in RECORDERS
+        self._hand_over(folder, [*handed, *([self._adr] if records else [])], clear=bool(handed or records))
+        if guide:
+            brief += f"\n\n{guide}\n"
         if self.rpi and role in self.skills:
-            brief += f"\n\n{self._hand_over(folder, self.skills[role])}\n"
+            brief += f"\n\n{self._method(folder, self.skills[role])}\n"
             if self.hve and self.hve not in job["hve"]:
                 self.store.update(job["id"], lambda saved: saved["hve"].append(self.hve))
         # Work can't be judged by something that nobody has been asked to build yet.
@@ -576,14 +604,43 @@ class Engine:
         self.store.advance(job["id"], "build", note, round=job["round"] + 1, reviews={}, approved=None,
                            last_round=job["round"] + self.config["max_rounds"], build_reason=reason, **fields)
 
+    def _decisions(self, role: str, folder: Path) -> str:
+        """Tell an agent about the project's decisions, and give it those of the base branch."""
+        rules, parts = self.config["decisions"], []
+        kept = {name: f"{text}\n" for name, text in self.git.base_folder(rules["folder"]).items()}
+        with self._files:
+            # Reviewers start side by side and share the folder, so it's only touched when something differs.
+            place = folder / "decisions"
+            there = {path.relative_to(place).as_posix(): path.read_text(encoding="utf-8")
+                     for path in place.rglob("*.md")} if place.is_dir() else {}
+            if there != kept:
+                shutil.rmtree(place, ignore_errors=True)
+                for name, text in kept.items():
+                    path = place / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text, encoding="utf-8", newline="\n")
+        if kept:
+            parts += ["every-role", role]
+        if rules["write"] and role in RECORDERS:
+            parts += ["write", f"write-{role}"]
+        skill = folder / "skills" / "adr" / "SKILL.md"
+        texts = [path.read_text(encoding="utf-8").strip() for part in parts
+                 if (path := PACKAGE / "briefs" / "decisions" / f"{part}.md").is_file()]
+        return "\n\n".join(texts).replace("{folder}", rules["folder"]).replace("{skill}", str(skill))
+
     @staticmethod
-    def _hand_over(folder: Path, skill) -> str:
-        """Give an agent its RPI skill: a fresh copy, because an earlier builder could have changed the last one."""
-        shutil.rmtree(folder / "skills", ignore_errors=True)
-        for name, text in skill.files.items():
-            path = folder / "skills" / skill.name / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8", newline="\n")
+    def _hand_over(folder: Path, skills: list, clear: bool) -> None:
+        """Give an agent its skills: fresh copies, because an earlier builder could have changed the last ones."""
+        if clear:
+            shutil.rmtree(folder / "skills", ignore_errors=True)
+        for skill in skills:
+            for name, text in skill.files.items():
+                path = folder / "skills" / skill.name / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8", newline="\n")
+
+    @staticmethod
+    def _method(folder: Path, skill) -> str:
         return ("## How to work: HVE Core RPI\n\nWork by the method in this skill. Read all of "
                 f"{folder / 'skills' / skill.name / 'SKILL.md'} and the other files in its folder, in parts "
                 f"when they're long.\n\n{skill.notes}")
@@ -1375,6 +1432,17 @@ class Engine:
 
     # ---- What the operator can do ----------------------------------------
 
+    def build_anyway(self, job_id: str) -> None:
+        """Build an issue before the ones that GitHub says come first."""
+        self._expect(job_id, "intake")
+        self.store.update(job_id, {"anyway": True})
+        self._want(job_id)
+
+    def run_anyway(self, number: int, deploy: str) -> str:
+        job_id = self.run_issue(number, deploy)
+        self.store.update(job_id, {"anyway": True})
+        return job_id
+
     def run_issue(self, number: int, deploy: str) -> str:
         deploy = deploy_choice(self.config, deploy)
         with self._admission:
@@ -1395,6 +1463,7 @@ class Engine:
             self.github.ensure_labels()
             self.github.add_queue_label(number)
             job = self.store.create(issue, deploy, self.worktree_root, **fields)
+            self.store.update(job["id"], {"blocked_by": self._blockers(job, issue)})
             for other in jobs:
                 if last and other["after"] == last["id"] and other["stage"] == "intake" and not self.live(other["id"]):
                     self.store.update(other["id"], {"after": job["id"], "error": None})
@@ -1456,8 +1525,10 @@ class Engine:
             key = specs.key(path, part)
             job = known.get(key)
             if not job:
-                after = self._admit(part["title"], body, deploy, spec=path, part=key, after=after)
+                before, after = after, self._admit(part["title"], body, deploy, spec=path, part=key, after=after)
                 added.append(after)
+                if before:
+                    self.github.show_order(self.store.get(after)["issue"], self.store.get(before)["issue"])
             else:
                 if job["stage"] == "intake" and not self.live(job["id"]):
                     if job["after"] != after:
@@ -1769,7 +1840,11 @@ class Engine:
         jobs, saved = [], {job["id"]: job for job in self.store.jobs()}
         for job in list(saved.values()):
             before = self.waits_for(job, saved)
-            job["waits"] = before and {"issue": before["issue"], "title": before["title"]}
+            job["waits"] = before and {"issue": before["issue"], "title": before["title"], "url": before["url"],
+                                       "blocks": False}
+            if not before and self.blocked(job):
+                first = job["blocked_by"][0]
+                job["waits"] = {"issue": first["number"], "title": first["title"], "url": first["url"], "blocks": True}
             job["listeners"], job["quiet"] = self._listeners(job), self._quiet(job)
             job["held"], job["credit_limit"] = self._held(job), self._job_limit(job)
             job["counted"] = round(sum(costs(job["agents"])), 1)
@@ -1786,7 +1861,9 @@ class Engine:
             jobs.append(job)
         known = {job["issue"] for job in jobs}
         queue = [issue for issue in self.queue if issue["number"] not in known]
-        notice = "\n".join(filter(None, (self.notice, self.untold)))
+        old = "" if self.github.knows_order else ("This GitHub CLI is too old to say which issues block others, so the "
+                                                  "factory can't wait for them. Update it with your package manager.")
+        notice = "\n".join(filter(None, (self.notice, self.untold, old)))
         today = {**self._used_today(jobs), "limit": self._day_limit(), "usual": self.config["limits"]["day_credits"]}
         return {"running": self.running, "demo": self.demo, "notice": notice, "queue": queue, "jobs": jobs,
                 "today": today, "job_credits": self.config["limits"]["job_credits"],

@@ -700,6 +700,106 @@ class TestSecondOpinion:
         assert "**rubber-duck: skipped**" in said
 
 
+class TestDecisions:
+    ADR = {"2026-01-02-postgres-only.md": "# Postgres only\n"}
+
+    def test_every_agent_gets_the_base_branchs_decisions(self, world, tmp_path):
+        world.decisions = self.ADR
+        engine = make_engine(world, tmp_path)
+        job = run(engine, 101)
+        folder = engine.store.folder(job["id"])
+        assert (folder / "decisions" / "2026-01-02-postgres-only.md").read_text() == "# Postgres only\n\n"
+        prompts = {role: engine.store.read_file(job["id"], f"prompts/{name}.md") for role, name in (
+            ("intake", "intake"), ("spec", "spec"), ("builder", "builder-r1-1"), ("code", "reviewer-code-r1"))}
+        assert all("Decisions that stand" in text and "Recording decisions" not in text for text in prompts.values())
+        assert "NEEDS-INFO`: name the decision" in prompts["intake"] and "goes against a decision" in prompts["code"]
+        assert not [name for name in engine.store.files(job["id"]) if "decisions/" in name["name"]]
+
+    def test_with_rpi_an_agent_gets_both_skills(self, world, tmp_path, monkeypatch):
+        config = {**world.config, "hve": {"rpi": True, "folder": ""},
+                  "decisions": {"folder": "docs/adr", "write": True}}
+        engine = Engine(config, Store(tmp_path / "jobs"), briefs=load_briefs(None), processes=world.processes,
+                        git=world, github=world, agents=world, checks=world, deployer=world,
+                        worktree_root=tmp_path / "wt",
+                        skills=demo_skills())
+        agent, seen = world._agent, {}
+
+        def look(**call):
+            skills = call["extra_dir"] / "skills"
+            seen[call["role"]] = sorted(path.name for path in skills.iterdir()) if skills.is_dir() else []
+            return agent(**call)
+        monkeypatch.setattr(world, "_agent", look)
+        job = run(engine, 101)
+        assert seen["spec"] == ["adr", "rpi-plan"] and seen["builder"] == ["adr", "rpi-implement"]
+        prompt = engine.store.read_file(job["id"], "prompts/builder-r1-1.md")
+        assert "docs/adr/" in prompt and str(Path("skills") / "adr" / "SKILL.md") in prompt
+        assert "Decisions that stand" not in prompt, "there are none yet"
+
+    def test_a_person_merges_a_changed_decision(self):
+        config = complete({"merge": {"auto": True}})
+        assert human_reasons(config, {"risk": "low"}, ["docs/adr/2026-01-02-x.md"], 1)
+        assert not human_reasons(config, {"risk": "low"}, ["docs/other.md"], 1)
+
+
+class TestOrder:
+    def test_a_blocked_issue_waits_while_another_one_is_built(self, world, tmp_path):
+        engine = make_engine(world, tmp_path, concurrency=1)
+        for number in (102, 103, 104, 105):
+            world.issues[number]["state"] = "CLOSED"
+        world.issues[900] = {**world.issues[101], "number": 900, "title": "First", "labels": []}
+        world.blocked = {101: [900]}
+        engine.running = True
+        finish_all = time.monotonic() + 20
+        while not any(job["issue"] == 106 and job["stage"] == "deploy" for job in engine.store.jobs()):
+            assert time.monotonic() < finish_all
+            engine._next_poll = 0
+            engine.tick()
+            time.sleep(0.01)
+        assert [job["issue"] for job in engine.store.jobs()] == [106]
+        assert engine.snapshot()["queue"][0]["blocked_by"][0]["number"] == 900
+        world.issues[900]["state"] = "CLOSED"
+        engine._next_poll = 0
+        engine.tick()
+        assert [job["issue"] for job in engine.store.jobs()] == [101, 106]
+
+    def test_one_you_add_yourself_waits_too_unless_you_say_otherwise(self, engine, world):
+        world.issues[900] = {**world.issues[101], "number": 900, "title": "First", "labels": []}
+        world.blocked = {101: [900], 106: [900]}
+        job_id = engine.run_issue(101, "ask")
+        engine._start_ready_jobs()
+        assert not engine.live(job_id) and engine.snapshot()["jobs"][0]["waits"]["blocks"]
+        engine.build_anyway(job_id)
+        assert settle(engine, job_id)["stage"] == "deploy"
+        second = engine.run_issue(106, "ask")
+        world.issues[900]["state"] = "CLOSED"
+        engine._poll_job(engine.store.get(second))
+        assert settle(engine, second)["stage"] == "deploy"
+
+    def test_a_dropped_part_does_not_hold_the_next_one(self, engine, world):
+        first, second = engine.add_spec(TASKS, "ask")
+        issues = [engine.store.get(name)["issue"] for name in (first, second)]
+        assert names(world, "order") == [("order", issues[1], issues[0])]
+        engine.reject(first, "Not now.")
+        engine._start_ready_jobs()
+        assert "dropped" in engine.store.get(second)["error"]
+        engine.retry(second)
+        assert settle(engine, second)["stage"] == "deploy"
+
+    def test_an_older_github_cli_only_loses_the_order(self, tmp_path, monkeypatch):
+        asked = []
+
+        def gh(*args, check=True, body=None):
+            asked.append(args[-1])
+            if "blockedBy" in args[-1]:
+                return Result(1, "", 'Unknown JSON field: "blockedBy"')
+            return Result(0, json.dumps([{"number": 1, "title": "x", "url": "u", "createdAt": ""}]))
+        github = GitHub(None, complete({"repo": "me/x"}), tmp_path)
+        monkeypatch.setattr(github, "_gh", gh)
+        assert github.queue() == github.queue() == [
+            {"number": 1, "title": "x", "url": "u", "createdAt": "", "blocked_by": []}]
+        assert not github.knows_order and ["blockedBy" in fields for fields in asked] == [True, False, False]
+
+
 class TestComments:
     """GitHub Copilot's review, and what people write on the pull request."""
 

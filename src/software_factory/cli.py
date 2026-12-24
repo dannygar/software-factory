@@ -132,6 +132,9 @@ def add(args) -> int:
     if state["environments"]:
         print(f"After the merge: {deploy}")
     print(f"Dashboard: {factory.address}")
+    if job["waits"]:
+        print(f"It waits for #{job['waits']['issue']}, which comes first on GitHub. The dashboard can build it anyway.")
+        return 0
     ahead = sum(1 for other in state["jobs"] if other["live"] and other["id"] != job_id)
     if ahead >= state["concurrency"] and not job["live"]:
         print(f"It starts when one of the {ahead} running jobs frees a slot.")
@@ -191,7 +194,8 @@ def status(_args) -> int:
     for job in jobs.values():
         before = Engine.waits_for(job, jobs)
         credits = sum(run["credits"] for run in job["agents"])
-        going = "" if job["stage"] in FINISHED else f"starts after #{before['issue']}" if before else "in progress"
+        first = before["issue"] if before else job["blocked_by"][0]["number"] if Engine.blocked(job) else None
+        going = "" if job["stage"] in FINISHED else f"starts after #{first}" if first else "in progress"
         note = job["error"] or job["waiting"] or ("waits for today's credits" if job["hold"] else going)
         line = f"{job['id']:<46} {job['stage']:<14} round {job['round']}  {credits:7.1f} credits  {note}"
         print(line.splitlines()[0])
@@ -276,12 +280,13 @@ def doctor(args) -> int:
     if args.sandbox:
         return doctor_sandbox()
 
-    def version(*command):
+    def version(*command, whole=False):
         done = subprocess.run([shutil.which(command[0]) or command[0], *command[1:]], capture_output=True, text=True,
                               timeout=60, stdin=subprocess.DEVNULL)
         if done.returncode != 0:
             raise FactoryError(((done.stderr or done.stdout).strip().splitlines() or ["it failed"])[0])
-        return (done.stdout or done.stderr).strip().splitlines()[0]
+        said = (done.stdout or done.stderr).strip()
+        return said if whole else said.splitlines()[0]
 
     failed = _report([
         ("Copilot CLI", lambda: version(*copilot_command(), "--version")),
@@ -378,6 +383,9 @@ def doctor(args) -> int:
         print(f"note  {hve.problem()}, so hve.rpi can't be turned on.")
     elif not config["hve"]["rpi"] and hve.find():
         print("note  HVE Core is installed. Set hve.rpi to true to plan, build and review with its RPI skills.")
+    if "blockedBy" not in version("gh", "issue", "list", "--help", whole=True):
+        print("note  This GitHub CLI is too old to say which issues block others. The factory works, but can't wait "
+              "for them.")
     if not config["checks"]:
         print("todo  There are no checks. Add your lint and test commands.")
     tested = sandbox.remembered(found.state)

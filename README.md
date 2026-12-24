@@ -245,6 +245,16 @@ The last two are off until you set them up. `factory guide` explains all three.
 declines each one, and the factory replies with its answer. A comment by a person that it declined comes to you. While a
 job waits for you, **Address the comments** sends the open ones to the builder.
 
+### Decisions and order
+
+**Decisions stay decided.** Put yours in `docs/adr/`, one Markdown file each, and every agent works within them. An issue
+that asks for something you ruled out comes back with a question. In new projects, the agents also write down new
+decisions, in the same pull request as the code. You always merge changes to that folder yourself.
+
+**Order on GitHub counts.** When GitHub shows that an issue is blocked by another one, the factory builds something else
+first and starts it by itself once the blocker is closed. To build it sooner, choose **Build it anyway**. Jobs made from
+a spec show their order on GitHub in the same way.
+
 ### Good to know
 
 It works only while your computer is on and the factory is running. Each project has its own dashboard, so several can
@@ -395,9 +405,13 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `deploy.py` | Deployment |
 | `server.py`, `dashboard.html` | The dashboard |
 | `briefs/` | What each agent is told |
+| `skills/` | The method for recording decisions, by ZazenCodes |
 | `demo.py` | Pretend GitHub, Copilot and cloud, for the demo and the tests |
 
 ## Credit
 
 The design follows [Software Factory for Claude Code v2](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2)
 by ZazenCodes. That project is GPL-3.0, so this is a separate implementation with none of its files copied.
+
+The [`adr` skill](https://github.com/zazencodes/skills/tree/main/skills/adr) in `src/software_factory/skills/` is by
+ZazenCodes too, unchanged and under its MIT license.
