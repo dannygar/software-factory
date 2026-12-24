@@ -104,6 +104,7 @@ TOUR = {
         {**target, "verify": CHECKED, "rollback": {"run": ["./deploy.sh", "back", "{previous}"], "auto": False},
          **({"steps": [10, 100]} if target["name"] == "api" else {})} if target["name"] != "docs" else target
         for target in DEMO["deploy"]["targets"]]},
+    "knowledge": {"propose": True},
     "recovery": {"on": True, "max_replans": 2},
     "retries": {"times": 2, "wait_seconds": [5, 15]},
     "limits": {**DEMO["limits"], "job_credits": 220, "day_credits": 6000, "job_minutes": 480},
@@ -128,6 +129,14 @@ def tour(world: DemoWorld) -> None:
         "body": "A link to the photo that is open.", "labels": list(world.issues[106]["labels"]),
         "url": f"https://github.com/{world.config['repo']}/issues/107"}
     world.blocked = {107: [102]}
+    world.lessons = {"times-are-local.md": """---
+kind: convention
+applies: web/src/*
+source: 088-delivery-day, #92
+verified: 2026-11-30
+---
+Show every time in the reader's own time zone. The API always answers in UTC.
+"""}
 
 
 def drawing(width: int, height: int, seed: int) -> bytes:
@@ -206,6 +215,7 @@ class DemoWorld:
         self.blocked: dict[int, list[int]] = {}
         self.knows_order = True
         self.decisions: dict[str, str] = {}
+        self.lessons: dict[str, str] = {}  # what factory/knowledge holds on the base branch
         # What stands on each PR, what Copilot says in its next reviews, and why it can't.
         self.talk: dict[int, list[dict]] = {}
         self.copilot_says: list[list[dict]] = []
@@ -425,7 +435,7 @@ class DemoWorld:
         return DOCUMENTS.get(name, "")
 
     def base_folder(self, folder):
-        return dict(self.decisions)
+        return dict(self.lessons if folder == "factory/knowledge" else self.decisions)
 
     def documents(self):
         return list(DOCUMENTS)
@@ -463,7 +473,7 @@ class DemoWorld:
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(f"[demo] {role} on {model}\nReading the code...\n", encoding="utf-8")
         self._pause(job_id, 2.0 if role == "builder" else 1.0)
-        if job_id.split("-")[0] in ("research", "challenge", "review", "refine", "estimate"):
+        if job_id.split("-")[0] in ("research", "challenge", "review", "refine", "estimate", "learn"):
             return AgentRun(self._answer(job_id.split("-")[0]), 4.2, session)
         number = self._number(job_id)
         prompt = Path(prompt_file).read_text(encoding="utf-8")
@@ -490,6 +500,10 @@ class DemoWorld:
         return {
             "research": "RESEARCH: READY\n\n## Summary\n- The list refreshes every minute, in `web/src/orders.js`.\n\n"
                         "## Recommendation\nShow that time beside the title.",
+            "learn": "LESSONS: 1\n\n## Summary\n- The first build caught the arrow keys on the whole page.\n\n"
+                     "## Lessons\n\n### 1. Keys belong to the gallery\nKind: failure\n"
+                     "Applies: web/src/gallery.js, web/tests/*\nEvidence: round-1/checks.md\n\n"
+                     "Listen for keys on the gallery itself, not on the page: the search box needs the arrow keys too.",
             "estimate": "SIZE: wide\nRISK: medium\n\n## Summary\n- Two parts, the first one useful.\n\n## Parts\n"
                         "1. Buy a gift card: `api/shop`, `web/src`. Needs: nothing.\n2. Pay with one: "
                         "`web/src/checkout.js`. Needs: part 1.\n\n## Unknowns\nWhether a card can be used twice.",

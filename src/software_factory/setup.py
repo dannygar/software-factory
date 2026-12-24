@@ -104,7 +104,7 @@ def init(root: Path) -> list[str]:
               "human_required": {"paths": SENSITIVE}, "limits": NEW_LIMITS, "sandbox": {"builder": True},
               "second_opinion": {"risks": ["medium", "high"]}, "decisions": {"write": True},
               "execution": NEW_EXECUTION, "evidence": NEW_EVIDENCE,
-              "recovery": NEW_RECOVERY, "retries": NEW_RETRIES,
+              "recovery": NEW_RECOVERY, "retries": NEW_RETRIES, "knowledge": {"propose": True},
               **({"acceptance_tests": tests} if tests else {}),
               "deploy": {"environments": [], "targets": [], "irreversible_paths": ["*migrations/*"]}}
     files = {
