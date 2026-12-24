@@ -149,9 +149,13 @@ def human_reasons(config: dict, job: dict, files: list[str], changed_lines: int)
     return reasons
 
 
-def route(config: dict, surfaces: list[str]) -> list[str]:
-    """The reviewers a job gets: code always, the others by surface."""
-    return ["code", *(name for surface in surfaces for name in config["surface_reviewers"][surface])]
+SECOND_OPINION = "rubber-duck"
+
+
+def route(config: dict, surfaces: list[str], risk: str) -> list[str]:
+    """The reviewers a job gets: code always, others by surface, and a second opinion by risk."""
+    return ["code", *(name for surface in surfaces for name in config["surface_reviewers"][surface]),
+            *([SECOND_OPINION] if risk in config["second_opinion"]["risks"] else [])]
 
 
 class Models:
@@ -169,7 +173,9 @@ class Models:
         # These run before intake has rated the risk, so they can't have a model for each.
         unrated = ["intake", "breakdown"]
         roles = [*unrated, *(["researcher"] if rpi else []), "spec", *(["critic"] if rpi else []), "builder",
-                 *(f"reviewer-{name}" for name in route(config, list(config["surface_reviewers"]))), "approver"]
+                 *(f"reviewer-{name}" for name in route(config, list(config["surface_reviewers"]),
+                                                        next(iter(config["second_opinion"]["risks"]), ""))),
+                 "approver"]
         self.defaults: dict[str, str] = {}
         for role in roles:
             value = config["models"].get(role)

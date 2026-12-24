@@ -671,6 +671,33 @@ class TestTelling:
         assert settle(engine, job_id)["error"] == "Stopped by you."
 
 
+class TestSecondOpinion:
+    @pytest.fixture
+    def engine(self, world, tmp_path):
+        return make_engine(world, tmp_path, second_opinion={"risks": ["medium", "high"]})
+
+    def test_it_joins_by_risk_and_can_send_the_work_back(self, engine, world, monkeypatch):
+        story = world._story
+
+        def doubt(role, number, turn, comments):
+            if role == "reviewer-rubber-duck" and turn == 2:
+                return "VERDICT: CHANGES\n\n## Summary\n- It assumes one photo.\n\n## Blocking\n1. None fails."
+            return story(role, number, turn, comments).replace("CHANGES", "PASS")
+        monkeypatch.setattr(world, "_story", doubt)
+        assert "rubber-duck" not in run(engine, 101)["reviews"]
+        job = run(engine, 102)
+        assert job["reviews"]["rubber-duck"] == "PASS" and job["round"] == 3
+        assert {call[3] for call in names(world, "agent") if call[2] == "reviewer-rubber-duck"} == {"gpt-6.2-sol"}
+
+    def test_a_job_goes_on_without_it_when_the_model_is_missing(self, engine, world, monkeypatch):
+        monkeypatch.setattr(world, "models", lambda: [{"id": "claude-opus-5.6", "name": "x", "price": ""}])
+        job = run(engine, 102)
+        assert job["stage"] == "deploy" and job["reviews"]["rubber-duck"] == "SKIPPED"
+        assert "gpt-6.2-sol" in job["notices"]["second opinion"]
+        said = next(call[2] for call in names(world, "comment") if "How the factory" in call[2])
+        assert "**rubber-duck: skipped**" in said
+
+
 class TestLimits:
     @pytest.fixture
     def limited(self, world, tmp_path):

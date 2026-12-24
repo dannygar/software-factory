@@ -13,7 +13,7 @@ import webbrowser
 from pathlib import Path
 
 from . import __version__, client, hve, sandbox
-from .core import FINISHED, FactoryError, InstanceLock, Models, Store, matches
+from .core import FINISHED, SECOND_OPINION, FactoryError, InstanceLock, Models, Store, matches
 from .demo import DEMO, DemoWorld, demo_skills
 from .deploy import Deployer
 from .engine import Engine
@@ -312,11 +312,17 @@ def doctor(args) -> int:
         return f"{source}, {source.folder}"
 
     def models():
-        used = {setting["model"] for setting in Models(config, found.state / "models.json").settings()}
-        missing = used - {model["id"] for model in list_models()}
-        if missing:
-            raise FactoryError(f"Copilot doesn't offer {', '.join(sorted(missing))} to this account.")
-        return ", ".join(sorted(used))
+        offered = {model["id"] for model in list_models()}
+        settings = Models(config, found.state / "models.json").settings()
+        # Jobs go on without a second opinion, so its model can't fail the check.
+        extra = {setting["model"] for setting in settings if setting["key"].startswith(f"reviewer-{SECOND_OPINION}")}
+        used = {setting["model"] for setting in settings} - extra
+        if used - offered:
+            raise FactoryError(f"Copilot doesn't offer {', '.join(sorted(used - offered))} to this account.")
+        lost = ", ".join(sorted(extra - offered))
+        return ", ".join(sorted(used | extra)) + (
+            f". But not {lost}, so there's no second opinion. Choose another model for reviewer-{SECOND_OPINION}."
+            if lost else "")
 
     def notify():
         path = program(config["notify"]["command"], found.root, None)[0]

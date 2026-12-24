@@ -919,7 +919,7 @@ function drawSheet() {
   const sheet = $('sheet'), again = sheet.dataset.job === job.id, top = sheet.scrollTop, held = document.activeElement;
   const heldId = held?.id, caret = held?.tagName === 'TEXTAREA' && [held.selectionStart, held.selectionEnd];
   sheet.dataset.job = job.id;
-  const verdicts = Object.entries(job.reviews).map(([name, verdict]) => `${name} ${{PASS:'passed', CHANGES:'wants changes', pending:job.live ? 'reading' : 'did not finish'}[verdict]}`).join(', ');
+  const verdicts = Object.entries(job.reviews).map(([name, verdict]) => `${name} ${{PASS:'passed', CHANGES:'wants changes', SKIPPED:'was skipped', pending:job.live ? 'reading' : 'did not finish'}[verdict]}`).join(', ');
   const facts = [`${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
   const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:'live', running:'deploying', queued:'next', failed:'failed', unknown:'unknown'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})`));
   $('sheet').replaceChildren(
@@ -977,7 +977,7 @@ $('open-compose').addEventListener('click', () => { if (!data) return;
 $('compose-close').addEventListener('click', () => $('compose').close());
 $('toggle').addEventListener('click', async () => { $('toggle').disabled = true; await act(data.running ? 'pause' : 'start'); $('toggle').disabled = false; });
 
-const STAGES = {intake:'Intake', breakdown:'Breakdown', researcher:'Research', spec:'Spec', critic:'Plan critique', builder:'Build', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', approver:'Decision', tests:'Tests', setup:'Setup', merge:'Merge'};
+const STAGES = {intake:'Intake', breakdown:'Breakdown', researcher:'Research', spec:'Spec', critic:'Plan critique', builder:'Build', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', 'reviewer-rubber-duck':'Second opinion', approver:'Decision', tests:'Tests', setup:'Setup', merge:'Merge'};
 const stageName = key => { const [role, risk] = key.split('.'); return (STAGES[role] || role) + (risk ? `, ${risk} risk` : ''); };
 const selects = () => [...$('models-list').querySelectorAll('select')];
 async function openModels() {

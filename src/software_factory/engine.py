@@ -16,7 +16,7 @@ from pathlib import Path
 from . import deploy as deploying
 from . import specs
 from .core import (ACTIVE, FINISHED, LEAST_CREDITS, RISKS, TRANSITIONS, FactoryError, LimitReached, Models, Stopped,
-                   Store, agent_cap, costs, human_reasons, now, ran_on, route)
+                   Store, SECOND_OPINION, agent_cap, costs, human_reasons, now, ran_on, route)
 from .phases import phases
 from .project import deploy_choice
 
@@ -637,7 +637,7 @@ class Engine:
         left_out = read_left_out(report, bool(job["part"]))
         self.github.comment(job["issue"], f"The factory accepted this and started work.\n\n{report}")
         self.store.advance(job["id"], "spec", risk=risk, surfaces=surfaces, left_out=left_out,
-                           reviewers=route(self.config, surfaces))
+                           reviewers=route(self.config, surfaces, risk))
 
     def _ask_on_issue(self, job: dict, text: str, question: str) -> None:
         self.github.comment(job["issue"], f"The factory needs an answer before it can build this.\n\n{text}")
@@ -799,7 +799,13 @@ class Engine:
                 errors.append(error)
 
         names = []
+        missing = self._missing_model(job) if SECOND_OPINION in job["reviewers"] else ""
         for name in job["reviewers"]:
+            if name == SECOND_OPINION and missing:
+                self.store.update(job["id"], lambda saved: saved["reviews"].update({SECOND_OPINION: "SKIPPED"}))
+                self._notice(job["id"], "second opinion", "It had no second opinion: Copilot doesn't offer "
+                                                          f"{missing} to this account. Choose another under Models.")
+                continue
             saved = folder / f"review-{name}.md"
             if saved.is_file():
                 self._note_review(job["id"], name, saved.read_text(encoding="utf-8"))
@@ -825,6 +831,12 @@ class Engine:
                                   "review-*.md files in the job folder and address every blocking point.")
         elif not self._take_up(job):
             self.store.advance(job["id"], "approve")
+
+    def _missing_model(self, job: dict) -> str:
+        """The second opinion's model, when this account can't use it. The job is better off going on without."""
+        model = self.models.pick(f"reviewer-{SECOND_OPINION}", job["risk"])
+        offered = {found["id"] for found in self.available_models()["models"]}
+        return model if offered and model not in offered else ""
 
     def _base_rules(self, job: dict) -> str:
         """The repository's instructions as the base branch has them. The branch's own copy can't be trusted here."""
@@ -1690,7 +1702,8 @@ def evidence(job: dict, store: Store, ending: str) -> str:
             reviews.append(f"**{name}: passed**\n\n{part(f'review-{name}.md', 'Summary')}")
         else:
             # What it found may still be open, so it doesn't belong in public.
-            reviews.append(f"**{name}: {'asked for changes' if verdict == 'CHANGES' else 'did not finish'}**")
+            said = {"CHANGES": "asked for changes", "SKIPPED": "skipped"}.get(verdict, "did not finish")
+            reviews.append(f"**{name}: {said}**")
     runs: dict[tuple[str, str], list[float]] = {}
     for run in job["agents"]:
         runs.setdefault((run["role"], run["model"]), []).append(run["credits"])

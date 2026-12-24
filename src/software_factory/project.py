@@ -36,9 +36,11 @@ DEFAULTS = {
         "reviewer-ux": "claude-sonnet-5.6",
         "reviewer-ui": "claude-haiku-5.5",
         "reviewer-security": "claude-opus-5.6",
+        "reviewer-rubber-duck": "gpt-6.2-sol",  # not from the builder's family, so it doubts other things
         "approver": "claude-opus-5.6",
     },
     "hve": {"rpi": False, "folder": ""},
+    "second_opinion": {"risks": []},
     "surface_reviewers": {"ui": ["ux", "ui"], "security": ["security"]},
     "agent_timeout_minutes": {"default": 30, "builder": 120},
     "agent_max_credits": {"default": 500, "builder": 3000},
@@ -59,7 +61,7 @@ DEFAULTS = {
                "links": [], "unset_env": [], "timeout_minutes": 60},
 }
 # Sections whose keys are fixed, so an unknown one is a typo worth stopping for.
-FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox")
+FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox", "second_opinion")
 EVENTS = (*DEFAULTS["notify"]["on"], "finished")
 
 STEP = {"cwd": ".", "python": ".venv", "timeout_minutes": 60}
@@ -240,6 +242,9 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
     need(type(config["hve"]["rpi"]) is bool, "hve.rpi must be true or false.")
     need(isinstance(config["hve"]["folder"], str), "hve.folder must be text.")
     need(config["merge"]["method"] in ("merge", "squash", "rebase"), "merge.method must be merge, squash or rebase.")
+    _strings(config["second_opinion"]["risks"], "second_opinion.risks")
+    unknown = set(config["second_opinion"]["risks"]) - set(RISKS)
+    need(not unknown, f"second_opinion.risks has {', '.join(sorted(unknown))}. It can hold {', '.join(RISKS)}.")
     rules = config["human_required"]
     for key, known in (("risks", RISKS), ("surfaces", config["surface_reviewers"])):
         _strings(rules[key], f"human_required.{key}")
