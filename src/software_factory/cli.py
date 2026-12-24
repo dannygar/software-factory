@@ -17,6 +17,7 @@ from .core import FINISHED, SECOND_OPINION, FactoryError, InstanceLock, Models, 
 from .demo import DEMO, DemoWorld, demo_skills
 from .deploy import Deployer
 from .engine import Engine
+from .preview import Preview, browser
 from .project import PACKAGE, Project, deploy_choice, find_root, git_output, load_briefs, placeholders
 from .server import Server
 from .setup import NEW_LIMITS
@@ -57,7 +58,8 @@ def build(found: Project) -> Engine:
         checks=Checks(processes, config, agents.sealed_env, found.root, found.main),
         deployer=Deployer(processes, config, git, found.worktrees, found.root, found.main),
         worktree_root=found.worktrees, skills=hve.load(config, found.root), hve=hve.describe(config, found.root),
-        notifier=Notifier(processes, config, found.root))
+        notifier=Notifier(processes, config, found.root),
+        preview=Preview(processes, config, agents.sealed_env, found.main))
 
 
 def build_demo() -> tuple[Engine, Path]:
@@ -315,8 +317,9 @@ def doctor(args) -> int:
         offered = {model["id"] for model in list_models()}
         settings = Models(config, found.state / "models.json").settings()
         # Jobs go on without a second opinion, so its model can't fail the check.
-        extra = {setting["model"] for setting in settings if setting["key"].startswith(f"reviewer-{SECOND_OPINION}")}
-        used = {setting["model"] for setting in settings} - extra
+        optional = f"reviewer-{SECOND_OPINION}"
+        extra = {setting["model"] for setting in settings if setting["key"].startswith(optional)}
+        used = {setting["model"] for setting in settings if not setting["key"].startswith(optional)}
         if used - offered:
             raise FactoryError(f"Copilot doesn't offer {', '.join(sorted(used - offered))} to this account.")
         lost = ", ".join(sorted(extra - offered))
@@ -347,7 +350,9 @@ def doctor(args) -> int:
 
     settings = [("Settings", lambda: found.folder / "config.json"), ("GitHub access", access), ("Base branch", base),
                 ("Models", models), *([("HVE Core RPI", rpi)] if config["hve"]["rpi"] else []),
-                *([("Notifications", notify)] if config["notify"]["command"] else [])]
+                *([("Notifications", notify)] if config["notify"]["command"] else []),
+                *([("Browser for pictures", browser)] if config["preview"]["run"] and not config["preview"]["capture"]
+                  else [])]
     steps = [(step["run"], step["cwd"], step["python"]) for step in config["setup"] + config["checks"]]
     steps += [([target[key] for key in ("before", "run", "after") if key in target], ".", target["python"])
               for target in config["deploy"]["targets"]]

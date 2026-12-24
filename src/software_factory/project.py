@@ -41,6 +41,9 @@ DEFAULTS = {
     },
     "hve": {"rpi": False, "folder": ""},
     "second_opinion": {"risks": []},
+    "copilot_review": {"on": False, "effort": "lite", "max_reviews": 3, "timeout_minutes": 20},
+    "preview": {"run": "", "cwd": ".", "url": "http://127.0.0.1:{port}", "pages": ["/"], "wait_seconds": 60,
+                "capture": ""},
     "surface_reviewers": {"ui": ["ux", "ui"], "security": ["security"]},
     "agent_timeout_minutes": {"default": 30, "builder": 120},
     "agent_max_credits": {"default": 500, "builder": 3000},
@@ -61,8 +64,12 @@ DEFAULTS = {
                "links": [], "unset_env": [], "timeout_minutes": 60},
 }
 # Sections whose keys are fixed, so an unknown one is a typo worth stopping for.
-FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox", "second_opinion")
+FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox",
+         "second_opinion", "preview", "copilot_review")
 EVENTS = (*DEFAULTS["notify"]["on"], "finished")
+
+# What GitHub says a review costs on average, in credits. The real cost can't be read.
+REVIEW_CREDITS = {"lite": 25, "balanced": 150, "max": 1000}
 
 STEP = {"cwd": ".", "python": ".venv", "timeout_minutes": 60}
 CHECK_NAMES = {"python", "main", "file", "files"}
@@ -242,6 +249,21 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
     need(type(config["hve"]["rpi"]) is bool, "hve.rpi must be true or false.")
     need(isinstance(config["hve"]["folder"], str), "hve.folder must be text.")
     need(config["merge"]["method"] in ("merge", "squash", "rebase"), "merge.method must be merge, squash or rebase.")
+    review = config["copilot_review"]
+    need(type(review["on"]) is bool, "copilot_review.on must be true or false.")
+    need(review["effort"] in REVIEW_CREDITS, f"copilot_review.effort must be {', '.join(REVIEW_CREDITS)}.")
+    for key in ("max_reviews", "timeout_minutes"):
+        need(type(review[key]) is int and review[key] >= 1, f"copilot_review.{key} must be a whole number, 1 or more.")
+    preview = config["preview"]
+    for key, names in (("run", {"port", "main"}), ("capture", {"port", "main", "url", "folder"})):
+        preview[key] = argv(preview[key], f"preview.{key}") if preview[key] else []
+        _known(preview[key], names, f"preview.{key}")
+    _known([preview["url"]], {"port"}, "preview.url")
+    need(re.match(r"http://(127\.0\.0\.1|localhost)[:/]", preview["url"] + "/"),
+         "preview.url must be on this computer, as in http://127.0.0.1:{port}.")
+    _strings(preview["pages"], "preview.pages")
+    need(type(preview["wait_seconds"]) is int and preview["wait_seconds"] > 0,
+         "preview.wait_seconds must be a whole number, 1 or more.")
     _strings(config["second_opinion"]["risks"], "second_opinion.risks")
     unknown = set(config["second_opinion"]["risks"]) - set(RISKS)
     need(not unknown, f"second_opinion.risks has {', '.join(sorted(unknown))}. It can hold {', '.join(RISKS)}.")

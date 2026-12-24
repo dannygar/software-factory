@@ -27,7 +27,8 @@ the steps in order, change only the files named here, and ask before committing.
 | `.github/skills/factory/SKILL.md` | The `/factory` command in Copilot |
 
 Roles: `intake`, `breakdown` (cuts up a BRD or PRD), `spec`, `builder`, `reviewer-code`, `reviewer-ux`, `reviewer-ui`,
-`reviewer-security`, `approver`. With `hve.rpi` on, also `researcher` and `critic`.
+`reviewer-security`, `approver`. With `hve.rpi` on, also `researcher` and `critic`. With `second_opinion`, also
+`reviewer-rubber-duck`.
 
 ## Path patterns
 
@@ -148,6 +149,52 @@ A merge on GitHub counts at any stage. It deploys by itself only when the merged
   can't see. The defaults cover pushing, `gh`, cloud tools, and names such as `AWS_*` and `*_TOKEN`. To lift one, name it
   in `allowed_commands` or `visible_env`; for example, `"visible_env": ["NPM_TOKEN"]` for a private registry.
 
+## Stronger reviews
+
+### A second opinion
+
+```json
+"second_opinion": { "risks": ["medium", "high"] }
+```
+
+A reviewer from another model family questions the assumptions behind a change. `factory init` writes this; without it, or
+with an empty list, there's none. Its model is `reviewer-rubber-duck` under `models`, `gpt-6.2-sol` by default. When your
+account doesn't have that model, jobs go on without a second opinion and say so.
+
+### Pictures of the page
+
+```json
+"preview": {
+  "run": "npm run dev -- --port {port}", "cwd": ".", "url": "http://127.0.0.1:{port}",
+  "pages": ["/", "/orders"], "wait_seconds": 60, "capture": ""
+}
+```
+
+- Before a UX or UI review, the factory starts the branch's app with `run`, waits until `url` answers, and takes a picture of
+  each page at 1280 and 390 pixels wide. Then it ends the app and puts the checkout back as it was.
+- The app gets a free port as `{port}` and in `PORT`. It runs like a check, without your sign-ins. Give it test data.
+- It needs Edge, Chrome or Chromium. The browser gets an empty profile each time.
+- An app that forbids frames, with `X-Frame-Options` or `frame-ancestors`, gets no phone picture.
+- For pages behind a sign-in, or that need clicks, write your own `capture` command. It gets `{url}`, `{port}` and
+  `{folder}`, and leaves `.png` files in that folder.
+- This isn't a test. When there are no pictures, the reviewers judge the code and are told why.
+
+### GitHub Copilot's review
+
+```json
+"copilot_review": { "on": true, "effort": "lite", "max_reviews": 3, "timeout_minutes": 20 }
+```
+
+- After the factory's own reviewers pass, GitHub Copilot reviews the pull request. The builder fixes or declines each
+  comment. The factory replies, closes Copilot's comments, and asks for a review of the new commit.
+- After `max_reviews` reviews, comments that are still open come to you. So does a job that Copilot can't review.
+- Turn on Copilot code review for the account that owns the repository first. GitHub bills it: on average $0.25 (`lite`),
+  $1.50 (`balanced`) or $10 (`max`) for each review, plus Actions minutes. The factory can't read the real cost, so it
+  counts 25, 150 or 1,000 credits toward your limits.
+- Copilot takes its instructions from the branch. So a person always merges changes to `REVIEW.md` and `.github/`.
+- With `on: false`, comments by people still count. Only those who may write to the repository are heard, and an approval
+  with a kind word isn't a request. `max_reviews` limits these rounds too.
+
 ## The sandbox
 
 ```json
@@ -244,5 +291,5 @@ urllib.request.urlopen(request, timeout=30)
 
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
-An older version refuses settings it doesn't know. Before you go back to one, remove those that came later: `sandbox`
-came with 0.2.5, `limits` and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.
+An older version refuses settings it doesn't know. Before you go back to one, remove those that came later: `second_opinion`,
+`preview` and `copilot_review` came with 0.2.6, `sandbox` with 0.2.5, `limits` and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

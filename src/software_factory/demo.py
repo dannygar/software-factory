@@ -131,6 +131,11 @@ class DemoWorld:
         self.ci_results: list[list[dict]] = []
         self.fail_deploys: list[str] = []
         self.leftovers = ""
+        # What stands on each PR, what Copilot says in its next reviews, and why it can't.
+        self.talk: dict[int, list[dict]] = {}
+        self.copilot_says: list[list[dict]] = []
+        self.reviewed_heads: set[str] = set()
+        self.no_copilot = ""
         self.spent: dict[str, float] = {}
 
     def _pause(self, job_id: str, factor: float = 1.0) -> None:
@@ -207,6 +212,24 @@ class DemoWorld:
     def close_pr(self, number):
         self.prs[number]["state"] = "CLOSED"
 
+    def ask_copilot(self, number, effort):
+        self.calls.append(("copilot", number, effort))
+        self.reviewed_heads.add(self.prs[number]["head"])
+        self.talk.setdefault(number, []).extend(self.copilot_says.pop(0) if self.copilot_says else [])
+        return self.no_copilot, False
+
+    def copilot_reviewed(self, number, head):
+        return head in self.reviewed_heads
+
+    def comments(self, number):
+        return [dict(comment) for comment in self.talk.get(number, []) if not comment.get("resolved")]
+
+    def answer_comment(self, number, comment, text):
+        self.calls.append(("answer", number, comment["id"], text))
+        for known in self.talk[number]:
+            if known["id"] == comment["id"]:
+                known.update(answered=True, resolved=comment["copilot"])
+
     def ci(self, number):
         self._pause(self.prs[number]["job"], 0.5)
         return self.ci_results.pop(0) if self.ci_results else [{"name": "Tests", "bucket": "pass", "link": ""}]
@@ -251,6 +274,9 @@ class DemoWorld:
         return self.heads[str(worktree)]
 
     def dirty(self, worktree):
+        return ""
+
+    def restore(self, worktree, head):
         return ""
 
     def ahead(self, worktree):
@@ -311,7 +337,7 @@ class DemoWorld:
         return self._agent(**call) if "role" in call else self._checks(**call)
 
     def _agent(self, *, job_id, role, model, prompt_file, extra_dir, cwd, log, writes=False, session=None,
-               judge=False, credits=None):
+               judge=False, credits=None, pictures=()):
         self.calls.append(("agent", job_id, role, model))
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(f"[demo] {role} on {model}\nReading the code...\n", encoding="utf-8")

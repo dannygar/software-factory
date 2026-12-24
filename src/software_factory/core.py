@@ -48,14 +48,20 @@ RISKS = ("low", "medium", "high")
 # resume: the error that the job goes on from, the agents it matters to, and how many runs there were by then.
 # more_credits: what a person allowed beyond the job limit, and at_limit: it stopped there. hold: the session that
 # waits for credits, when today's are used up. notified: what the operator was told about its state now.
+# talk: the comments on the PR. requests counts Copilot's reviews and rounds the rounds for comments, both since a
+# person last asked for a round. reviewed is the commit that Copilot saw last, asked what the builder has to answer,
+# answers what it said, and old what was answered before. open_comments: how many wait while a person decides.
 ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
          "follow_ups": [], "landed": False, "notices": {}, "left_out": "", "left_issue": None,
          "suggestions": [], "evidence": False, "hve": [], "resume": None, "more_credits": 0,
-         "at_limit": False, "hold": None, "notified": None}
+         "at_limit": False, "hold": None, "notified": None,
+         "talk": {"requests": 0, "rounds": 0, "reviewed": None, "asked": [], "answers": {}, "old": []},
+         "open_comments": 0}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
-ALWAYS_GUARDED = ("factory/*", ".github/*", ".claude/*", ".agents/*", "*agents.md", "*claude.md", "*gemini.md")
+ALWAYS_GUARDED = ("factory/*", ".github/*", ".claude/*", ".agents/*", "*agents.md", "*claude.md", "*gemini.md",
+                  "review.md", "*/review.md")
 
 
 class FactoryError(Exception):
@@ -64,12 +70,16 @@ class FactoryError(Exception):
     credits: float | None = None  # what an agent's session had used when its run failed, if Copilot said so
 
 
+# Copilot takes no lower cap, so an agent can't start with less than this.
+LEAST_CREDITS = 30
+
+
 class LimitReached(FactoryError):
     """No credits are left for another agent: ``job`` for this job, or ``session``, which waits for today's."""
 
-    def __init__(self, message: str, session: str | None = None):
+    def __init__(self, message: str, session: str | None = None, need: int = 0):
         super().__init__(message)
-        self.session = session
+        self.session, self.need = session, need or LEAST_CREDITS
 
 
 class Stopped(FactoryError):
@@ -83,10 +93,6 @@ def now() -> str:
 def agent_cap(config: dict, role: str) -> int:
     limits = config["agent_max_credits"]
     return limits.get(role, limits["default"])
-
-
-# Copilot takes no lower cap, so an agent can't start with less than this.
-LEAST_CREDITS = 30
 
 
 def costs(runs: list[dict], going_on: str | None = None) -> list[float]:
@@ -321,7 +327,7 @@ class Store:
             job["waiting"] = None
             job["error"] = None
             job["resume"] = None
-            job.update({"at_limit": False, "hold": None, **fields})
+            job.update({"at_limit": False, "hold": None, "open_comments": 0, **fields})
             job["stage"] = stage
             step = {"stage": stage, "at": now(), "note": note}
             job["history"].append({**step, "reasons": reasons} if reasons else step)
@@ -340,15 +346,22 @@ class Store:
     def files(self, job_id: str) -> list[dict]:
         folder = self.folder(job_id)
         # skills/ holds what an agent was told to read, not what the job wrote.
-        found = [p for p in folder.rglob("*") if p.is_file() and p.suffix in (".md", ".log")
+        found = [p for p in folder.rglob("*") if p.is_file() and p.suffix in (".md", ".log", ".png")
                  and p.relative_to(folder).parts[0] != "skills"]
         found.sort(key=lambda p: p.stat().st_mtime)
         return [{"name": p.relative_to(folder).as_posix(), "size": p.stat().st_size} for p in found]
 
     def read_file(self, job_id: str, name: str) -> str:
-        if name not in {entry["name"] for entry in self.files(job_id)}:
+        return self._known(job_id, name, name.endswith(".png")).read_text(encoding="utf-8", errors="replace")
+
+    def read_picture(self, job_id: str, name: str) -> bytes:
+        return self._known(job_id, name, not name.endswith(".png")).read_bytes()
+
+    def _known(self, job_id: str, name: str, wrong_kind: bool) -> Path:
+        """A file that a job lists, so a name can't lead out of its folder."""
+        if wrong_kind or name not in {entry["name"] for entry in self.files(job_id)}:
             raise FactoryError(f"{job_id} has no file {name}")
-        return (self.folder(job_id) / name).read_text(encoding="utf-8", errors="replace")
+        return self.folder(job_id) / name
 
 
 def _replace(source: Path, target: Path) -> None:
