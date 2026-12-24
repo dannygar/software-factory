@@ -15,12 +15,14 @@ PHASE_OF = {"intake": "research", "planned": "plan", "spec": "plan", "build": "i
             "gate": "implementation", "review": "review", "approve": "review", "merging": "review",
             "deploy": "follow-up", "deploying": "follow-up", "deploy-failed": "follow-up", "done": "follow-up"}
 ASKS = ("needs-info", "needs-human", "planned", "deploy", "deploy-failed")
-ROLES = {"intake": "research", "breakdown": "research", "researcher": "research", "spec": "plan", "critic": "plan",
-         "builder": "implementation", "setup": "implementation", "approver": "review"}
+ROLES = {"intake": "research", "breakdown": "research", "challenger": "research", "researcher": "research",
+         "spec": "plan", "critic": "plan", "builder": "implementation", "setup": "implementation", "refiner": "review",
+         "approver": "review"}
 # What to read, in this order. Everything else is a file to look up.
-REPORTS = {"research": ("issue.md", "intake.md", "research.md"), "plan": ("breakdown.md", "spec.md", "critique.md"),
+REPORTS = {"research": ("issue.md", "intake.md", "challenge.md", "research.md"),
+           "plan": ("breakdown.md", "spec.md", "critique.md"),
            "implementation": ("build.md", "checks.md"),
-           "review": ("pictures.md", "review-", "comments.md", "decision.md", "merge-checks.md")}
+           "review": ("pictures.md", "review-", "refine.md", "comments.md", "decision.md", "merge-checks.md")}
 
 
 def phases(job: dict, files: list[str], live: bool) -> list[dict]:
@@ -38,6 +40,8 @@ def phases(job: dict, files: list[str], live: bool) -> list[dict]:
     states, notes = _states(job, steps, where, keys, live), _notes(job, steps, files)
     if "review" in notes and states.get("review") == "done":
         states["review"] = "skipped"
+    if "plan" in notes:
+        states["plan"] = "skipped"
     ran = {key: {number for number, phase in zip(rounds, where) if phase == key and number}
            for key in ("implementation", "review")}
     groups = _groups(job, files, max(rounds), ran)
@@ -71,8 +75,12 @@ def _states(job: dict, steps: list[dict], where: list[str], keys: list[str], liv
 
 def _notes(job: dict, steps: list[dict], files: list[str]) -> dict[str, str]:
     notes, stages = {}, [step["stage"] for step in steps]
-    if "spec" in stages and "research.md" not in files:
+    if job["profile"] in ("express", "standard") and "research.md" not in files:
+        notes["research"] = f"No separate research ran, because it's {job['profile']} work."
+    elif "spec" in stages and "research.md" not in files and not job["profile"]:
         notes["research"] = "No separate research ran. That's part of HVE Core's RPI, which this job doesn't use."
+    if "build" in stages and "spec" not in stages:
+        notes["plan"] = "It's small work, so intake's scope and criteria are the plan."
     early = "The pull request was merged on GitHub before this was finished."
     for stage, after in zip(stages, stages[1:]):
         if after == "deploy" and stage in ("build", "gate"):
@@ -119,6 +127,8 @@ def _place(name: str) -> tuple[str, int, str]:
     number, short = (int(round_file[1]), round_file[2]) if round_file else (0, name)
     if short.startswith(("build.", "checks.")):
         return "implementation", number, short
+    if short.startswith("earlier/"):
+        return "plan", 0, short
     if round_file or short in ("decision.md", "rules.md"):
         return "review", number, short
     phase = next((phase for phase in ("research", "plan") if short in REPORTS[phase]), "follow-up")

@@ -20,7 +20,7 @@ from .project import PACKAGE
 
 # Which skill each role works by.
 ROLES = {"researcher": "rpi-research", "spec": "rpi-plan", "critic": "rpi-plan-critique", "builder": "rpi-implement",
-         "reviewer-code": "rpi-review"}
+         "reviewer-code": "rpi-review", "challenger": "rpi-challenger", "refiner": "rpi-refine"}
 # The single skill's name for each role's phase, and the files that phase reads.
 PHASES = {
     "researcher": ("research", ("references/research.md", "references/research-waves.md", "templates/research.md")),
@@ -30,7 +30,11 @@ PHASES = {
     "builder": ("implement", ("references/implement.md", "templates/changes-log.md")),
     "reviewer-code": ("review", ("references/review.md", "references/business-alignment.md",
                                  "templates/review-log.md")),
+    "challenger": ("challenge", ("references/challenge.md", "templates/challenge-session.md")),
+    "refiner": ("refine", ("references/refine.md", "templates/refinement-log.md")),
 }
+# Copies from before these skills existed still work. The roles then go by their own briefs.
+LATER = ("challenger", "refiner")
 INSTALL = "copilot plugin marketplace add microsoft/hve-core, then copilot plugin install hve-core@hve-core"
 SEPARATE = (".github/plugins/base/skills/rpi", ".github/skills/rpi", "skills/rpi", "rpi", ".")
 SINGLE = ("plugins/base/skills/rpi", "skills/rpi", "rpi", ".")
@@ -61,7 +65,7 @@ class Source:
 
     @property
     def missing(self) -> list[str]:
-        return sorted({path.relative_to(self.folder).as_posix() for role in ROLES
+        return sorted({path.relative_to(self.folder).as_posix() for role in ROLES if role not in LATER
                        for path in self.files(role).values() if not path.is_file()})
 
     def __str__(self) -> str:
@@ -144,7 +148,7 @@ def load(config: dict, root: Path) -> dict[str, Skill]:
                            f"Install them ({INSTALL}), or set hve.rpi to false in factory/config.json.")
     return {role: Skill(name, {file: path.read_text(encoding="utf-8") for file, path in source.files(role).items()},
                         notes(role, source.single))
-            for role, name in ROLES.items()}
+            for role, name in ROLES.items() if all(path.is_file() for path in source.files(role).values())}
 
 
 def describe(config: dict, root: Path) -> str:

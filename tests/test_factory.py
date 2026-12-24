@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from software_factory import cli, client, hve, sandbox, specs, stats
+from software_factory import cli, client, hve, profiles, sandbox, specs, stats
 from software_factory import deploy as deploying
 from software_factory.core import FactoryError, InstanceLock, Models, Stopped, Store, human_reasons
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
@@ -28,7 +28,7 @@ from software_factory.engine import Engine, quote_issue, read_left_out
 from software_factory.preview import Preview
 from software_factory.project import Project, complete, deploy_choice, load_briefs
 from software_factory.sandbox import Sandbox
-from software_factory.server import Server
+from software_factory.server import DECISIONS, Server
 from software_factory.setup import detect, init
 from software_factory.tools import Agents, Checks, Git, GitHub, Notifier, Processes, Result, extract_report
 
@@ -63,8 +63,8 @@ def settle(engine, job_id):
     while time.monotonic() < deadline:
         engine._start_ready_jobs()
         job = engine.store.get(job_id)
-        resting = job["error"] or job["stage"] in ("needs-info", "needs-human", "deploy", "deploy-failed", "done",
-                                                   "rejected")
+        resting = job["error"] or job["stage"] in ("needs-info", "needs-human", "planned", "deploy", "deploy-failed",
+                                                   "done", "rejected")
         if resting and not engine.live(job_id):
             return job
         time.sleep(0.01)
@@ -1095,7 +1095,8 @@ class TestLimits:
     @pytest.fixture
     def limited(self, world, tmp_path):
         def arrange(job=0, day=0, **changes):
-            return make_engine(world, tmp_path, limits={"job_credits": job, "day_credits": day}, **changes)
+            limits = {"job_credits": job, "day_credits": day, "job_minutes": 0}
+            return make_engine(world, tmp_path, limits=limits, **changes)
         return arrange
 
     @pytest.fixture
@@ -1162,7 +1163,7 @@ class TestLimits:
         assert [cap for role, cap in caps if role == "builder"] == [3000, 3042, 3083]
 
     def test_settings_from_before_have_no_limit(self):
-        assert complete({"name": "x"})["limits"] == {"job_credits": 0, "day_credits": 0}
+        assert complete({"name": "x"})["limits"] == {"job_credits": 0, "day_credits": 0, "job_minutes": 0}
         with pytest.raises(FactoryError, match="limits.job_credits"):
             complete({"limits": {"job_credits": 10}})
 
@@ -1978,6 +1979,12 @@ class TestRpi:
             hve.load(complete({"hve": {"rpi": True}}), tmp_path)
         assert all(part in str(error.value) for part in (without, "9.8.7", str(skills)))
 
+    def test_a_copy_from_before_the_later_skills_still_works(self, plugins, tmp_path):
+        skills = self.publish(plugins / "hve-core" / "hve-core", self.SEPARATE, False)
+        shutil.rmtree(skills / "rpi-challenger")
+        shutil.rmtree(skills / "rpi-refine")
+        assert set(hve.load(complete({"hve": {"rpi": True}}), tmp_path)) == set(hve.ROLES) - set(hve.LATER)
+
     def test_no_skills_and_unknown_ones_are_told_apart(self, plugins, tmp_path):
         config = complete({"hve": {"rpi": True}})
         with pytest.raises(FactoryError, match="copilot plugin install.*set hve.rpi to false"):
@@ -2013,7 +2020,7 @@ class TestRpi:
         assert copies
         for copy_ in copies:
             config = complete({"hve": {"rpi": True, "folder": str(copy_)}})
-            hve.load(config, tmp_path)
+            assert set(hve.load(config, tmp_path)) == set(hve.ROLES)
             source = hve.find(str(copy_))
             if source.single:
                 # The skill's own table says what each phase reads. A file that we don't hand over would be missed.
@@ -2540,6 +2547,148 @@ class FakeChild:
         return None
 
 
+class TestProfiles:
+    PLANNERS = ("challenger", "researcher", "spec", "critic")
+
+    def make(self, world, tmp_path, rated="RISK: low\nSURFACES: ui\nSIZE: normal", **execution):
+        """An engine with profiles, whose intake rates everything alike."""
+        story = world._story
+
+        def tell(role, *rest):
+            report = story(role, *rest)
+            if role == "intake":
+                report = re.sub(r"RISK: .*\nSURFACES: .*\nSIZE: .*", rated, report)
+            return report
+        world._story = tell
+        config = {"execution": {**DEMO["execution"], "profile": "auto", **execution},
+                  "merge": {**DEMO["merge"], "auto": True}}
+        return make_engine(world, tmp_path, **config)
+
+    def roles(self, world):
+        return [call[2] for call in names(world, "agent")]
+
+    @pytest.mark.parametrize(("rated", "asked", "rules", "chosen"), [
+        ("high none normal", None, {}, "critical"), ("low none wide", None, {}, "thorough"),
+        ("low ui small", None, {}, "express"), ("low security small", None, {}, "standard"),
+        ("medium none small", None, {}, "standard"), ("low none small", "thorough", {}, "thorough"),
+        ("high none small", "standard", {}, "critical"), ("low none small", None, {"profile": "standard"}, "standard"),
+        ("medium none normal", None, {"profile": "express"}, "standard"),
+        ("low none small", None, {"research": "always"}, "standard")])
+    def test_the_rules_choose_and_a_wish_only_goes_deeper(self, rated, asked, rules, chosen):
+        risk, surface, size = rated.split()
+        config = complete({"execution": {"profile": "auto", **rules}})
+        surfaces = [] if surface == "none" else [surface]
+        assert profiles.choose(config, risk, surfaces, size, False, asked)[0] == chosen
+        if chosen == "express":
+            assert profiles.choose(config, risk, surfaces, size, True, asked)[0] == "standard"  # a part of a spec
+
+    def test_a_project_without_profiles_works_as_before(self, engine, world):
+        job = run(engine, 101)
+        assert job["profile"] is None and job["stage"] == "deploy"
+        assert self.roles(world) == ["intake", "spec", "builder", *self.roles(world)[3:6], "approver"]
+        with pytest.raises(FactoryError, match="can't be worked on"):
+            engine.set_profile(job["id"], "thorough")
+
+    @pytest.mark.parametrize(("rated", "planners", "refined"), [
+        ("RISK: low\nSURFACES: none\nSIZE: small", (), False),
+        ("RISK: medium\nSURFACES: none\nSIZE: normal", ("spec",), False),
+        ("RISK: medium\nSURFACES: none\nSIZE: wide", ("researcher", "spec", "critic"), True),
+        ("RISK: high\nSURFACES: none\nSIZE: small", PLANNERS, True)])
+    def test_each_profile_runs_its_own_steps(self, world, tmp_path, rated, planners, refined):
+        engine = self.make(world, tmp_path, rated)
+        job = run(engine, 106)
+        if "high" in rated:
+            assert job["stage"] == "planned" and "builder" not in self.roles(world)
+            engine.approve_plan(job["id"], job["plan"])
+            job = settle(engine, job["id"])
+            assert job["stage"] == "needs-human"  # a plan's approval says nothing about the merge
+        ran = self.roles(world)
+        assert tuple(role for role in ran if role in self.PLANNERS) == planners
+        assert ran.count("refiner") == refined and "builder" in ran and "reviewer-code" in ran
+        spec = engine.store.read_file(job["id"], "spec.md")
+        assert ("intake's scope is the plan" in spec) == (not planners)
+
+    def test_the_refiner_is_heard_once_and_may_be_turned_down(self, world, tmp_path):
+        engine = self.make(world, tmp_path, "RISK: medium\nSURFACES: none\nSIZE: wide")
+        story = world._story
+        world._story = lambda role, *rest: ("VERDICT: CHANGES\n\n## Blocking\n1. RF-001: drop the flag."
+                                            if role == "refiner" else story(role, *rest))
+        agent = world._agent
+
+        def declines(**call):
+            before = dict(world.heads)
+            run = agent(**call)
+            if call["role"] == "builder" and self.roles(world).count("builder") == 2:
+                world.heads.update(before)  # it commits nothing
+            return run
+        world._agent = declines
+        job = run(engine, 106)
+        assert job["stage"] in ("deploy", "done") and job["round"] == 2
+        assert self.roles(world).count("refiner") == 1 and self.roles(world).count("reviewer-code") == 2
+
+    def test_a_check_can_be_only_for_deep_work(self, tmp_path):
+        config = complete({"checks": [{"name": "unit", "paths": ["*"], "run": "a"},
+                                      {"name": "load", "paths": ["*"], "run": "b", "profiles": ["critical"]}]})
+        checks = Checks(Processes(), config, dict, tmp_path, tmp_path)
+        seen = {profile: [check["name"] for check, _ in checks.plan(tmp_path, ["x.py"], profile)]
+                for profile in ("standard", "critical", None)}
+        assert seen == {"standard": ["unit"], "critical": ["unit", "load"], None: ["unit", "load"]}
+        with pytest.raises(FactoryError, match="profiles has deep"):
+            complete({"checks": [{"name": "a", "paths": ["*"], "run": "a", "profiles": ["deep"]}]})
+
+    def test_a_plan_is_built_only_as_it_was_approved(self, world, tmp_path):
+        engine = self.make(world, tmp_path, "RISK: high\nSURFACES: none\nSIZE: normal")
+        job = run(engine, 106)
+        with pytest.raises(FactoryError, match="not with a breakdown"):
+            engine.accept_breakdown(job["id"])
+        engine.store.write(job["id"], "spec.md", "SPEC: READY\n\n## Summary\n- Something else.")
+        with pytest.raises(FactoryError, match="changed since you opened it"):
+            engine.approve_plan(job["id"], job["plan"])
+        engine.feedback(job["id"], "Keep the old address working.")
+        again = settle(engine, job["id"])
+        assert again["stage"] == "planned" and again["plan"] == job["plan"]  # the demo writes the same plan again
+        assert self.roles(world) == ["intake", *self.PLANNERS, "spec", "critic"]  # not intake, doubts or research
+        prompt = (engine.store.folder(job["id"]) / "prompts" / "spec.md").read_text(encoding="utf-8")
+        assert "feedback-1.md" in prompt and "Something else" in engine.store.read_file(job["id"], "earlier/spec-1.md")
+        engine.follow_up(job["id"], "And the new one.")  # while it waits, that changes the plan too
+        assert settle(engine, job["id"])["feedback"] == 2
+
+    @pytest.mark.parametrize(("lines", "becomes", "planners"), [
+        (201, "standard", ["spec"]), (900, "thorough", ["researcher", "spec", "critic"]), (200, "express", [])])
+    def test_a_change_that_outgrows_its_profile_gets_what_it_skipped(self, world, tmp_path, lines, becomes, planners):
+        engine = self.make(world, tmp_path, "RISK: low\nSURFACES: none\nSIZE: small")
+        world.sizes[106] = lines
+        job = run(engine, 106)
+        ran = self.roles(world)
+        assert (job["profile"], [role for role in ran if role in self.PLANNERS]) == (becomes, planners)
+        # No reviewer saw round one, and nothing from it counts for round two.
+        assert job["round"] == (2 if planners else 1) and ran.count("reviewer-code") == 1
+        assert ran.index("reviewer-code") > len(ran) - 1 - ran[::-1].index("builder")
+
+    def test_a_guarded_file_makes_it_critical_and_waits(self, world, tmp_path):
+        engine = self.make(world, tmp_path)
+        engine.config["human_required"] = {**DEMO["human_required"], "paths": ["docs-site/*"]}
+        job = run(engine, 106)
+        assert (job["stage"], job["profile"], job["risk"]) == ("planned", "critical", "high")
+        assert job["pr_url"] in job["waiting"] and self.roles(world).count("builder") == 1
+        engine.approve_plan(job["id"], job["plan"])
+        assert settle(engine, job["id"])["stage"] == "needs-human"
+
+    def test_a_job_stops_at_its_time_limit(self, world, tmp_path):
+        engine = make_engine(world, tmp_path, limits={"job_credits": 0, "day_credits": 0, "job_minutes": 10})
+        agent, allowed = world._agent, []
+
+        def slow(**call):
+            allowed.append(call["minutes"])
+            engine.store.update(call["job_id"], lambda job: job.update(worked=job["worked"] + 5 * 60))
+            return agent(**call)
+        world._agent = slow
+        job = run(engine, 101)
+        assert (job["at_limit"], allowed) == ("time", [10, 5]) and "10 minutes of work" in job["error"]
+        engine.allow_time(job["id"], 600)
+        assert settle(engine, job["id"])["stage"] == "deploy"
+
+
 class TestServer:
     @pytest.fixture
     def server(self, engine):
@@ -2580,6 +2729,25 @@ class TestServer:
         project.config["repo"] = "me/other"
         with pytest.raises(FactoryError, match="belongs to the factory for example/shop"):
             cli.add(parse(issue=102, title=None, body_file=None, deploy=None))
+
+    def test_only_a_browser_that_the_factory_opened_can_approve(self, server, engine):
+        good = {"X-Factory-Token": server.token, "Content-Type": "application/json"}
+        opened = []
+        server.show = opened.append
+        for name in DECISIONS:
+            status, body = self.ask(server, "POST", f"/api/{name}", {}, **good)
+            assert status == 403 and json.loads(body)["locked"]
+        status, body = self.ask(server, "POST", "/api/open", {}, **good)
+        ticket = opened[0].rsplit("#unlock-", 1)[1]
+        assert status == 200 and ticket not in body  # whoever asked doesn't get it
+        assert self.ask(server, "POST", "/api/open", {}, **good)[0] == 409
+        key = json.loads(self.ask(server, "POST", "/api/unlock", {"ticket": ticket}, **good)[1])["result"]
+        may = {**good, "X-Factory-Key": key}
+        assert self.ask(server, "POST", "/api/allow-today", {"credits": 500}, **may)[0] == 200
+        assert json.loads(self.ask(server, "GET", "/api/state", **may)[1])["unlocked"]
+        # A second use means that someone else saw the address, so nobody may approve any more.
+        assert self.ask(server, "POST", "/api/unlock", {"ticket": ticket}, **good)[0] == 409
+        assert self.ask(server, "POST", "/api/allow-today", {"credits": 500}, **may)[0] == 403
 
     def test_quit_stops_the_server(self, server):
         assert self.ask(server, "POST", "/api/quit", {}, **{"Content-Type": "application/json"})[0] == 403

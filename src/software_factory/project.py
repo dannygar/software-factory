@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .core import LEAST_CREDITS, RISKS, FactoryError
+from .core import LEAST_CREDITS, PROFILES, RISKS, FactoryError
 
 PACKAGE = Path(__file__).resolve().parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -29,6 +29,7 @@ DEFAULTS = {
     "labels": {"queue": "factory", "needs_info": "factory:needs-info", "needs_human": "factory:needs-human"},
     "models": {
         "intake": "claude-opus-5.6",
+        "challenger": "claude-opus-5.6",
         "researcher": "claude-sonnet-5.6",
         "spec": "claude-opus-5.6",
         "critic": "claude-opus-5.6",
@@ -38,8 +39,11 @@ DEFAULTS = {
         "reviewer-ui": "claude-haiku-5.5",
         "reviewer-security": "claude-opus-5.6",
         "reviewer-rubber-duck": "gpt-6.2-sol",  # not from the builder's family, so it doubts other things
+        "refiner": "claude-sonnet-5.6",
         "approver": "claude-opus-5.6",
     },
+    "execution": {"profile": "off", "research": "adaptive", "critique": "adaptive", "refine": "adaptive",
+                  "express_max_lines": 200, "standard_max_lines": 800},
     "hve": {"rpi": False, "folder": ""},
     "decisions": {"folder": "docs/adr", "write": False},
     "second_opinion": {"risks": []},
@@ -50,7 +54,7 @@ DEFAULTS = {
     "agent_timeout_minutes": {"default": 30, "builder": 120},
     "agent_max_credits": {"default": 500, "builder": 3000},
     "sandbox": {"builder": False, "read": [], "write": [], "deny": []},
-    "limits": {"job_credits": 0, "day_credits": 0},
+    "limits": {"job_credits": 0, "day_credits": 0, "job_minutes": 0},
     "notify": {"command": [], "on": ["question", "decision", "stopped", "quiet", "limit", "deploy", "deploy-failed"]},
     "blocked_commands": ["git push", "gh", "az", "azd", "aws", "gcloud", "kubectl", "terraform", "docker"],
     "allowed_commands": [],
@@ -67,7 +71,7 @@ DEFAULTS = {
 }
 # Sections whose keys are fixed, so an unknown one is a typo worth stopping for.
 FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox",
-         "second_opinion", "preview", "copilot_review", "decisions")
+         "second_opinion", "preview", "copilot_review", "decisions", "execution")
 EVENTS = (*DEFAULTS["notify"]["on"], "finished")
 
 # What GitHub says a review costs on average, in credits. The real cost can't be read.
@@ -140,12 +144,16 @@ def _known(command: list[str], names: set[str], where: str) -> None:
          f"{where}: {{files}} has to be an argument of its own.")
 
 
-def _steps(entries, section: str, names: set[str], required: set[str]) -> list[dict]:
+def _steps(entries, section: str, names: set[str], required: set[str], optional: set[str] = frozenset()) -> list[dict]:
     need(isinstance(entries, list), f"{section} must be a list.")
     steps = []
     for index, entry in enumerate(entries):
         where = f"{section}[{index}]"
-        _keys(entry, where, required, set(STEP))
+        _keys(entry, where, required, set(STEP) | optional)
+        if "profiles" in entry:
+            _strings(entry["profiles"], f"{where}.profiles")
+            unknown = set(entry["profiles"]) - set(PROFILES)
+            need(not unknown, f"{where}.profiles has {', '.join(sorted(unknown))}. It can hold {', '.join(PROFILES)}.")
         step = {**STEP, **entry}
         run = [step["run"]] if isinstance(step["run"], str) else step["run"]
         need(isinstance(run, list) and run, f"{where}.run must be a command or a list of commands.")
@@ -236,8 +244,16 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
     for key in ("concurrency", "max_rounds", "stall_minutes"):
         need(type(config[key]) is int and config[key] >= 1, f"{key} must be a whole number, 1 or more.")
     for key, value in config["limits"].items():
-        need(type(value) is int and (value == 0 or value >= LEAST_CREDITS),
-             f"limits.{key} must be a whole number, {LEAST_CREDITS} or more, or 0 for no limit.")
+        least = 1 if key == "job_minutes" else LEAST_CREDITS
+        need(type(value) is int and (value == 0 or value >= least),
+             f"limits.{key} must be a whole number, {least} or more, or 0 for no limit.")
+    depth = config["execution"]
+    known = ("off", "auto", *PROFILES)
+    need(depth["profile"] in known, f"execution.profile must be {', '.join(known)}.")
+    for key in ("research", "critique", "refine"):
+        need(depth[key] in ("adaptive", "always", "never"), f"execution.{key} must be adaptive, always or never.")
+    for key in ("express_max_lines", "standard_max_lines"):
+        need(type(depth[key]) is int and depth[key] >= 1, f"execution.{key} must be a whole number, 1 or more.")
     need(type(config["sandbox"]["builder"]) is bool, "sandbox.builder must be true or false.")
     for key in ("read", "write", "deny"):
         _strings(config["sandbox"][key], f"sandbox.{key}")
@@ -289,7 +305,7 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
     config["blocked_commands"] = [name for name in config["blocked_commands"]
                                   if name not in config["allowed_commands"]]
     config["setup"] = _steps(config["setup"], "setup", SETUP_NAMES, {"run"})
-    config["checks"] = _steps(config["checks"], "checks", CHECK_NAMES, {"name", "paths", "run"})
+    config["checks"] = _steps(config["checks"], "checks", CHECK_NAMES, {"name", "paths", "run"}, {"profiles"})
     config["deploy"] = _deploy(config["deploy"])
     config["repo"] = config["repo"] or repo
     config["name"] = config["name"] or config["repo"].rsplit("/", 1)[-1]

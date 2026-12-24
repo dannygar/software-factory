@@ -23,7 +23,7 @@ from .server import Server
 from .setup import NEW_LIMITS
 from .setup import init as init_project
 from .tools import (Agents, Checks, Git, GitHub, Notifier, Processes, copilot_command, die_with_us, list_models,
-                    program, venv_python)
+                    program, show, venv_python)
 
 DEMO_PORT = 8699
 HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
@@ -36,6 +36,7 @@ HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
   factory serve --demo      try it with pretend work, in any folder
   factory add --issue 53    build an issue, starting the factory if needed
   factory add --spec FILE   build a Spec Kit tasks.md, or break down a BRD or PRD
+  factory open              open the dashboard in a browser that can approve
   factory status            list the jobs
   factory stats             what jobs cost, where they fail, and what each reviewer finds
   factory tell JOB --text-file FILE
@@ -92,7 +93,11 @@ def serve(args) -> int:
     address = f"http://localhost:{server.port}/"
     print(f"Dashboard: {address}{' (demo)' if args.demo else ''}\nPress Ctrl+C to stop.", flush=True)
     if not args.no_browser:
-        webbrowser.open(address)
+        webbrowser.open(server.address(10) if server.guarded else address)
+    elif server.guarded and sys.stdout.isatty():
+        # Only to a person's terminal: a log can be read by the agents that must not have this.
+        print(f"To approve in a browser, open this address in it once: {server.address(10)}", flush=True)
+    server.show = show
     die_with_us()  # after the browser opens, so it isn't one of ours
     threading.Thread(target=engine.loop, name="engine", daemon=True).start()
     try:
@@ -175,6 +180,17 @@ def tell(args) -> int:
     factory = client.connect(found) or client.start(found)
     print(factory.act("tell", job_id=args.job, text=text, now=args.now))
     print(f"Dashboard: {factory.address}")
+    return 0
+
+
+def open_dashboard(_args) -> int:
+    found = project()
+    factory = client.connect(found)
+    if factory:
+        factory.act("open")
+    else:
+        client.start(found)
+    print("Opened the dashboard in your browser. That browser can approve plans, merges and deploys.")
     return 0
 
 
@@ -461,6 +477,7 @@ def main() -> int:
     for name, run, text in (("init", init, "set up this project"),
                             ("check", check, "run every check on a fresh checkout"),
                             ("status", status, "list the jobs"),
+                            ("open", open_dashboard, "open the dashboard in a browser that can approve"),
                             ("stop", stop, "stop a background factory"), ("guide", guide, "print the setup guide")):
         commands.add_parser(name, help=text).set_defaults(run=run)
     # Windows consoles and pipes may not be UTF-8, and issue titles can hold anything.

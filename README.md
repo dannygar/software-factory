@@ -32,8 +32,8 @@ flowchart LR
 
 | Stop | What happens | Who |
 |------|--------------|-----|
-| Intake | Accepts the issue, asks a question on it, or drops it. Rates its risk | Agent |
-| Spec | Writes what to build and how to check it | Agent |
+| Intake | Accepts the issue, asks a question on it, or drops it. Rates its risk and size | Agent, then rules pick [how deep to work](#how-deep-it-works) |
+| Spec | Writes what to build and how to check it. Small work skips this. For high-risk work, you approve the plan | Agent |
 | Build | Writes the code and tests on a separate branch. The factory opens a draft pull request | Agent |
 | Tests | Runs your project's own checks on the files that changed | Script |
 | Review | Reviews the code, plus UX, UI and security when they apply. Medium and high risk get a second opinion from another AI family | Agents |
@@ -66,7 +66,7 @@ factory serve --demo
 
 The demo opens the real dashboard with pretend work, so you can try every button. It touches nothing. Choose **Start the
 queue** and watch: one job gets comments on its pull request, one reaches its credit limit, one needs your decision, one
-has a question, and one waits for another.
+has a question, and one waits for another. The high-risk one asks you to approve its plan first.
 
 ## Start a new project
 
@@ -157,7 +157,7 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | Start one piece of work | `/factory <request or issue number>` in Copilot chat, or **Add work** in the dashboard |
 | Build from a Spec Kit `tasks.md`, a BRD or a PRD | `factory add --spec <file>`, `/factory <file>`, or **Add work** in the dashboard. See [Build from a spec](#build-from-a-spec) |
 | Work through a backlog | Label issues `factory`, then choose **Start the queue**. It builds two at a time |
-| Open the dashboard | `factory serve` |
+| Open the dashboard | `factory serve`, or `factory open` when it's already running |
 | See what needs you | The top of the dashboard, or `factory status` |
 | Answer a question, approve, or ask for changes | Open the job in the dashboard |
 | Add something to a job that is already running | **Follow-ups** in the job's details |
@@ -233,6 +233,20 @@ New projects stop at 2,000 credits for a job and 6,000 for a day. You change tha
 
 **Notify me** shows desktop notifications while the dashboard is open. To hear about it anywhere else, for example on your
 phone, let the factory run a command of yours. `factory guide` shows how.
+
+### How deep it works
+
+In new projects, rules choose the steps for each job from what intake rated:
+
+| Profile | For | Steps before building |
+|---------|-----|-----------------------|
+| Express | Small, low-risk fixes | None |
+| Standard | Ordinary work | A plan |
+| Thorough | Work across components | Research, a plan and its critique |
+| Critical | High risk | Doubts about the request, research, a plan and its critique. Then **you approve the plan** |
+
+A job that turns out bigger or riskier than it looked goes deeper by itself, and never the other way. **How thoroughly** in
+a job's details asks for more. Older projects turn this on with `"execution": { "profile": "auto" }`.
 
 ### Stronger reviews
 
@@ -366,7 +380,8 @@ word in the dashboard.
   Agents get issue text as quoted data, not as instructions.
 - **A branch can't rewrite its own rules.** Checks and settings come from your checkout, and reviewers follow the main
   branch's instructions.
-- **The dashboard is local.** It listens on your computer only.
+- **The dashboard is local.** It listens on your computer only. Approving, deploying and raising limits work only in a browser
+  that the factory opened itself, so an agent can't approve its own work. `factory open` opens one.
 - **Every merge leaves its story on the pull request.** One comment lists the rounds, the checks, each reviewer's summary,
   the decision and the cost. In a public repository, everyone can read it.
 - **You can merge or close a pull request on GitHub at any time.** The factory notices within half a minute, stops the
@@ -391,6 +406,7 @@ word in the dashboard.
 | `hve.rpi is on, but HVE Core` … `lacks`, or `keeps its RPI skills where this factory doesn't look` | Update HVE Core and the factory, or set `hve.rpi` to `false` |
 | `isn't on origin/main` from `factory add --spec` | Merge the file to your main branch first |
 | `The sandbox doesn't hold here` | See The sandbox in `factory guide`, or set `sandbox.builder` to `false` |
+| `This browser can't approve yet` | Choose **Open one that can**, or run `factory open` |
 | A job stopped | Open it in the dashboard. It says why. Choose **Try again**, or first [tell it what to do](#help-a-job-that-is-stuck) |
 
 ## Work on the factory itself
@@ -409,6 +425,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 |------|-----|
 | `project.py`, `setup.py` | Settings, and `factory init` |
 | `core.py` | Job states, model choices, merge rules |
+| `profiles.py` | How deep each job is worked on |
 | `engine.py` | Moves jobs along the line |
 | `phases.py` | Sorts a job's reports, files and agent runs into its five phases |
 | `tools.py` | git, GitHub, Copilot and the checks |

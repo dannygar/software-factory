@@ -1,4 +1,8 @@
-"""The dashboard's local web server. Loopback only, and every change needs this page's token."""
+"""The dashboard's local web server. Loopback only, and every change needs this page's token.
+
+Any program on this machine can read the page, and with it the token. So what a person decides, such as a merge, needs
+a second key. Only a browser that the factory opened gets one: its address holds a ticket that works once.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,7 @@ import json
 import os
 import secrets
 import threading
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -30,12 +35,15 @@ ACTIONS = {
     "add-spec": ("add_spec", {"path": str, "deploy": str}),
     "accept-breakdown": ("accept_breakdown", {"job_id": str}),
     "approve": ("approve", {"job_id": str, "head": str}),
+    "approve-plan": ("approve_plan", {"job_id": str, "plan": str}),
+    "set-profile": ("set_profile", {"job_id": str, "profile": str}),
     "feedback": ("feedback", {"job_id": str, "text": str}),
     "address-comments": ("address_comments", {"job_id": str}),
     "follow-up": ("follow_up", {"job_id": str, "text": str}),
     "tell": ("tell", {"job_id": str, "text": str, "now": bool}),
     "allow-credits": ("allow_credits", {"job_id": str, "credits": int}),
     "allow-today": ("allow_today", {"credits": int}),
+    "allow-time": ("allow_time", {"job_id": str, "minutes": int}),
     "answer": ("answer", {"job_id": str, "text": str}),
     "retry": ("retry", {"job_id": str}),
     "stop": ("stop", {"job_id": str}),
@@ -47,6 +55,45 @@ ACTIONS = {
     "create-next-step": ("create_next_step", {"job_id": str, "index": int, "build": bool}),
 }
 
+# What lets work through or lets it cost more. An agent that got at the token must not do these.
+DECISIONS = {"approve", "approve-plan", "accept-breakdown", "deploy", "set-deploy", "set-models", "allow-credits",
+             "allow-today", "allow-time"}
+
+
+class Keys:
+    """Who may decide. Kept in memory only, so a restart asks for a new ticket."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._keys: set[str] = set()
+        self._tickets: dict[str, float] = {}
+        self._used: set[str] = set()
+
+    def ticket(self, minutes: float = 1) -> str:
+        with self._lock:
+            ticket = secrets.token_urlsafe(24)
+            self._tickets[ticket] = time.monotonic() + 60 * minutes
+            return ticket
+
+    def redeem(self, ticket: str) -> str:
+        with self._lock:
+            if ticket in self._used:
+                # Two had the same address. One of them wasn't the person's browser.
+                self._keys.clear()
+                self._tickets.clear()
+                raise FactoryError("This address was used before, so no browser can approve anything now. Run "
+                                   "`factory open` to get a new one.")
+            if self._tickets.pop(ticket, 0) < time.monotonic():
+                raise FactoryError("This address is too old to approve with. Run `factory open` to get a new one.")
+            self._used.add(ticket)
+            key = secrets.token_urlsafe(32)
+            self._keys.add(key)
+            return key
+
+    def holds(self, key: str) -> bool:
+        with self._lock:
+            return any(secrets.compare_digest(key, known) for known in self._keys)
+
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
@@ -56,11 +103,28 @@ class Server(ThreadingHTTPServer):
     def __init__(self, engine, port: int):
         self.engine = engine
         self.token = secrets.token_urlsafe(32)
+        self.keys = Keys()
+        self.guarded = not engine.demo  # there is nothing to protect in the demo
+        self.show = None  # opens an address in the person's browser
+        self._shown = 0.0
         page = (PACKAGE / "dashboard.html").read_text(encoding="utf-8")
         self.page = page.replace("__NAME__", html.escape(engine.config["name"]))
         super().__init__((HOST, port), Handler)
         self.port = self.server_address[1]
         self.hosts = {f"{name}:{self.port}" for name in ("127.0.0.1", "localhost")}
+
+    def address(self, minutes: float = 1) -> str:
+        """The dashboard's address with a ticket for the browser that opens it."""
+        return f"http://localhost:{self.port}/#unlock-{self.keys.ticket(minutes)}"
+
+    def open_browser(self) -> None:
+        """Open the dashboard for the person at this machine. The ticket goes to the browser, never to who asked."""
+        if not self.show:
+            raise FactoryError("This factory can't open a browser. Restart it with `factory serve`.")
+        if time.monotonic() - self._shown < 5:
+            raise FactoryError("It was opened a moment ago. Look for a new browser tab.")
+        self._shown = time.monotonic()
+        self.show(self.address())
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -85,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
                 f"'nonce-{nonce}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
                 "frame-ancestors 'none'"})
         elif url.path == "/api/state":
-            self._reply(engine.snapshot)
+            self._reply(lambda: {**engine.snapshot(), "unlocked": self._may_decide()})
         elif url.path == "/api/models":
             self._reply(engine.available_models)
         elif url.path == "/api/specs":
@@ -126,7 +190,13 @@ class Handler(BaseHTTPRequestHandler):
             # shutdown() waits for the serving loop, so it can't run inside a request it is serving.
             threading.Thread(target=self.server.shutdown).start()
             return
-        action = ACTIONS.get(name)
+        if name == "open":
+            self._reply(lambda: {"result": self.server.open_browser()})
+            return
+        if name in DECISIONS and not self._may_decide():
+            self._json(403, {"error": "This browser can't approve yet.", "locked": True})
+            return
+        action = ACTIONS.get(name) or name == "unlock" and ("redeem", {"ticket": str})
         if not action:
             self._json(404, {"error": "Not found"})
             return
@@ -139,7 +209,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._json(400, {"error": "The request is missing something."})
             return
-        self._reply(lambda: {"result": getattr(self.server.engine, method)(**{name: data[name] for name in fields})})
+        owner = self.server.keys if name == "unlock" else self.server.engine
+        self._reply(lambda: {"result": getattr(owner, method)(**{name: data[name] for name in fields})})
+
+    def _may_decide(self) -> bool:
+        return not self.server.guarded or self.server.keys.holds(self.headers.get("X-Factory-Key", ""))
 
     def _local(self) -> bool:
         """Refuse other Host names, so a hostile site can't reach us through DNS rebinding."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import json
+import math
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -151,6 +153,17 @@ def kill_tree(child: subprocess.Popen) -> None:
         child.wait(10)
     except subprocess.TimeoutExpired:
         child.kill()
+
+
+def show(address: str) -> None:
+    """Open an address in the person's browser, also after :func:`die_with_us`.
+
+    A browser that starts as our child would end with us, so on Windows the desktop starts it.
+    """
+    if os.name == "nt":
+        subprocess.run(f'explorer.exe "{address}"', creationflags=NO_WINDOW)  # it returns 1 even when it worked
+    else:
+        webbrowser.open(address)
 
 
 def die_with_us() -> None:
@@ -747,8 +760,11 @@ class Agents:
 
     def run(self, *, job_id: str, role: str, model: str, prompt_file: Path, extra_dir: Path, cwd: Path, log: Path,
             writes: bool = False, session: str | None = None, judge: bool = False,
-            credits: int | None = None, pictures: tuple[Path, ...] = ()) -> AgentRun:
-        """``credits`` caps the whole session, with what it used before: Copilot counts that too."""
+            credits: int | None = None, pictures: tuple[Path, ...] = (), minutes: int | None = None) -> AgentRun:
+        """``credits`` caps the whole session, with what it used before: Copilot counts that too.
+
+        ``minutes`` is what the job has left. The role's own time limit holds when that's shorter.
+        """
         session = session or str(uuid.uuid4())
         usage = log.with_suffix(".usage.json")
         args = [
@@ -775,7 +791,8 @@ class Agents:
             # Copilot never runs a command outside the sandbox after this, not even when it can't start one.
             args.append("--sandbox")
             env.update(self.sandbox.prepare(Path(cwd), Path(extra_dir)))
-        minutes, spent = self.config["agent_timeout_minutes"], None
+        usual, spent = self.config["agent_timeout_minutes"], None
+        limit = min(usual.get(role, usual["default"]), minutes or math.inf)
         # The work is done by the time a report turns out to be missing, so ask for it before giving up.
         for ask in (f"Read the file {prompt_file} in full and do exactly what it says.", self.REMINDER):
             usage.unlink(missing_ok=True)
@@ -783,7 +800,7 @@ class Agents:
                 try:
                     result = self.processes.run(
                         [*args, "-p", ask], cwd, job_id=job_id, env=env, log=log, merge=False,
-                        timeout=60 * minutes.get(role, minutes["default"]))
+                        timeout=60 * limit)
                 finally:
                     known = read_credits(usage)
                     spent = spent if known is None else known
@@ -940,14 +957,18 @@ class Checks:
                 if not result["ok"]:
                     raise FactoryError(f"Setup failed: {' '.join(command)}\n{result['tail'][-600:]}")
 
-    def run(self, *, job_id: str, worktree: Path, files: list[str], log: Path) -> list[dict]:
+    def run(self, *, job_id: str, worktree: Path, files: list[str], log: Path,
+            profile: str | None = None) -> list[dict]:
+        """``profile`` leaves out the checks that are only for others. Without one, every check runs."""
         log.unlink(missing_ok=True)
         return [self._run(check["name"], command, check, worktree, job_id, log)
-                for check, command in self.plan(worktree, files)]
+                for check, command in self.plan(worktree, files, profile)]
 
-    def plan(self, worktree: Path, files: list[str]) -> list[tuple[dict, list[str]]]:
+    def plan(self, worktree: Path, files: list[str], profile: str | None = None) -> list[tuple[dict, list[str]]]:
         steps = []
         for check in self.config["checks"]:
+            if profile and profile not in check.get("profiles", (profile,)):
+                continue
             hits = [name for name in files if matches(name, check["paths"])]
             if not hits:
                 continue
