@@ -18,8 +18,9 @@ from pathlib import Path
 
 from . import deploy as deploying
 from . import evidence, profiles, specs
-from .core import (ACTIVE, FINISHED, LEAST_CREDITS, PROFILES, RISKS, TRANSITIONS, FactoryError, LimitReached, Models,
-                   Stopped, Store, SECOND_OPINION, agent_cap, costs, human_reasons, now, ran_on, route)
+from .core import (ACTIVE, FINISHED, LEAST_CREDITS, PROFILES, RISKS, TRANSITIONS, WRITERS, FactoryError, LimitReached,
+                   Models, Stopped, Store, SECOND_OPINION, agent_cap, costs, human_reasons, matches, now, ran_on,
+                   route)
 from .evidence import section
 from .phases import phases
 from .hve import Skill
@@ -425,7 +426,7 @@ class Engine:
         job = self.store.get(job["id"])  # it may have run, or been added to, since the caller read it
         model = self.models.pick(role, job["risk"])
         stem = f"{role}-r{job['round']}" if job["round"] else role
-        if role == "builder":
+        if role in WRITERS:
             stem += f"-{sum(1 for run in job['agents'] if run['role'] == role) + 1}"
         folder = self.store.folder(job["id"])
         brief = self.briefs[role]
@@ -443,7 +444,7 @@ class Engine:
         # Work can't be judged by something that nobody has been asked to build yet.
         added = [note for note in job["follow_ups"] if not note.get("to")]
         told = [note["file"] for note in added if note["taken"]]
-        new = [] if judge else [note["file"] for note in added if not note["taken"]]
+        new = [] if judge or role == "tester" else [note["file"] for note in added if not note["taken"]]
         words = [note["file"] for note in job["follow_ups"] if role in note.get("to", ())]
         session = session or self._session(job, role) or str(uuid.uuid4())
         prompt = self.store.write(job["id"], f"prompts/{stem}.md", (
@@ -457,7 +458,7 @@ class Engine:
         entry = {"role": role, "model": model, "round": job["round"], "session": session, "step": len(job["history"]),
                  "log": f"{stem}.log", "started": now(), "ended": None, "outcome": None, "error": "", "verdict": "",
                  "credits": 0.0, "cost_unknown": False, "seconds": 0,
-                 "sandbox": bool(self.agents.sandbox) and role == "builder"}
+                 "sandbox": bool(self.agents.sandbox) and role in WRITERS}
         used = sum(run["credits"] for run in job["agents"] if run.get("session") == session)
         started = time.monotonic()
 
@@ -572,8 +573,8 @@ class Engine:
         """The session an agent goes on with: its own from this stop, and for the builder from the rounds before too."""
         runs = [run for run in (job["agents"] if role == "builder" else self._visit(job)) if run["role"] == role]
         session = runs[-1].get("session") if runs else job["builder_session"] if role == "builder" else None
-        if role == "builder" and runs and runs[-1].get("sandbox", False) != bool(self.agents.sandbox):
-            return None  # a sandboxed builder has a Copilot home of its own, and sessions don't move
+        if role in WRITERS and runs and runs[-1].get("sandbox", False) != bool(self.agents.sandbox):
+            return None  # a sandboxed agent has a Copilot home of its own, and sessions don't move
         last = [run for run in runs if run.get("session") == session][-2:]
         # A session that fails twice in a row, right away, is what's broken. The next one starts fresh.
         broken = len(last) == 2 and all(run.get("outcome") == "failed" and run["seconds"] < 60 for run in last)
@@ -870,7 +871,7 @@ class Engine:
         return found.text
 
     def _asks_proof(self) -> bool:
-        return any(self.config["evidence"].values())
+        return any(self.config["evidence"].values()) or bool(self.config["acceptance_tests"]["run"])
 
     def _wanted_proof(self, job: dict) -> list[str]:
         """What each criterion of a job needs before it may merge."""
@@ -962,7 +963,13 @@ class Engine:
         if self.git.ahead(job["worktree"]) == 0 and not self.git.dirty(job["worktree"]):
             self.git.sync(job["worktree"])  # nothing built yet, so start from the latest
         self._set_up(job)
+        job = self._write_tests(job)
         task = f"{job['build_reason']}\n\nThe job folder holds spec.md, intake.md and earlier rounds' results."
+        tests = self._tests(job)
+        if tests["files"]:
+            task += (f"\n\nSomeone else wrote the acceptance tests, in {', '.join(tests['files'])}. {tests['report']} "
+                     "says which criterion each one is for. Make them pass. Never change, move or skip these files. "
+                     "When one is wrong, leave it as it is and say so under `## Disputed tests`.")
         problem = ""
         for _ in range(2):
             run = self._work(job, "builder", task + problem, writes=True)
@@ -1022,14 +1029,160 @@ class Engine:
             return ""
         talk = job["talk"]
         declined = talk["asked"] and not any(talk["answers"][comment["name"]]["fixed"] for comment in talk["asked"])
-        if job["round"] > 1 and self.git.head(job["worktree"]) == job["head"] and not declined:
+        # In the first round, that's the commit with the acceptance tests, if someone else wrote them.
+        if job["head"] and self.git.head(job["worktree"]) == job["head"] and not declined:
             return "nothing was committed this round. "
         return ""
 
+    # Acceptance tests by someone other than the builder
+
+    @staticmethod
+    def _tests(job: dict) -> dict:
+        """What's known about the acceptance tests. ``files`` holds git's name for the content of each one.
+
+        asked: the criteria that the tester has read. disputes: how often the builder called one wrong. heard: the round
+        of the last time. begun: the commit that the tester started from, while it's at work.
+        """
+        return {"files": {}, "asked": {}, "disputes": 0, "heard": 0, "begun": None, "commit": None, "report": "",
+                **job["steps"].get("tests", {})}
+
+    def _write_tests(self, job: dict, again: str = "", **known) -> dict:
+        """Get tests for each criterion that has none yet, and see them fail without the change.
+
+        ``again`` is what the tester has to look at once more, also when every criterion has its tests.
+        """
+        record = evidence.load(self.store, job["id"])
+        if not record or not self.config["acceptance_tests"]["run"] or (
+                job["profile"] and "tests" not in profiles.steps(self.config, job["profile"])):
+            return job
+        state, texts = self._tests(job), {item["id"]: item["text"] for item in record["criteria"]}
+        new = [name for name, text in texts.items() if state["asked"].get(name) != text]
+        if not new and not again:
+            return job
+        checkout, number = Path(job["worktree"]), job["round"]
+        # Saved first, so a run that was cut short is still judged by all it committed.
+        state["begun"] = state["begun"] or self.git.head(checkout)
+        job = self._finished(job, tests=state)
+        task = ("Read spec.md in the job folder and write acceptance tests for "
+                + (", ".join(new) if new else "the points below") + ". New files go where these patterns match: "
+                + ", ".join(self.config["acceptance_tests"]["paths"]) + ".")
+        if state["files"]:
+            task += (f" You wrote {', '.join(state['files'])} before, and may change those. {state['report']} is your "
+                     "last report. Remove tests for criteria that spec.md doesn't have any more, and answer every "
+                     "criterion.")
+        task += f"\n\n{again}" if again else ""
+        problem, session, refused, early = "", None, False, False
+        while True:
+            run = self._agent(job, "tester", task + problem, writes=True, session=session)
+            session, none = run.session, field(run.text, "TESTS", ("READY", "NONE")) == "NONE"
+            tests, why, wrong = evidence.written(run.text, record, section(run.text, "Reason") or "It gave no reason."
+                                                 if none else "")
+            kinds = self.git.kinds(checkout, state["begun"])
+            wrong = self._refuse_tests(checkout, state, kinds, tests) or wrong
+            if wrong:
+                if refused:
+                    self.git.restore(checkout, state["begun"], self.git.ignored(checkout))
+                    raise FactoryError(f"The tester's work can't be used. {wrong}")
+                refused, problem = True, f"\n\nYour last run can't be used. {wrong} Fix that, then report again."
+                continue
+            files = self.git.blobs(checkout, sorted({*state["files"], *kinds}))
+            names = list(dict.fromkeys(name for found in tests.values() for name in found))
+            failed = self._without_the_change(job, list(files), names)
+            passing = [name for name in names if not failed[name]]
+            if not passing or early:
+                break
+            early, problem = True, (
+                f"\n\nThese tests pass without the change, so they prove nothing: {', '.join(passing)}. Make each one "
+                "fail for the right reason until the change is there, then report again. Leave one as it is only when "
+                "it guards behavior that has to stay.")
+        self.store.write(job["id"], f"round-{number}/tests.md", run.text)
+        self._prove(job["id"], lambda record: evidence.apart(record, tests, why, failed))
+        head = self.git.head(checkout)
+        self._finished(job, tests={**state, **known, "files": files, "asked": texts, "begun": None, "commit": head,
+                                   "report": f"round-{number}/tests.md"})
+        if job["pr"]:
+            self.git.push(job)
+        return self.store.update(job["id"], {"head": head})
+
+    def _refuse_tests(self, checkout: Path, state: dict, kinds: dict[str, str], tests: dict) -> str:
+        """Why the factory can't take what the tester committed. It adds tests and touches nothing else."""
+        dirty = self.git.dirty(checkout)
+        if dirty:
+            return f"The checkout has uncommitted changes:\n{dirty[:800]}\n"
+        paths = self.config["acceptance_tests"]["paths"]
+        wrong = [name for name, kind in kinds.items()
+                 if name not in state["files"] and not (kind == "A" and matches(name, paths))]
+        if wrong:
+            return (f"You may only add new files that match {', '.join(paths)}, but you changed {', '.join(wrong)}. "
+                    f"Put those back as they were in {state['begun'][:12]}.")
+        ours = {name for name in (*state["files"], *kinds) if self.git.has(checkout, name)}
+        odd = [name for found in tests.values() for name in found
+               if evidence.test_file(name) not in ours or name.startswith("-") or not name.isprintable()]
+        return (f"These tests aren't in a file that you wrote: {', '.join(odd)}. Start each name with its file, from "
+                "the repository root.") if odd else ""
+
+    def _without_the_change(self, job: dict, files: list[str], names: list[str]) -> dict[str, bool]:
+        """Run the acceptance tests on the base branch's code. Returns whether each one failed, as it should."""
+        if not names:
+            return {}
+        checkout, folder = Path(job["worktree"]), self.store.folder(job["id"])
+        place, number = checkout.with_name(f"{checkout.name}-without"), job["round"]
+        log = folder / f"round-{number}" / "tests-before.log"
+        log.unlink(missing_ok=True)
+        try:
+            self.git.lay_out(place, self.git.base_commit(checkout), self.git.head(checkout), files)
+            with self._working(job["id"], "tests"):
+                self.checks.setup(job_id=job["id"], worktree=place, log=folder / "logs" / "setup-without.log")
+                results = [self.checks.test(job_id=job["id"], worktree=place, name=name, log=log) for name in names]
+        finally:
+            self.git.drop(place)
+        lines = ["The acceptance tests ran on the code as it was, without the change.", "", "## Results", ""]
+        lines += [f"- {result['name']}: {'passed, so it proves nothing' if result['ok'] else 'failed, as it should'}"
+                  for result in results]
+        for result in results:
+            if not result["ok"]:
+                lines += ["", f"## {result['name']}", "", "```", result["tail"].replace("```", "'''"), "```"]
+        self.store.write(job["id"], f"round-{number}/tests-before.md", "\n".join(lines) + "\n")
+        return {result["name"]: not result["ok"] for result in results}
+
+    def _disputed(self, job: dict) -> bool:
+        """Let the tester look again at a test that the builder calls wrong. Returns whether a person has to decide."""
+        tests, report = self._tests(job), self.store.read_file(job["id"], f"round-{job['round']}/build.md")
+        said = section(report, "Disputed tests")
+        if not tests["files"] or tests["heard"] == job["round"] or re.fullmatch(r"\W*(none|nothing)?\W*", said, re.I):
+            return False
+        if tests["disputes"] >= 2:
+            self._ask_human(job, [
+                "The builder says that an acceptance test is wrong, and the tester has looked at that twice. Read "
+                f"Disputed tests in round-{job['round']}/build.md, and {tests['report']}."])
+            return True
+        self._write_tests(job, "The builder says that these tests are wrong. It may be right, and it may just want "
+                          "easier ones. Hold each one against spec.md, then change or keep it, and say why:\n\n"
+                          f"{quoted(said)}", disputes=tests["disputes"] + 1, heard=job["round"])
+        return False
+
+    def _bent(self, job: dict) -> list[str]:
+        """The acceptance tests that aren't as the tester left them."""
+        files = self._tests(job)["files"]
+        there = self.git.blobs(job["worktree"], list(files))
+        return [name for name, blob in files.items() if there.get(name) != blob]
+
+    def _test_settings(self, job: dict) -> list[str]:
+        """What the builder changed about how tests run, when someone else's tests judge it."""
+        ours = self._tests(job)["files"]
+        return [name for name in self.git.changed(job["worktree"])[0] if ours and name not in ours
+                and matches(name, self.config["acceptance_tests"]["config"])]
+
     def _gate(self, job: dict) -> None:
-        if self._outgrown(job):
+        if self._outgrown(job) or self._disputed(job):
             return
-        if not self._tests_pass(job):
+        job = self.store.get(job["id"])
+        bent = self._bent(job)
+        if bent:
+            self._next_round(job, "The builder changed the acceptance tests. Put them back with `git checkout "
+                                  f"{self._tests(job)['commit']} -- {' '.join(bent)}` and commit that. When one is "
+                                  "wrong, say so under `## Disputed tests` instead.")
+        elif not self._tests_pass(job):
             self._next_round(job, f"The tests failed. Read round-{job['round']}/checks.md and checks.log in the job "
                                   "folder, then fix the cause. Never weaken or skip a test to pass.")
         elif not self._take_up(job):
@@ -1043,6 +1196,12 @@ class Engine:
         with self._working(job["id"], "tests"):
             results = self.checks.run(job_id=job["id"], worktree=Path(job["worktree"]), files=files,
                                       log=folder / f"{name}.log", profile=job["profile"])
+            record = evidence.load(self.store, job["id"]) if self._tests(job)["files"] else None
+            wanted = dict.fromkeys(test["name"] for item in (record or {}).get("criteria", ())
+                                   for test in item["tests"] if test["failed_before"] is not None)
+            apart = [self.checks.test(job_id=job["id"], worktree=Path(job["worktree"]), name=test,
+                                      log=folder / f"{name}.log") for test in wanted]
+        results += apart
         dirty = self.git.dirty(job["worktree"])
         passed = all(result["ok"] for result in results) and not dirty
         lines = [f"GATE: {'PASS' if passed else 'FAIL'}", f"COMMIT: {head}", "", "## Results", ""]
@@ -1060,7 +1219,8 @@ class Engine:
             saved["tested_head"] = head if passed else None
             saved["checks_run"] = len(results)
         self.store.update(job["id"], save)
-        self._prove(job["id"], lambda record: evidence.tested(record, head, self.config["checks"], results))
+        self._prove(job["id"], lambda record: evidence.tested(
+            record, head, self.config["checks"], results, {result["name"]: result["ok"] for result in apart}))
         return passed
 
     def _review(self, job: dict) -> None:
@@ -1073,6 +1233,16 @@ class Engine:
         sight, pictures = self._pictures(job, folder)
         errors: list[Exception] = []
         record = evidence.load(self.store, job["id"]) if self._asks_proof() else None
+        tests, settings = self._tests(job), self._test_settings(job)
+        about = ""
+        if tests["files"]:
+            before = tests["report"].replace("tests.md", "tests-before.md")
+            about = (f" Someone else wrote the acceptance tests: {', '.join(tests['files'])}. {before} shows how they "
+                     "failed without the change. When one failed for a wrong reason, such as a typo in the test, "
+                     "that's blocking.")
+        if settings:
+            about += (f" The builder also changed how tests run: {', '.join(settings)}. Say whether that lets a test "
+                      "pass that shouldn't.")
 
         def review(name: str) -> None:
             try:
@@ -1082,7 +1252,8 @@ class Engine:
                 report = self._strict(
                     self._agent, job, f"reviewer-{name}",
                     f"Read spec.md, build.md and round-{number}/diff.patch in the job folder. Open the changed files "
-                    f"in the checkout for context. {rules}{leave}{sight if sees else ''}",
+                    f"in the checkout for context. {rules}{leave}{sight if sees else ''}"
+                    f"{about if name == 'code' else ''}",
                     lambda text: evidence.answers(text, record)[1] if record and name == "code" else "",
                     judge=True, most=share, pictures=pictures if sees else ())
                 field(report, "VERDICT", ("PASS", "CHANGES"))
@@ -1378,7 +1549,9 @@ class Engine:
 
     def _human_reasons(self, job: dict) -> list[str]:
         files, lines = self.git.changed(job["worktree"])
-        return human_reasons(self.config, job, files, lines)
+        settings = self._test_settings(job)
+        return [*human_reasons(self.config, job, files, lines),
+                *([f"The builder changed how tests run: {', '.join(settings)}."] if settings else [])]
 
     def _ask_human(self, job: dict, reasons: list[str], report: str = "") -> None:
         waiting = "\n".join(reasons)
@@ -1414,6 +1587,11 @@ class Engine:
                                       f"{self.git.upstream}` (already fetched), resolve every conflict and commit.")
                 return
             head = self.git.head(job["worktree"])
+            tests = self._tests(job)
+            if synced == "merged" and tests["files"]:
+                # What the base branch did to a test is no work of the builder's.
+                files = self.git.blobs(job["worktree"], list(tests["files"]))
+                job = self._finished(job, tests={**tests, "files": files, "commit": head})
             if job["approved"]:
                 # The approval covers this commit plus main, merged in without conflicts.
                 self.store.update(job["id"], {"approved": head})

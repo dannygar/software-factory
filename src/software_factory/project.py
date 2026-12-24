@@ -33,6 +33,7 @@ DEFAULTS = {
         "researcher": "claude-sonnet-5.6",
         "spec": "claude-opus-5.6",
         "critic": "claude-opus-5.6",
+        "tester": "claude-sonnet-5.6",
         "builder": "claude-opus-5.6",
         "reviewer-code": {"low": "claude-haiku-5.5", "medium": "claude-sonnet-5.6", "high": "claude-opus-5.6"},
         "reviewer-ux": "claude-sonnet-5.6",
@@ -51,10 +52,12 @@ DEFAULTS = {
     "preview": {"run": "", "cwd": ".", "url": "http://127.0.0.1:{port}", "pages": ["/"], "wait_seconds": 60,
                 "capture": ""},
     "surface_reviewers": {"ui": ["ux", "ui"], "security": ["security"]},
-    "agent_timeout_minutes": {"default": 30, "builder": 120},
-    "agent_max_credits": {"default": 500, "builder": 3000},
+    "agent_timeout_minutes": {"default": 30, "builder": 120, "tester": 60},
+    "agent_max_credits": {"default": 500, "builder": 3000, "tester": 1500},
     "sandbox": {"builder": False, "read": [], "write": [], "deny": []},
     "evidence": {"require": [], "critical": []},
+    "acceptance_tests": {"paths": [], "run": "", "passed": "", "config": [], "cwd": ".", "python": ".venv",
+                         "timeout_minutes": 30},
     "limits": {"job_credits": 0, "day_credits": 0, "job_minutes": 0},
     "notify": {"command": [], "on": ["question", "decision", "stopped", "quiet", "limit", "deploy", "deploy-failed"]},
     "blocked_commands": ["git push", "gh", "az", "azd", "aws", "gcloud", "kubectl", "terraform", "docker"],
@@ -73,7 +76,7 @@ DEFAULTS = {
 # Sections whose keys are fixed, so an unknown one is a typo worth stopping for.
 FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox",
          "second_opinion", "preview", "copilot_review", "decisions", "execution",
-         "evidence")
+         "evidence", "acceptance_tests")
 EVENTS = (*DEFAULTS["notify"]["on"], "finished")
 
 # What GitHub says a review costs on average, in credits. The real cost can't be read.
@@ -82,6 +85,7 @@ REVIEW_CREDITS = {"lite": 25, "balanced": 150, "max": 1000}
 STEP = {"cwd": ".", "python": ".venv", "timeout_minutes": 60}
 CHECK_NAMES = {"python", "main", "file", "files"}
 SETUP_NAMES = {"python", "main"}
+TEST_NAMES = {"python", "main", "test"}
 DEPLOY_NAMES = {"python", "main", "env", "target", "commit"}
 
 
@@ -252,6 +256,23 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
     for key, kinds in config["evidence"].items():
         _strings(kinds, f"evidence.{key}")
         need(set(kinds) <= set(PROOF), f"evidence.{key} can hold {', '.join(PROOF)}.")
+    tests = config["acceptance_tests"]
+    for key in ("paths", "config"):
+        _patterns(tests[key], f"acceptance_tests.{key}")
+    for key in ("passed", "cwd", "python"):
+        need(isinstance(tests[key], str), f"acceptance_tests.{key} must be text.")
+    need(type(tests["timeout_minutes"]) is int and tests["timeout_minutes"] >= 1,
+         "acceptance_tests.timeout_minutes must be a whole number, 1 or more.")
+    tests["run"] = argv(tests["run"], "acceptance_tests.run") if tests["run"] else []
+    if tests["run"]:
+        _known(tests["run"], TEST_NAMES, "acceptance_tests.run")
+        need("test" in placeholders(tests["run"]), "acceptance_tests.run needs {test}, for the test to run.")
+        need(tests["paths"], "acceptance_tests.paths must say where new tests go, as in tests/*.")
+        try:
+            need(tests["passed"] and re.compile(tests["passed"]),
+                 "acceptance_tests.passed must match what your test tool prints when a test ran and passed.")
+        except re.error as error:
+            raise FactoryError(f"factory/config.json: acceptance_tests.passed: {error}.") from None
     depth = config["execution"]
     known = ("off", "auto", *PROFILES)
     need(depth["profile"] in known, f"execution.profile must be {', '.join(known)}.")

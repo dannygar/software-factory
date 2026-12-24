@@ -21,7 +21,8 @@ import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 
-from .core import FactoryError, Stopped, agent_cap, matches
+from .core import WRITERS, FactoryError, Stopped, agent_cap, matches
+from .evidence import test_file
 from .project import fill, placeholders
 
 MARKER = "<!-- software-factory -->"
@@ -45,6 +46,10 @@ class Result:
     code: int
     out: str
     err: str = ""
+
+
+class TookTooLong(FactoryError):
+    """A program ran past its time limit."""
 
 
 class Processes:
@@ -82,7 +87,7 @@ class Processes:
                 except subprocess.TimeoutExpired:
                     kill_tree(child)
                     name = Path(str(args[0])).name
-                    raise FactoryError(f"{name} ran past its {int(timeout // 60)} minute limit.") from None
+                    raise TookTooLong(f"{name} ran past its {int(timeout // 60)} minute limit.") from None
                 finally:
                     with self._lock:
                         self._running[job_id].discard(child)
@@ -437,6 +442,28 @@ class Git:
         root = Path(worktree).resolve()
         path = (root / name).resolve()
         return path.is_relative_to(root) and path.is_file()
+
+    def kinds(self, worktree, commit: str) -> dict[str, str]:
+        """What happened to each file since a commit: ``A`` it's new, ``M`` it changed, ``D`` it's gone."""
+        parts = self("diff", "--name-status", "--no-renames", "-z", commit, "HEAD", cwd=worktree).split("\0")
+        return dict(zip(parts[1::2], parts[::2]))
+
+    def blobs(self, worktree, names) -> dict[str, str]:
+        """Git's name for the content of each file, as it is committed. A file that's gone is left out."""
+        listed = self("ls-tree", "-r", "-z", "HEAD", "--", *names, cwd=worktree) if names else ""
+        return {line.split("\t", 1)[1]: line.split()[2] for line in listed.split("\0") if line}
+
+    def lay_out(self, folder: Path, commit: str, source: str, names) -> None:
+        """A throwaway checkout of one commit, with some files as another one has them."""
+        self.drop(folder)
+        self("worktree", "add", "--detach", str(folder), commit)
+        if names:
+            self("checkout", source, "--", *(f":(literal){name}" for name in names), cwd=folder)
+
+    def drop(self, folder: Path) -> None:
+        self("worktree", "remove", "--force", str(folder), check=False)
+        shutil.rmtree(folder, ignore_errors=True)
+        self("worktree", "prune", check=False)
 
     def touched(self, worktree, commit: str) -> list[str]:
         """The files that changed in a checkout since a commit."""
@@ -799,7 +826,7 @@ class Agents:
         for picture in pictures:
             args += ["--attachment", picture]
         env = self.sealed_env()
-        if self.sandbox and role == "builder":
+        if self.sandbox and role in WRITERS:
             # Copilot never runs a command outside the sandbox after this, not even when it can't start one.
             args.append("--sandbox")
             env.update(self.sandbox.prepare(Path(cwd), Path(extra_dir)))
@@ -827,7 +854,7 @@ class Agents:
 
     def home(self, role: str, worktree: Path) -> Path:
         """Where Copilot keeps an agent's sessions."""
-        if self.sandbox and role == "builder":
+        if self.sandbox and role in WRITERS:
             return home_of(worktree)
         return Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
 
@@ -997,6 +1024,17 @@ class Checks:
                     steps.append((check, fill(command, values)))
         return steps
 
+    def test(self, *, job_id: str, worktree: Path, name: str, log: Path) -> dict:
+        """Run one acceptance test by itself. It counts only when the output says that it ran and passed."""
+        step = self.config["acceptance_tests"]
+        file = test_file(name)
+        values = {**self._values(step, step["run"], worktree),
+                  "test": self._relative(file, step["cwd"]) + name[len(file):]}
+        try:
+            return self._run(name, fill(step["run"], values), step, worktree, job_id, log, step["passed"])
+        except TookTooLong as error:
+            return {"name": name, "ok": False, "seconds": 60 * step["timeout_minutes"], "tail": str(error)}
+
     def _values(self, step: dict, command: list[str], worktree: Path) -> dict:
         values = {"main": self.main}
         if "python" in placeholders(command):
@@ -1011,7 +1049,8 @@ class Checks:
         relative = os.path.relpath(name, cwd).replace(os.sep, "/")
         return f"./{relative}" if relative.startswith("-") else relative  # never let a file name pass as an option
 
-    def _run(self, name: str, command: list[str], step: dict, worktree: Path, job_id: str, log: Path) -> dict:
+    def _run(self, name: str, command: list[str], step: dict, worktree: Path, job_id: str, log: Path,
+             passed: str = "") -> dict:
         cwd = worktree / step["cwd"]
         if not cwd.is_dir():
             return {"name": name, "ok": False, "seconds": 0, "tail": f"The folder {step['cwd']} doesn't exist."}
@@ -1023,5 +1062,6 @@ class Checks:
         started = time.monotonic()
         result = self.processes.run(program(command, cwd, env), cwd, job_id=job_id, env=env, log=log,
                                     timeout=60 * step["timeout_minutes"])
-        return {"name": name, "ok": result.code == 0, "seconds": int(time.monotonic() - started),
+        ok = result.code == 0 and bool(re.search(passed, result.out))
+        return {"name": name, "ok": ok, "seconds": int(time.monotonic() - started),
                 "tail": "\n".join(result.out.rstrip().splitlines()[-40:])}

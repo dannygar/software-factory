@@ -258,6 +258,12 @@ never merges by itself: you get the job, and can let that one go with a reason.
 For a whole BRD, PRD or `tasks.md`, `factory trace <file>` shows which requirements have no job yet, and which are merged or
 live. The dashboard shows the same in a job from that document. Older projects turn the rule on under `evidence`.
 
+### Tests from someone else
+
+A builder that writes its own tests can miss the same thing twice. With `acceptance_tests` on, another agent writes them from
+the plan first. The factory checks that they fail without the change and pass with it, and that the builder didn't touch
+them. `factory init` sets this up for projects that use pytest, and `factory guide` shows how to do it for other tools.
+
 ### Stronger reviews
 
 | Turn on | What it adds |

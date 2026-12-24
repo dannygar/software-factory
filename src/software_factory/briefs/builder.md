@@ -45,6 +45,10 @@ script checks these claims.
 ## Verification
 The commands you ran and their results. Say what you didn't check.
 
+## Disputed tests
+Only when someone else wrote the acceptance tests and one is wrong: its name, what it asks and what `spec.md` asks
+instead. Its author looks at it again. That you find it hard to pass is no reason.
+
 ## Pull request comments
 Only when you were given some, one line for each: `- C1: fixed. <what you changed>` or `- C1: declined. <why>`.
 

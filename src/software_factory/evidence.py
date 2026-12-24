@@ -19,6 +19,7 @@ _LINE = r"^[-*][ \t]*\**(AC-\d{2,})\**"
 _NEXT = r"(?=^[-*][ \t]*\**AC-\d|\Z)"
 CRITERION = re.compile(_LINE + r"[ \t]*(?:\(([^)\n]*)\))?\**[ \t]*:\**[ \t]*(.*?)" + _NEXT, re.M | re.S)
 ANSWER = re.compile(_LINE + r"[ \t]*:\**[ \t]*\**(not met|met|accepted|rejected)\b\**(.*?)" + _NEXT, re.M | re.S | re.I)
+TESTED = re.compile(_LINE + r"[ \t]*:\**[ \t]*(.*?)" + _NEXT, re.M | re.S)
 SOURCE = re.compile(r"\b(?:FR|NFR|AC)-\d{2,}\b|\bT\d{3,}[a-z]?\b")
 
 
@@ -55,9 +56,10 @@ def start(job: dict, plan: str, old: dict | None) -> dict | None:
         same = was if was and was["text"] == item["text"] else {}
         found.append({**item, "tasks": same.get("tasks", []), "files": same.get("files", []),
                       "tests": [{**test, "passed_at": None} for test in same.get("tests", [])], "review": None,
-                      "exception": same.get("exception"), "deployed": []})
+                      "exception": same.get("exception"), "deployed": [],
+                      **({"untested": same["untested"]} if "untested" in same else {})})
     return {"version": 1, "job": job["id"], "issue": job["issue"], "spec": job["spec"], "commit": None,
-            "criteria": found} if found else None
+            **({"apart": True} if (old or {}).get("apart") else {}), "criteria": found} if found else None
 
 
 def answers(report: str, record: dict) -> tuple[dict[str, tuple[str, str]], str]:
@@ -94,13 +96,47 @@ def built(record: dict, report: str, commit: str, changed: list[str], exists, to
             item["exception"] = None
 
 
+def written(report: str, record: dict, nothing: str = "") -> tuple[dict[str, list[str]], dict[str, str], str]:
+    """The tester's answer: each criterion's tests, why others have none, and what's wrong with the answer.
+
+    ``nothing`` is the reason when a program can't test any of it.
+    """
+    known = [item["id"] for item in record["criteria"]]
+    if nothing:
+        return {}, dict.fromkeys(known, nothing), ""
+    tests, why = {}, {}
+    for name, text in TESTED.findall(section(report, "Tests")):
+        none = re.match(r"none\b[ \t]*:?[ \t]*(.*)", text.strip(), re.S | re.I)
+        if none:
+            why[name] = " ".join(none[1].split()) or "The tester gave no reason."
+        else:
+            tests[name] = [part.strip(" `\r\n") for part in re.split(r",\s+|\n", text) if part.strip(" `\r\n")]
+    said = {**{name: found for name, found in tests.items() if found}, **why}
+    missing, unknown = [name for name in known if name not in said], [name for name in said if name not in known]
+    return tests, why, " ".join(filter(None, (
+        missing and f"It doesn't answer {', '.join(missing)} under `## Tests`.",
+        unknown and f"It answers {', '.join(unknown)}, which the plan doesn't have.")))
+
+
+def apart(record: dict, tests: dict[str, list[str]], why: dict[str, str], failed: dict[str, bool]) -> None:
+    """Take over the tests by someone other than the builder. From now on, only these prove something."""
+    record["apart"] = True
+    for item in record["criteria"]:
+        item["tests"] = [{"name": name, "failed_before": failed[name], "passed_at": None}
+                         for name in tests.get(item["id"], ())]
+        item["untested"] = why.get(item["id"], "")
+
+
 def test_file(name: str) -> str:
     """The file in a test's name: ``tests/test_a.py::test_b``, ``web/a.test.js > shows it``."""
     return re.split(r"::| > |#|:(?=\d)", name)[0].strip()
 
 
-def tested(record: dict, commit: str, checks: list[dict], results: list[dict]) -> None:
-    """Mark the tests whose check passed at a commit. A test that no check covers proves nothing."""
+def tested(record: dict, commit: str, checks: list[dict], results: list[dict], ran: dict[str, bool]) -> None:
+    """Mark the tests that passed at a commit. A test that no check covers proves nothing.
+
+    ``ran`` holds the acceptance tests, which each ran by themselves.
+    """
     record["commit"] = commit
     outcome: dict[str, bool] = {}
     for result in results:
@@ -109,7 +145,8 @@ def tested(record: dict, commit: str, checks: list[dict], results: list[dict]) -
         for test in item["tests"]:
             over = [outcome[check["name"]] for check in checks
                     if check["name"] in outcome and matches(test_file(test["name"]), check["paths"])]
-            test["passed_at"] = commit if over and all(over) else None
+            passed = bool(over) and all(over) if test["failed_before"] is None else ran.get(test["name"], False)
+            test["passed_at"] = commit if passed else None
 
 
 def reviewed(record: dict, report: str) -> None:
@@ -122,8 +159,9 @@ def reviewed(record: dict, report: str) -> None:
 def has(item: dict, record: dict) -> list[str]:
     """What there is for a criterion."""
     proof = {"built": bool(item["files"]), "reviewed": item["review"] == "accepted",
-             "tested": any(test["passed_at"] and test["passed_at"] == record["commit"]
-                           and test["failed_before"] is not False for test in item["tests"])}
+             "tested": any(test["passed_at"] and test["passed_at"] == record["commit"] and (
+                 test["failed_before"] or test["failed_before"] is None and not record.get("apart"))
+                           for test in item["tests"])}
     return [kind for kind in KINDS if proof[kind]]
 
 
@@ -154,7 +192,7 @@ def save(store: Store, job_id: str, record: dict) -> None:
 
 def public(record: dict) -> dict:
     """The record without anything that someone wrote: only ids, names and commits."""
-    return {**record, "criteria": [{**{key: value for key, value in item.items() if key != "text"},
+    return {**record, "criteria": [{**{key: value for key, value in item.items() if key not in ("text", "untested")},
                                     "exception": bool(item["exception"])} for item in record["criteria"]]}
 
 

@@ -48,6 +48,17 @@ def detect(root: Path) -> tuple[list[dict], list[dict]]:
     return checks, setup
 
 
+def acceptance(root: Path, checks: list[dict]) -> dict | None:
+    """Settings for tests by someone other than the builder. Only for pytest, whose answer is sure to be read right."""
+    found = [check for check in checks if "pytest" in check["run"][0]]
+    if len(found) != 1 or not (root / found[0].get("cwd", ".") / "tests").is_dir():
+        return None
+    check, where = found[0], {key: found[0][key] for key in ("cwd", "python") if key in found[0]}
+    folder = f"{check['cwd']}/" if "cwd" in check else ""
+    return {"paths": [f"{folder}tests/*"], "run": f"{check['run'][0]} {{test}}", "passed": "[1-9][0-9]* passed",
+            "config": ["*conftest.py", "*pyproject.toml", "*pytest.ini", "*tox.ini", "*setup.cfg"], **where}
+
+
 def _node(folder: Path) -> tuple[str, list[str]]:
     try:
         scripts = json.loads((folder / "package.json").read_text(encoding="utf-8-sig")).get("scripts") or {}
@@ -85,12 +96,13 @@ def init(root: Path) -> list[str]:
         raise FactoryError("The factory works through GitHub issues, and this repository's origin isn't on GitHub.")
     base = git_output(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/") or "main"
     checks, setup = detect(root)
-    trouble = hve.problem()
+    trouble, tests = hve.problem(), acceptance(root, checks)
     config = {"base_branch": base, "merge": {"auto": False}, **({"setup": setup} if setup else {}), "checks": checks,
               **({"hve": {"rpi": True}} if hve.find() and not trouble else {}),
               "human_required": {"paths": SENSITIVE}, "limits": NEW_LIMITS, "sandbox": {"builder": True},
               "second_opinion": {"risks": ["medium", "high"]}, "decisions": {"write": True},
               "execution": NEW_EXECUTION, "evidence": NEW_EVIDENCE,
+              **({"acceptance_tests": tests} if tests else {}),
               "deploy": {"environments": [], "targets": []}}
     files = {
         "factory/config.json": json.dumps(config, indent=2) + "\n",
@@ -114,6 +126,9 @@ def init(root: Path) -> list[str]:
         done.append("updated  .gitignore")
     found = ", ".join(check["name"] for check in checks)
     done.append(f"\nChecks found: {found}." if found else "\nNo tests found. Add your commands to `checks`.")
+    if fresh and not tests:
+        done.append("\nThe builder writes the tests that judge its own work here. With `acceptance_tests`, another "
+                    "agent writes them first. `factory guide` says how to set it up.")
     if fresh and "hve" in config:
         done.append("\nHVE Core is installed, so jobs use its RPI skills. Whoever runs the factory here needs it "
                     "too. To do without, set hve.rpi to false in factory/config.json.")
