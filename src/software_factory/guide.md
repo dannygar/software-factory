@@ -175,6 +175,32 @@ writes, rules pick a profile for each job from what intake rated:
 - `profile: "off"` is what a project without this setting has: every job gets a plan, and with `hve.rpi` also research and
   a critique.
 
+## Proof for each requirement
+
+A plan numbers its acceptance criteria: `- AC-01 (FR-012): ...`. The builder names the files and tests for each one, and the
+code reviewer accepts or rejects each one. A script checks the claims, and `evidence.json` in the job's folder keeps them.
+
+```json
+"evidence": { "require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"] }
+```
+
+| Word | Means |
+|------|-------|
+| `built` | A file that the builder named is in the change |
+| `tested` | A test that the builder named exists, and the check whose `paths` match its file passed at that commit |
+| `reviewed` | The code reviewer accepted it |
+
+`require` is for every job, and `critical` for those worked on as critical, or rated high risk where `execution` is off.
+Without this setting, the factory keeps the record and asks for nothing.
+
+A criterion that lacks something brings the job to you before the merge, even when `merge.auto` is on. **Approve** waits until
+you let that criterion go, with a reason. The reason holds until a new commit changes the criterion's files. An agent can't
+do this, and it isn't posted on GitHub. The pull request gets the record itself: numbers, files, tests and commits.
+
+`factory trace <file>` shows how far each `FR-`, `NFR-`, `AC-` or task number of a document is, over all its jobs. A job's
+name works too, and `--json` prints it for a script. In the dashboard, open a job from that document and choose
+**Progress of**.
+
 ## Who can approve
 
 Approving a plan or a merge, deploying, accepting a breakdown, choosing models and raising limits work only in a browser that
@@ -351,6 +377,7 @@ to `factory/config.json`:
 ```json
 "limits": { "job_credits": 2000, "day_credits": 6000, "job_minutes": 480 },
 "execution": { "profile": "auto" },
+"evidence": { "require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"] },
 "sandbox": { "builder": true },
 "second_opinion": { "risks": ["medium", "high"] },
 "decisions": { "write": true }
@@ -370,6 +397,6 @@ After a few weeks, `factory stats` shows what each reviewer finds and what it co
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
 An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
-`execution`, `limits.job_minutes` and `profiles` in a check came with 0.2.9,
+`evidence` came with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
 `decisions` came with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits`
 and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

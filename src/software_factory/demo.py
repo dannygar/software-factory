@@ -13,7 +13,8 @@ import uuid
 import zlib
 from pathlib import Path
 
-from .core import FactoryError, Stopped
+from .core import FactoryError, Stopped, matches
+from .evidence import SOURCE
 from .hve import ROLES, Skill, notes
 from .project import complete
 from .tools import AgentRun, extract_report
@@ -93,6 +94,7 @@ DOCUMENTS = {
 TOUR = {
     "hve": {"rpi": True, "folder": ""},
     "execution": {**DEMO["execution"], "profile": "auto"},
+    "evidence": {"require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"]},
     "limits": {"job_credits": 220, "day_credits": 6000, "job_minutes": 480},
     "second_opinion": {"risks": ["medium", "high"]},
     "preview": {**DEMO["preview"], "run": ["demo"]},
@@ -366,6 +368,12 @@ class DemoWorld:
     def _files(number):
         return FILES.get(number, ["web/src/app.js"])
 
+    def has(self, worktree, name):
+        return True
+
+    def touched(self, worktree, commit):
+        return self.changed(worktree)[0]
+
     def diff(self, worktree):
         return "\n".join(f"diff --git a/{name} b/{name}" for name in self.changed(worktree)[0])
 
@@ -487,19 +495,36 @@ class DemoWorld:
             return "VERDICT: PASS\n\n## Summary\n- A builder can start from this."
         if role == "spec":
             return (f"SPEC: READY\n\n## Summary\n- {title}.\n- Three acceptance criteria, each with a test.\n\n"
-                    "## Acceptance criteria\n1. The change is visible where the issue asks.\n"
-                    "2. Existing behavior stays the same.\n3. New behavior has a test.")
+                    f"## Acceptance criteria\n- AC-01{self._sources(number)}: The change is visible where the issue "
+                    "asks.\n"
+                    "- AC-02: Existing behavior stays the same.\n- AC-03: New behavior has a test.")
         if role == "builder":
             return (f"STATUS: READY\n\n## Summary\n- Round {turn}: {title}.\n- Added a test.\n\n"
+                    f"## Acceptance criteria\n{self._claims(number)}\n\n"
                     "## Verification\nRan the affected tests; all pass.")
         if role.startswith("reviewer-"):
             if number == 102 and turn == 2 and role == "reviewer-ux":
                 return ("VERDICT: CHANGES\n\n## Summary\n- The shortcuts fire while typing in the search box.\n\n"
                         "## Blocking\n1. Ignore arrow keys when an input has focus.")
-            return "VERDICT: PASS\n\n## Summary\n- Does what the spec asks.\n- Nothing blocking."
+            return ("VERDICT: PASS\n\n## Summary\n- Does what the spec asks.\n- Nothing blocking.\n\n"
+                    "## Acceptance criteria\n" + "\n".join(f"- {name}: accepted" for name in self._criteria(number)))
         return ("DECISION: APPROVE\n\n## Summary\n- Meets the spec.\n- Tests and reviews pass.\n\n"
                 "## Risk\nSmall and easy to revert.\n\n## Next steps\n"
                 "- Show the same hint on the wishlist page")
+
+    def _criteria(self, number):
+        return ["AC-01"] if number == 106 else ["AC-01", "AC-02", "AC-03"]
+
+    def _sources(self, number):
+        found = list(dict.fromkeys(SOURCE.findall(self.issues[number]["body"])))
+        return f" ({', '.join(found)})" if found else ""
+
+    def _claims(self, number):
+        file = self._files(number)[0]
+        test = f"{file.split('/')[0]}/tests/{Path(file).stem}.test.js > shows it"
+        # The riskiest job has one criterion without a test, for a person to decide about.
+        return "\n".join(f"- {name}: met; files: {file}{'' if (number, name) == (103, 'AC-02') else f'; tests: {test}'}"
+                         for name in self._criteria(number))
 
     # The page
 
@@ -521,7 +546,8 @@ class DemoWorld:
         text = "318 passed" if ok else "FAILED gallery.test.js: arrow keys move the photo"
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(text + "\n", encoding="utf-8")
-        return [{"name": "web", "ok": ok, "seconds": 3, "tail": text}]
+        ran = [check["name"] for check in self.config["checks"] if any(matches(name, check["paths"]) for name in files)]
+        return [{"name": name, "ok": ok, "seconds": 3, "tail": text} for name in ran or ["web"]]
 
     # Deploys
 

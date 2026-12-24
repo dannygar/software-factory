@@ -56,7 +56,8 @@ Three to five short bullets a busy person can skim.
 What to build and what is out of scope (ACCEPT).
 
 ## Acceptance criteria
-Numbered. Each one can be checked by a test or by looking at a named screen (SIZE: small).
+One line each: `- AC-01: what must be true`. Each one can be checked by a test or by looking at a named screen (SIZE:
+small).
 
 ## Left out
 What the issue asks for that this job won't build, complete enough to build from later (RESCOPED: yes).

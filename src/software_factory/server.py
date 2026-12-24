@@ -35,6 +35,7 @@ ACTIONS = {
     "add-spec": ("add_spec", {"path": str, "deploy": str}),
     "accept-breakdown": ("accept_breakdown", {"job_id": str}),
     "approve": ("approve", {"job_id": str, "head": str}),
+    "accept-gap": ("accept_gap", {"job_id": str, "criterion": str, "reason": str}),
     "approve-plan": ("approve_plan", {"job_id": str, "plan": str}),
     "set-profile": ("set_profile", {"job_id": str, "profile": str}),
     "feedback": ("feedback", {"job_id": str, "text": str}),
@@ -57,7 +58,7 @@ ACTIONS = {
 
 # What lets work through or lets it cost more. An agent that got at the token must not do these.
 DECISIONS = {"approve", "approve-plan", "accept-breakdown", "deploy", "set-deploy", "set-models", "allow-credits",
-             "allow-today", "allow-time"}
+             "allow-today", "allow-time", "accept-gap"}
 
 
 class Keys:
@@ -154,6 +155,8 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(engine.available_models)
         elif url.path == "/api/specs":
             self._reply(engine.suggest_specs)
+        elif url.path == "/api/trace":
+            self._reply(lambda: engine.trace(query.get("spec", "")))
         elif url.path == "/api/stats":
             days = query.get("days", "")
             self._reply(lambda: stats.collect(engine.store, int(days) if days.isdigit() and int(days) else None))

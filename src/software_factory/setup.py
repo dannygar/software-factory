@@ -15,6 +15,7 @@ SENSITIVE = ["*auth*", "*secret*", "*credential*", "*payment*", "*billing*", "*m
              "*.tf", "*.bicep"]
 # Small jobs took 27 to 220 credits, so these stop only what has gone wrong.
 NEW_LIMITS = {"job_credits": 2000, "day_credits": 6000, "job_minutes": 480}
+NEW_EVIDENCE = {"require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"]}
 NEW_EXECUTION = {"profile": "auto", "research": "adaptive", "critique": "adaptive", "refine": "adaptive"}
 SKIP = {"node_modules", "vendor", "dist", "build", "target", "bin", "obj", "factory"}
 
@@ -89,7 +90,7 @@ def init(root: Path) -> list[str]:
               **({"hve": {"rpi": True}} if hve.find() and not trouble else {}),
               "human_required": {"paths": SENSITIVE}, "limits": NEW_LIMITS, "sandbox": {"builder": True},
               "second_opinion": {"risks": ["medium", "high"]}, "decisions": {"write": True},
-              "execution": NEW_EXECUTION,
+              "execution": NEW_EXECUTION, "evidence": NEW_EVIDENCE,
               "deploy": {"environments": [], "targets": []}}
     files = {
         "factory/config.json": json.dumps(config, indent=2) + "\n",

@@ -431,6 +431,18 @@ class Git:
         lines = sum(int(count) for count in re.findall(r"(\d+) (?:insertion|deletion)", stat))
         return [name for name in names.split("\0") if name], lines
 
+    @staticmethod
+    def has(worktree, name: str) -> bool:
+        """Whether a checkout holds a file. A name that leads out of it doesn't count."""
+        root = Path(worktree).resolve()
+        path = (root / name).resolve()
+        return path.is_relative_to(root) and path.is_file()
+
+    def touched(self, worktree, commit: str) -> list[str]:
+        """The files that changed in a checkout since a commit."""
+        names = self("diff", "--name-only", "--no-renames", "-z", commit, "HEAD", cwd=worktree)
+        return [name for name in names.split("\0") if name]
+
     def diff(self, worktree) -> str:
         return self("diff", f"{self.upstream}...HEAD", cwd=worktree)
 

@@ -25,7 +25,9 @@ What the code does today, with file paths.
 What to change, file by file. Decisions, not options.
 
 ## Acceptance criteria
-Numbered. Each one can be checked by a test or by looking at a named screen.
+One line each: `- AC-01 (FR-012): what must be true`. The bracket names the requirements it comes from, such as FR-012 or
+T004. Leave it out when there are none. Each one can be checked by a test or by looking at a named screen. When you write
+the plan again, a criterion that stays the same keeps its number and its words, and a new one gets a new number.
 
 ## Tests
 Which test files to extend and the cases that would fail without this change.

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .core import LEAST_CREDITS, PROFILES, RISKS, FactoryError
+from .core import LEAST_CREDITS, PROFILES, PROOF, RISKS, FactoryError
 
 PACKAGE = Path(__file__).resolve().parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -54,6 +54,7 @@ DEFAULTS = {
     "agent_timeout_minutes": {"default": 30, "builder": 120},
     "agent_max_credits": {"default": 500, "builder": 3000},
     "sandbox": {"builder": False, "read": [], "write": [], "deny": []},
+    "evidence": {"require": [], "critical": []},
     "limits": {"job_credits": 0, "day_credits": 0, "job_minutes": 0},
     "notify": {"command": [], "on": ["question", "decision", "stopped", "quiet", "limit", "deploy", "deploy-failed"]},
     "blocked_commands": ["git push", "gh", "az", "azd", "aws", "gcloud", "kubectl", "terraform", "docker"],
@@ -71,7 +72,8 @@ DEFAULTS = {
 }
 # Sections whose keys are fixed, so an unknown one is a typo worth stopping for.
 FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox",
-         "second_opinion", "preview", "copilot_review", "decisions", "execution")
+         "second_opinion", "preview", "copilot_review", "decisions", "execution",
+         "evidence")
 EVENTS = (*DEFAULTS["notify"]["on"], "finished")
 
 # What GitHub says a review costs on average, in credits. The real cost can't be read.
@@ -247,6 +249,9 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
         least = 1 if key == "job_minutes" else LEAST_CREDITS
         need(type(value) is int and (value == 0 or value >= least),
              f"limits.{key} must be a whole number, {least} or more, or 0 for no limit.")
+    for key, kinds in config["evidence"].items():
+        _strings(kinds, f"evidence.{key}")
+        need(set(kinds) <= set(PROOF), f"evidence.{key} can hold {', '.join(PROOF)}.")
     depth = config["execution"]
     known = ("off", "auto", *PROFILES)
     need(depth["profile"] in known, f"execution.profile must be {', '.join(known)}.")
