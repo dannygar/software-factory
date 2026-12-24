@@ -83,6 +83,11 @@ inside that list: `"run": [["npm", "test"]]`.
 A check runs when a job changes a file that matches its `paths`. `setup` runs once in each new checkout, and again when
 the base branch is merged in. Both run without your GitHub and cloud sign-ins. `timeout_minutes` is 60 unless you set it.
 
+Don't turn on git hooks in `setup`. An agent can change the hooks in its checkout, and the factory's own git would run them
+outside the sandbox. So the factory stops a job whose checkout has git settings of its own, such as from
+`git config --worktree core.hooksPath .githooks`. Run what the hooks do in `checks` instead. `factory doctor` finds such a
+command, but not one inside a script.
+
 ### Python
 
 A virtual environment in your main checkout is fine when it holds only the project's dependencies. If the project itself
@@ -141,7 +146,8 @@ A merge on GitHub counts at any stage. It deploys by itself only when the merged
 - An environment with `confirm` never deploys until someone types that word in the dashboard. Give production one.
 - A target deploys when a job changed a file in its `paths`. Targets deploy in the order listed.
 - `before` runs for every target before any of them deploys, so a refusal stops everything. `after` checks one target.
-- Commands run in a clean checkout of the latest merged code, with your real sign-ins.
+- Commands run in a clean checkout of the latest merged code, with your real sign-ins. A script that a command starts has to
+  be merged before the first deploy. `factory doctor` names those that aren't.
 - `links` names ignored folders of the main checkout that a deploy needs, such as `.azure`. They're linked in while it
   runs. A folder named `.azure` is copied instead, because `azd` refuses a linked one. What `azd` changes in it is saved
   back afterwards, unless you changed the same value meanwhile.

@@ -32,7 +32,8 @@ from software_factory.project import DEFAULTS, Project, complete, deploy_choice,
 from software_factory.sandbox import Sandbox
 from software_factory.server import DECISIONS, Server
 from software_factory.setup import detect, init
-from software_factory.tools import Agents, Checks, Git, GitHub, Notifier, Processes, Result, extract_report
+from software_factory.tools import (Agents, Checks, Git, GitHub, Notifier, Processes, Result, extract_report,
+                                    setup_trouble)
 
 CONFIG = {**DEMO, "ci": {"timeout_minutes": 1, "poll_seconds": 0, "grace_seconds": 0}}
 
@@ -2407,6 +2408,18 @@ class TestGit:
         with pytest.raises(FactoryError, match="core.fsmonitor"):
             again.head(worktree)
 
+    def test_it_knows_which_scripts_a_deploy_would_miss(self, repo):
+        git, origin, tool, _ = repo
+        self.commit(git, origin, ".gitignore", "dist/\n")
+        (origin / "ops").mkdir()
+        self.commit(git, origin, "ops/ship.ps1", "exit 0\n")
+        (tool.repo / "ops").mkdir(exist_ok=True)
+        (tool.repo / "ops" / "verify.py").write_text("only here\n")
+        tool.fetch()
+        tool("merge", "--ff-only", tool.upstream)
+        assert tool.lost(["dist/deploy.js", "ops/ship.ps1", "ops/verify.py"]) == ["ops/verify.py"]
+        assert tool.lost(["ops/ship.ps1"]) == []
+
     def test_a_checkout_goes_back_to_how_it_was(self, repo):
         git, origin, tool, job = repo
         self.commit(git, origin, ".gitignore", "kept/\nnew*/\n")
@@ -3221,6 +3234,52 @@ class TestReports:
         run(engine, 101)
         text = engine.reports.cost("RISK: low\n\n## Parts\n1. One.\n2. Two.")
         assert "going by 1 merged job." in text and "more than a guess" in text and "for each of 2 parts" in text
+
+
+@pytest.mark.parametrize(("command", "script"), [
+    ("pwsh -NoProfile -File factory/ship.ps1 -Target {target}", "factory/ship.ps1"),
+    ("{python} ./ops/verify.py {env}", "ops/verify.py"),
+    (["pwsh", "-File", ".\\ops\\ship.ps1"], "ops/ship.ps1"),
+    ("./deploy.sh {env}", "deploy.sh"),
+    ("bash -e deploy.sh", "deploy.sh"),
+    ("pwsh -Command './ops/ship.ps1'", None),
+    ("python -m pytest smoke.py", None),
+    ("ssh host scripts/deploy.sh", None),
+    ("python {main}/ops/ship.py", None),
+    ("python ops/{env}.py", None),
+    ("python ../elsewhere/ship.py", None),
+    ("python C:/ops/ship.py", None),
+    ("azd deploy web", None),
+])
+def test_the_scripts_of_a_deploy_are_known(command, script):
+    config = complete({"repo": "me/app", "deploy": {"environments": [{"name": "test"}], "targets": [
+        {"name": "web", "paths": ["web/*"], "run": "azd deploy web", "after": command}]}})
+    assert deploying.scripts(config) == ([script] if script else [])
+
+
+def test_the_scripts_that_check_a_deploy_and_undo_it_count_too():
+    config = complete({"repo": "me/app", "deploy": {"environments": [{"name": "test"}], "targets": [
+        {"name": "web", "paths": ["web/*"], "run": "azd deploy web",
+         "verify": {"run": "python smoke.py", "metrics": "node numbers.mjs", "limits": {"errors": {"max": 1}}},
+         "rollback": {"run": "./back.sh {previous}"}}]}})
+    assert deploying.scripts(config) == ["back.sh", "numbers.mjs", "smoke.py"]
+
+
+@pytest.mark.parametrize(("command", "trouble"), [
+    ("git config --worktree core.hooksPath .githooks", "every job would stop"),
+    ("git config --worktree core.hooksPath {main}/.githooks", "every job would stop"),
+    ("git config set --worktree user.name me", "every job would stop"),
+    ("git config core.hooksPath .githooks", "An agent can change the hooks"),
+    ("git config core.hooksPath {main}/.githooks", ""),
+    ("git config --worktree core.sparseCheckout true", ""),
+    ("git config --worktree --get core.hooksPath", ""),
+    ("git config --worktree --unset core.hooksPath", ""),
+    ("git config extensions.worktreeConfig true", ""),
+    ("npm ci", ""),
+])
+def test_doctor_knows_git_settings_that_setup_must_not_make(command, trouble):
+    said = setup_trouble(command.split())
+    assert trouble in said and bool(said) == bool(trouble)
 
 
 def test_doctor_knows_an_old_skill(tmp_path):

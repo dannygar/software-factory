@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from . import __version__, client, evidence, features, hve, lessons, sandbox, settings, specs, stats, workers
 from .core import FINISHED, PROFILES, SECOND_OPINION, FactoryError, InstanceLock, Models, Store, matches
 from .demo import DEMO, TOUR, DemoWorld, demo_settings, demo_skills, seed_feature, tour
-from .deploy import Deployer
+from .deploy import Deployer, scripts
 from .engine import Engine
 from .preview import Preview, browser
 from .project import PACKAGE, Project, deploy_choice, find_root, git_output, load_briefs, placeholders
@@ -30,7 +30,7 @@ from .setup import NEW_LIMITS
 from .setup import init as init_project
 from .workers import Worker
 from .tools import (Agents, Checks, Git, GitHub, Notifier, Processes, copilot_command, die_with_us, list_models,
-                    program, show, venv_python)
+                    program, setup_trouble, show, venv_python)
 
 DEMO_PORT = 8699
 HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
@@ -641,6 +641,23 @@ def doctor(args) -> int:
         return f"{repo}, {theirs['visibility']}, {place}"
     settings += [(f"Repository {name}", lambda name=name: other(name)) for name in config["repos"]]
     git = Git(Processes(), config["base_branch"], found.root)
+
+    def setup():
+        commands = [command for step in config["setup"] for command in step["run"]]
+        trouble = next(filter(None, map(setup_trouble, commands)), "")
+        if trouble:
+            raise FactoryError(trouble)
+        return f"{len(commands)} command{'s' if len(commands) > 1 else ''}"
+
+    def shipped():
+        git.fetch()
+        lost = git.lost(scripts(config))
+        if lost:
+            raise FactoryError(f"{', '.join(lost)} {'is' if len(lost) == 1 else 'are'} not on {git.upstream}, and "
+                               "deploys run from there. Commit, push and merge first.")
+        return ", ".join(scripts(config))
+    settings += [("Setup", setup)] if config["setup"] else []
+    settings += [("Deploy scripts", shipped)] if scripts(config) else []
     settings += [(f"Worker {given['name']}", lambda given=given: there(given)) for given in config["workers"]]
     settings += [(f"Linked folder {link}", lambda link=link: folder(found.main / link))
                  for link in config["deploy"]["links"]]
