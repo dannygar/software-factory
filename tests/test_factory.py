@@ -21,7 +21,7 @@ import pytest
 
 from software_factory import cli, client, evidence, hve, profiles, recovery, sandbox, specs, stats
 from software_factory import deploy as deploying
-from software_factory.core import FactoryError, Passing, InstanceLock, Models, Stopped, Store, human_reasons
+from software_factory.core import FactoryError, Passing, InstanceLock, Models, Stopped, Store, human_reasons, overlap
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
 from software_factory.deploy import Deployer
 from software_factory.engine import Engine, quote_issue, read_left_out
@@ -1696,10 +1696,10 @@ class TestSpecs:
             engine.add_spec(TASKS, "none")
         first = engine.store.jobs()[0]["id"]
         [second] = engine.add_spec(TASKS, "none")
-        assert engine.store.get(second)["after"] == first
+        assert engine.store.get(second)["needs"] == [first]
         engine.reject(first, "Wrong order.")
         [again] = engine.add_spec(TASKS, "none")
-        assert engine.store.get(second)["after"] == again
+        assert engine.store.get(second)["needs"] == [again]
         assert settle(engine, again)["stage"] == settle(engine, second)["stage"] == "done"
         monkeypatch.setattr(world, "spec", lambda _: world.base_file(TASKS).replace("[ ] T002", "[x] T002"))
         with pytest.raises(FactoryError, match="already has a job"):
@@ -1711,7 +1711,7 @@ class TestSpecs:
         monkeypatch.setattr(world, "spec", lambda _: before.replace("- [ ] T002", "- [ ] T009 More\n- [ ] T002"))
         with pytest.raises(FactoryError, match="unfinished jobs from before: #107"):
             engine.add_spec(TASKS, "none")
-        assert len(engine.store.jobs()) == 2 and engine.store.get(second)["after"] == first
+        assert len(engine.store.jobs()) == 2 and engine.store.get(second)["needs"] == [first]
         assert settle(engine, second)["stage"] == "done"
         [more] = engine.add_spec(TASKS, "none")
         assert "T009" in world.issues[engine.store.get(more)["issue"]]["body"]
@@ -1719,18 +1719,18 @@ class TestSpecs:
     def test_going_on_without_a_dropped_part_still_waits_for_the_earlier_ones(self, engine, world):
         first, second = engine.add_spec(TASKS, "none")
         third = engine.store.create({"number": 900, "title": "x", "url": ""}, "none", engine.worktree_root,
-                                    after=second)
+                                    needs=[second])
         engine.reject(second, "Not now.")
         settle(engine, third["id"])
         engine.retry(third["id"])
-        assert engine.store.get(third["id"])["after"] == first
+        assert engine.store.get(third["id"])["needs"] == [first]
 
     def test_a_dropped_part_keeps_its_place_when_its_issue_is_run_again(self, engine, world):
         first, second = engine.add_spec(TASKS, "none")
         issue = engine.store.get(first)["issue"]
         engine.reject(first, "Not now.")
         again = engine.run_issue(issue, "none")
-        assert engine.store.get(second)["after"] == again
+        assert engine.store.get(second)["needs"] == [again]
         assert engine.store.get(again)["part"] == engine.store.get(first)["part"]
         engine.reject(again, "Not now either.")
         [added] = engine.add_spec(TASKS, "none")
@@ -1752,7 +1752,7 @@ class TestSpecs:
         assert settle(engine, second)["stage"] == "done"
         world.issues[engine.store.get(first)["issue"]]["state"] = "OPEN"
         again = engine.store.get(engine.run_issue(engine.store.get(first)["issue"], "none"))
-        assert (again["part"], again["after"]) == (None, None)
+        assert (again["part"], again["needs"]) == (None, [])
 
     def test_a_dropped_breakdown_still_needs_a_person_when_it_is_run_again(self, engine):
         [job_id] = engine.add_spec(PRD, "ask")
@@ -1777,7 +1777,7 @@ class TestSpecs:
             engine.add_spec(PRD, "ask")
         engine.set_deploy(job_id, "none")
         first, second = engine.accept_breakdown(job_id)
-        assert engine.store.get(job_id)["stage"] == "done" and engine.store.get(second)["after"] == first
+        assert engine.store.get(job_id)["stage"] == "done" and engine.store.get(second)["needs"] == [first]
         assert settle(engine, second)["deploy"]["choice"] == "none"
         assert job["issue"] not in [issue["number"] for issue in world.queue()]
         with pytest.raises(FactoryError):
@@ -1827,7 +1827,7 @@ class TestSpecs:
         path = engine.store.folder(job["id"]) / "job.json"
         saved = json.loads(path.read_text(encoding="utf-8"))
         path.write_text(json.dumps({key: value for key, value in saved.items()
-                                    if key not in ("kind", "spec", "part", "after", "parts", "steps")}))
+                                    if key not in ("kind", "spec", "part", "needs", "touches", "parts", "steps")}))
         engine.approve(job["id"], job["head"])
         assert settle(engine, job["id"])["stage"] == "deploy" and engine.snapshot()["jobs"][0]["waits"] is None
 
@@ -3208,6 +3208,91 @@ def test_doctor_knows_an_old_skill(tmp_path):
     old = tmp_path / "SKILL.md"
     old.write_text("# Factory\n", encoding="utf-8")
     assert cli.skill_version(old) == 0 < cli.skill_version(cli.PACKAGE / "templates" / "SKILL.md")
+
+
+class TestSideBySide:
+    """Parts of one document that don't need each other. The world's own breakdown would be a chain."""
+
+    def start(self, engine, world, *parts, deploy="none", slots=3):
+        """Accept a breakdown with these parts: what each needs, and what it touches."""
+        engine.config["concurrency"] = slots
+        listed = "\n\n".join(f"### {number}. Part {number}\nNeeds: {needs}\nTouches: {touches}\n\nBuild {number}."
+                             for number, (needs, touches) in enumerate(parts, 1))
+        story = world._story
+        world._story = lambda role, *rest: f"DECISION: ACCEPT\n\n## Parts\n\n{listed}" if role == "breakdown" else (
+            story(role, *rest))
+        job = settle_planned(engine, engine.add_spec(PRD, deploy)[0])
+        return engine.accept_breakdown(job["id"])
+
+    def begun(self, engine, ids):
+        """Let everything start that may, and hold it there."""
+        started = []
+        engine._start = lambda job_id: started.append(job_id)
+        engine.live = lambda job_id: job_id in started
+        engine._start_ready_jobs()
+        return [ids.index(name) + 1 for name in started]
+
+    def test_the_middle_of_a_diamond_is_built_side_by_side(self, engine, world):
+        ids = self.start(engine, world, ("none", "a/*"), ("1", "b/*"), ("1", "c/*"), ("2, 3", "d/*"))
+        assert [engine.store.get(name)["needs"] for name in ids] == [[], ids[:1], ids[:1], ids[1:3]]
+        assert [call[1:] for call in names(world, "order")] == [(109, 108), (110, 108), (111, 109), (111, 110)]
+        assert "at the same time" in world.issues[109]["body"]
+        assert settle(engine, ids[0])["stage"] == "done"
+        assert self.begun(engine, ids) == [2, 3]
+
+    def test_a_dropped_part_stops_only_what_needs_it(self, engine, world):
+        ids = self.start(engine, world, ("none", "a/*"), ("none", "b/*"), ("1", "c/*"), ("2, 3", "d/*"))
+        engine.reject(ids[0], "Not now.")
+        assert "which was dropped" in settle(engine, ids[2])["error"]
+        assert settle(engine, ids[1])["stage"] == "done"
+        jobs = {job["id"]: job for job in engine.store.jobs()}
+        assert engine.waits_for(jobs[ids[3]], jobs)["id"] == ids[2]
+        engine.retry(ids[2])
+        assert engine.store.get(ids[2])["needs"] == [] and settle(engine, ids[3])["stage"] == "done"
+
+    @pytest.mark.parametrize(("needs", "says"), [
+        (("none", "3", "1"), "Part 2 needs 3"), (("none", "none", "1"), "Nothing comes after parts 2, 3")])
+    def test_a_graph_that_cannot_work_goes_back_to_the_agent(self, engine, world, needs, says):
+        with pytest.raises(AssertionError, match=says):
+            self.start(engine, world, *((need, "a/*") for need in needs))
+        assert [call[2] for call in names(world, "agent")] == ["breakdown", "breakdown"]
+
+    def test_parts_without_those_lines_and_older_jobs_stay_in_order(self, engine):
+        parts = specs.proposed("### 1. A\n\nx\n\n### 2. B\n\ny\n\n### 3. C\n\nz")
+        assert [part["needs"] for part in parts] == [[], [1], [2]] and specs.steps(parts) == [[1], [2], [3]]
+        with_lines = specs.proposed("### 1. A\nNeeds: none\nTouches: `./web/*`, api/x.py\n\nx")[0]
+        assert specs.key("p", with_lines) == specs.key("p", parts[0]) and with_lines["touches"] == ["web/*", "api/x.py"]
+        first = engine.store.create({"number": 900, "title": "x", "url": ""}, "none", engine.worktree_root)
+        path = engine.store.folder(first["id"]) / "job.json"
+        saved = {key: value for key, value in first.items() if key not in ("needs", "touches")}
+        path.write_text(json.dumps({**saved, "after": "899-y"}), encoding="utf-8")
+        assert engine.store.get(first["id"])["needs"] == ["899-y"] and "after" not in engine.store.get(first["id"])
+
+    def test_overlapping_parts_take_turns_and_another_one_takes_the_slot(self, engine, world):
+        ids = self.start(engine, world, ("none", "web/orders/*"), ("none", "web/*"), ("none", "api/*"),
+                         ("1, 2, 3", "tests/*"), slots=2)
+        assert self.begun(engine, ids) == [1, 3]
+        waits = next(job for job in engine.snapshot()["jobs"] if job["id"] == ids[1])["waits"]
+        assert waits["issue"] == 108 and waits["shares"] == ["web/*"]
+
+    @pytest.mark.parametrize(("ours", "theirs", "same"), [
+        ("*.md", "web/a.js", True), ("web/*", "web/orders/a.js", True), ("web/orders/*", "web/*", True),
+        ("api/*", "web/*", False), ("web/orders/*", "web/order.js", False)])
+    def test_only_the_fixed_start_of_a_pattern_is_certain(self, ours, theirs, same):
+        assert bool(overlap([ours], [theirs])) == same
+
+    def test_what_a_job_really_changed_counts_and_a_surprise_is_shown(self, engine, world):
+        ids = self.start(engine, world, ("none", "api/*"), ("none", "docs/*"), ("none", "web/*"),
+                         ("1, 2, 3", "tests/*"))
+        for name in ids[:2]:
+            job = engine.store.get(name)
+            world.add_worktree(job)
+            Path(job["worktree"]).mkdir(parents=True)
+            engine.store.update(name, {"stage": "build", "head": "1" * 40})  # each one changed web/src/app.js
+        shown = {job["id"]: job for job in engine.snapshot()["jobs"]}
+        assert shown[ids[2]]["waits"]["shares"] == ["web/*"]
+        assert shown[ids[0]]["same_files"] == [
+            {"issue": 109, "url": shown[ids[1]]["url"], "files": ["web/src/app.js"]}]
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")

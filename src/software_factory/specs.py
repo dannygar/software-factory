@@ -84,23 +84,56 @@ def tasks(text: str) -> list[dict]:
             name = re.sub(r"^Phase +\w+ *[:.-] *", "", phase["title"])
             name = re.sub(r"\s*\(Priority:.*$", "", name)
             body = re.sub(r"(\n\s*---+\s*)+$", "", "\n".join(phase["lines"]).strip() + "\n").strip()
-            parts.append({"title": f"{feature}: {name}" if feature else name, "text": body})
+            # Spec Kit marks what can go together inside a phase, not between phases, so these stay one after another.
+            parts.append({"title": f"{feature}: {name}" if feature else name, "text": body, "touches": [],
+                          "needs": [len(parts)] if parts else []})
     if not parts:
         raise FactoryError("Every task in it is ticked, so there's nothing left to build.")
     return parts
 
 
 def proposed(text: str) -> list[dict]:
-    """The parts an agent wrote, each below a ``### 1. Title`` heading."""
+    """The parts an agent wrote, each below a ``### 1. Title`` heading, with what each one needs and touches."""
     found = re.split(r"^### +(?:\d+[.)] *)?(.+)$", text, flags=re.M)
-    parts = [{"title": name.strip(), "text": body.strip()} for name, body in zip(found[1::2], found[2::2])]
+    parts = [_part(number, name, body) for number, (name, body) in enumerate(zip(found[1::2], found[2::2]), 1)]
     if not parts or any(not part["text"] for part in parts):
         raise FactoryError("The report has no valid Parts section (expected `### 1. Title`, then what to build).")
     if len(parts) > MAX_PARTS:
         raise FactoryError(f"The report has {len(parts)} parts, and {MAX_PARTS} is the most. Split the document.")
     if len({part["title"].lower() for part in parts}) < len(parts):
         raise FactoryError("The report has two parts with the same title.")
+    last = set(range(1, len(parts) + 1)) - {number for part in parts for number in part["needs"]}
+    if len(last) > 1:
+        raise FactoryError(f"Nothing comes after parts {', '.join(map(str, sorted(last)))}, so nobody would check them "
+                           "together. End with one part that needs them all and checks the whole.")
     return parts
+
+
+def _part(number: int, name: str, body: str) -> dict:
+    """One part. Its ``Needs:`` and ``Touches:`` lines stay out of the text, which names it: see :func:`key`."""
+    said = {key.lower(): value.strip() for key, value in re.findall(r"^(Needs|Touches):[ \t]*(.*)$", body, re.M | re.I)}
+    text = re.sub(r"^(?:Needs|Touches):.*\n?", "", body, flags=re.M | re.I).strip()
+    # Without the line, it comes after the one before it, as every part did once.
+    needs = sorted({int(found) for found in re.findall(r"\d+", said["needs"])}) if "needs" in said else (
+        [number - 1] if number > 1 else [])
+    if any(not 1 <= need < number for need in needs):
+        raise FactoryError(f"Part {number} needs {', '.join(map(str, needs))}. A part can only need parts before it.")
+    paths = [path.strip(" `").removeprefix("./") for path in re.split(r"[,\s]+", said.get("touches", ""))]
+    return {"title": name.strip(), "text": text, "needs": needs,
+            "touches": [path for path in paths if path and path.lower().rstrip(".") != "none"]}
+
+
+def needs(parts: list[dict], number: int) -> list[int]:
+    """The numbers of the parts that one needs. Parts saved before 0.3.2 each need the one before."""
+    return parts[number - 1].get("needs", [number - 1] if number > 1 else [])
+
+
+def steps(parts: list[dict]) -> list[list[int]]:
+    """The parts by when they can start: first those that need nothing, then those that need only them, and so on."""
+    depth: dict[int, int] = {}
+    for number in range(1, len(parts) + 1):
+        depth[number] = 1 + max((depth[need] for need in needs(parts, number)), default=0)
+    return [[number for number, at in depth.items() if at == step] for step in range(1, max(depth.values()) + 1)]
 
 
 def coverage(document: str, answer: str) -> str:
@@ -118,9 +151,13 @@ def key(path: str, part: dict) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def issue_body(path: str, part: dict, number: int, total: int, design: list[str]) -> str:
+def issue_body(path: str, parts: list[dict], number: int, design: list[str]) -> str:
+    part, before = parts[number - 1], needs(parts, number)
+    order = "The parts are built in order." if all(len(step) == 1 for step in steps(parts)) else (
+        (f"It builds on part {' and '.join(map(str, before))}, and that's merged. " if before else "")
+        + "Other parts may be built at the same time, so stay out of what belongs to them.")
     lines = [part["text"], "", "## Where this comes from", "",
-             f"Part {number} of {total} of a spec in this repository, `{path}`. The parts are built in order. Build "
+             f"Part {number} of {len(parts)} of a spec in this repository, `{path}`. {order} Build "
              "all of this part and nothing from the others."]
     if design:
         lines += ["", "Read the design first:", "", *(f"- `{name}`" for name in design)]

@@ -471,7 +471,16 @@ urllib.request.urlopen(request, timeout=30)
 
 - A file named `tasks.md`, or one with lines such as `- [ ] T001 Create the model`, is read as a Spec Kit task list. Each
   `## ` section with open tasks becomes a job.
+  They're built one after another, because Spec Kit says what can go together only inside a phase.
 - Any other file goes to the `breakdown` agent, and a person accepts its proposal. It proposes at most 20 jobs.
+- The agent says what each part **needs** and which folders it **touches**. A part starts once everything it needs has merged, so
+  parts that don't need each other are built side by side, as far as `concurrency` allows. You see that before you accept.
+- Two parts that touch the same folder take turns, and another one that is ready goes first. For a part under way, the files that it
+  really changed count too. A part that nobody said this about runs by itself. **Build it anyway** ends the wait.
+- When two jobs turn out to change the same file after all, both say so and go on. Whichever merges last takes in the other one, and
+  is tested again before it merges, as always.
+- When nothing comes after several parts, the breakdown has to end with one that checks them together.
+- A part that you drop stops only what needs it. **Try again** on the next one builds it without that part.
 
 ## Turn on what came later
 

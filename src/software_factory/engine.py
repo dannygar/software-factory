@@ -20,7 +20,7 @@ from . import deploy as deploying
 from . import evidence, profiles, recovery, specs
 from .core import (ACTIVE, FINISHED, LEAST_CREDITS, PROFILES, RISKS, TRANSITIONS, WRITERS, FactoryError, LimitReached,
                    Models, Passing, Stopped, Store, SECOND_OPINION, agent_cap, costs, human_reasons, matches, now,
-                   ran_on, route)
+                   overlap,                   ran_on, route)
 from .evidence import section
 from .phases import phases
 from .hve import Skill
@@ -80,6 +80,7 @@ class Engine:
         self._credits = threading.Lock()
         self._proof = threading.Lock()  # held while a job's evidence changes
         self.reports = Reports(self)
+        self._changed: dict[str, tuple[str, list[str]]] = {}
         self.activity: dict[str, dict[str, str]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._wanted: set[str] = set()
@@ -297,6 +298,8 @@ class Engine:
                     self._start(job["id"])
                 continue
             before = self.waits_for(job, jobs)
+            if not before and (self.running or job["id"] in self._wanted) and self._in_the_way(job, jobs):
+                continue  # another part takes the slot
             if before and before["stage"] == "rejected":
                 self.store.update(job["id"], {"error": f"It builds on #{before['issue']}, which was dropped. Try again "
                                                        "to build it anyway, or drop it too."})
@@ -316,9 +319,42 @@ class Engine:
 
     @staticmethod
     def waits_for(job: dict, jobs: dict[str, dict]) -> dict | None:
-        """The job that has to merge before this one starts, while it hasn't."""
-        before = jobs.get(Engine._standing(job["after"], jobs)) if job["stage"] == "intake" else None
-        return before if before and not before["deploy"]["merge_commit"] else None
+        """A job that has to merge before this one starts, while it hasn't. One that was dropped comes first."""
+        needed = [jobs.get(Engine._standing(name, jobs)) for name in job["needs"]] if job["stage"] == "intake" else []
+        left = [before for before in needed if before and not before["deploy"]["merge_commit"]]
+        return min(left, key=lambda before: before["stage"] != "rejected", default=None)
+
+    def _begun(self, job: dict, jobs: dict[str, dict]) -> list[dict]:
+        """The other jobs whose work isn't merged yet."""
+        return [other for other in jobs.values() if other["id"] != job["id"] and other["kind"] != "breakdown"
+                and other["stage"] not in FINISHED and not other["deploy"]["merge_commit"]
+                and (other["stage"] != "intake" or self.live(other["id"]))]
+
+    def _in_the_way(self, job: dict, jobs: dict[str, dict]) -> tuple[dict, list[str]] | None:
+        """A part of the same document that is being built where this one would change something, and where.
+
+        A part that nobody said this about could touch anything, so it runs by itself.
+        """
+        if job["stage"] != "intake" or not job["part"] or job["anyway"]:
+            return None
+        for other in self._begun(job, jobs):
+            if other["spec"] == job["spec"] and other["part"]:
+                shared = overlap(job["touches"] or ["*"], [*(other["touches"] or ["*"]), *self._changes(other)])
+                if shared:
+                    return other, shared
+        return None
+
+    def _changes(self, job: dict) -> list[str]:
+        """The files that a job has really changed so far, read again only after its next commit."""
+        if not job["head"] or not Path(job["worktree"]).exists() and not self.demo:
+            return []
+        known = self._changed.get(job["id"])
+        if not known or known[0] != job["head"]:
+            try:
+                known = self._changed[job["id"]] = job["head"], self.git.changed(job["worktree"])[0]
+            except FactoryError:
+                return []  # its checkout is on the way in or out
+        return known[1]
 
     @staticmethod
     def _standing(job_id: str | None, jobs: dict[str, dict]) -> str | None:
@@ -761,7 +797,7 @@ class Engine:
                 notes = ", ".join(f"feedback-{number + 1}.md" for number in range(job["feedback"]))
                 task += ("\n\nYou proposed parts before: they're in breakdown.md. The operator wants changes. Read "
                          f"{notes} and do what they ask.")
-        report = self._work(job, role, task).text
+        report = self._strict(self._work, job, role, task, _cut_wrong if role == "breakdown" else lambda text: "")
         decision = field(report, "DECISION", ("ACCEPT", "NEEDS-INFO", "REJECT"))
         self.store.write(job["id"], f"{role}.md", report)
         if decision == "NEEDS-INFO":
@@ -815,11 +851,15 @@ class Engine:
         """Show a person the parts. Nothing is created until they accept them."""
         listed = section(report, "Parts")
         parts = specs.proposed(listed)
-        steps = "\n".join(f"{number}. {part['title']}" for number, part in enumerate(parts, 1))
+        side_by_side = any(len(step) > 1 for step in specs.steps(parts))
+        steps = "\n".join(f"{number}. {part['title']}" + (
+            f" (needs {' and '.join(map(str, part['needs'])) or 'nothing'})" if side_by_side else "")
+            for number, part in enumerate(parts, 1))
         left = section(report, "Left out")
         gap = specs.coverage(document, f"{listed}\n{left}")
         notes = "\n\n".join(filter(None, (gap, left and f"Left out:\n\n{left}")))
-        waiting = f"It would become {counted(len(parts), 'job')}, built in this order:\n{steps}\n\n{notes}".strip()
+        how = "each as soon as what it needs has merged" if side_by_side else "built in this order"
+        waiting = f"It would become {counted(len(parts), 'job')}, {how}:\n{steps}\n\n{notes}".strip()
         self.github.comment(job["issue"], f"The factory proposes these parts, and waits for a person to accept them."
                                           f"\n\n{gap}\n\n{report}")
         self.store.advance(job["id"], "planned", parts=parts, waiting=waiting)
@@ -1867,7 +1907,7 @@ class Engine:
         self._post_evidence(job["id"], note)
         job = self.store.advance(job["id"], "deploy", note, waiting="Merged. Choose where to deploy it.")
         for other in self.store.jobs():
-            if other["after"] == job["id"] and other["stage"] == "intake":
+            if job["id"] in other["needs"] and other["stage"] == "intake":
                 self._want(other["id"])
         self.github.label(job["issue"], remove=("needs_human", "needs_info"))
         self._remove_checkout(job)
@@ -2084,7 +2124,7 @@ class Engine:
             last = next((job for job in reversed(jobs) if job["issue"] == number), None)
             # A dropped part of a spec keeps its place, and a breakdown always needs a person.
             same = last and (last["stage"] == "rejected" or last["kind"] == "breakdown")
-            fields = {key: last[key] for key in ("kind", "spec", "part", "after")} if same else {}
+            fields = {key: last[key] for key in ("kind", "spec", "part", "needs", "touches")} if same else {}
             if fields.get("kind") == "breakdown":
                 self._refuse_breakdown(fields["spec"])
             again = next((job for job in jobs if fields.get("part") and job["part"] == fields["part"]
@@ -2096,8 +2136,9 @@ class Engine:
             job = self.store.create(issue, deploy, self.worktree_root, **fields, **asked)
             self.store.update(job["id"], {"blocked_by": self._blockers(job, issue)})
             for other in jobs:
-                if last and other["after"] == last["id"] and other["stage"] == "intake" and not self.live(other["id"]):
-                    self.store.update(other["id"], {"after": job["id"], "error": None})
+                if last and last["id"] in other["needs"] and other["stage"] == "intake" and not self.live(other["id"]):
+                    needs = [job["id"] if name == last["id"] else name for name in other["needs"]]
+                    self.store.update(other["id"], {"needs": needs, "error": None})
                     self._want(other["id"])
             self._want(job["id"])
             return job["id"]
@@ -2161,31 +2202,30 @@ class Engine:
             return added
 
     def _chain(self, path: str, parts: list[dict], deploy: str, asked: dict) -> tuple[list[str], list[str]]:
-        """A job for each part, each starting after the one before it merged: all of them, and the new ones."""
+        """A job for each part, each starting once what it needs has merged: all of them, and the new ones."""
         design = specs.beside(path, self.git.documents()) if specs.is_tasks(path, parts[0]["text"]) else []
-        bodies = [specs.issue_body(path, part, number, len(parts), design) for number, part in enumerate(parts, 1)]
+        bodies = [specs.issue_body(path, parts, number, design) for number in range(1, len(parts) + 1)]
         self._refuse_overlap(path, {specs.key(path, part) for part in parts})
         # A dropped part may be added again. Any other one is under way or built.
         known = {job["part"]: job for job in self.store.jobs() if job["part"] and job["stage"] != "rejected"}
         self.github.ensure_labels()
-        ids, added, after = [], [], None
-        for part, body in zip(parts, bodies):
-            key = specs.key(path, part)
+        ids, added = [], []
+        for number, (part, body) in enumerate(zip(parts, bodies), 1):
+            key, needs = specs.key(path, part), [ids[need - 1] for need in specs.needs(parts, number)]
             job = known.get(key)
             if not job:
-                before, after = after, self._admit(
-                    part["title"], body, deploy, spec=path, part=key, after=after, **asked)
-                added.append(after)
-                if before:
-                    self.github.show_order(self.store.get(after)["issue"], self.store.get(before)["issue"])
-            else:
-                if job["stage"] == "intake" and not self.live(job["id"]):
-                    if job["after"] != after:
-                        self.store.update(job["id"], {"after": after, "error": None})
-                    self.github.add_queue_label(job["issue"])
-                    self._want(job["id"])
-                after = job["id"]
-            ids.append(after)
+                ids.append(self._admit(part["title"], body, deploy, spec=path, part=key, needs=needs,
+                                       touches=part.get("touches", []), **asked))
+                added.append(ids[-1])
+                for before in needs:
+                    self.github.show_order(self.store.get(ids[-1])["issue"], self.store.get(before)["issue"])
+                continue
+            if job["stage"] == "intake" and not self.live(job["id"]):
+                if job["needs"] != needs:
+                    self.store.update(job["id"], {"needs": needs, "error": None})
+                self.github.add_queue_label(job["issue"])
+                self._want(job["id"])
+            ids.append(job["id"])
         return ids, added
 
     def _refuse_breakdown(self, path: str) -> None:
@@ -2418,11 +2458,15 @@ class Engine:
     def _retry(self, job_id: str, roles: list[str]) -> None:
         job = self._expect(job_id, *ACTIVE)
         jobs = {other["id"]: other for other in self.store.jobs()}
-        after = self._standing(job["after"], jobs)
-        while after in jobs and jobs[after]["stage"] == "rejected":
-            # Building without the dropped one still means after those before it.
-            after = self._standing(jobs[after]["after"], jobs)
-        self.store.update(job_id, {"after": after})
+        needs, left = [], list(job["needs"])
+        while left:
+            name = self._standing(left.pop(0), jobs)
+            if name in jobs and jobs[name]["stage"] == "rejected":
+                # Building without the dropped one still means after those before it.
+                left = [*jobs[name]["needs"], *left]
+            elif name not in needs:
+                needs.append(name)
+        self.store.update(job_id, {"needs": needs})
         error = "The operator stopped it." if job["error"] == "Stopped by you." else job["error"]
         self._go_on(job_id, None if job["at_limit"] else error, roles)
         self._want(job_id)
@@ -2591,6 +2635,17 @@ class Engine:
             before = self.waits_for(job, saved)
             job["waits"] = before and {"issue": before["issue"], "title": before["title"], "url": before["url"],
                                        "blocks": False}
+            busy = None if before or self.live(job["id"]) else self._in_the_way(job, saved)
+            if busy:
+                job["waits"] = {"issue": busy[0]["issue"], "title": busy[0]["title"], "url": busy[0]["url"],
+                                "blocks": False, "shares": busy[1] if job["touches"] else []}
+            job["same_files"] = [
+                {"issue": other["issue"], "url": other["url"], "files": files[:10]} for other in self._begun(job, saved)
+                if job["stage"] not in FINISHED and not job["deploy"]["merge_commit"]
+                and (files := sorted(set(self._changes(job)) & set(self._changes(other))))]
+            job["graph"] = [{"title": part["title"], "needs": specs.needs(job["parts"], number),
+                             "touches": part.get("touches", [])} for number, part in enumerate(job["parts"], 1)] if (
+                                 job["stage"] == "planned") else []
             if not before and self.blocked(job):
                 first = job["blocked_by"][0]
                 job["waits"] = {"issue": first["number"], "title": first["title"], "url": first["url"], "blocks": True}
@@ -2633,6 +2688,17 @@ class Engine:
                                  for env in self.config["deploy"]["environments"]],
                 "repo": self.config["repo"], "concurrency": self.config["concurrency"],
                 "default_deploy": self.config["deploy"]["default"], "folder": str(self.store.root)}
+
+
+def _cut_wrong(report: str) -> str:
+    """What's wrong with the parts that a breakdown proposes, so its agent can put it right."""
+    if not report.lstrip().startswith("DECISION: ACCEPT"):
+        return ""
+    try:
+        specs.proposed(section(report, "Parts"))
+        return ""
+    except FactoryError as error:
+        return str(error)
 
 
 def _stricter(rule: int, wish: int) -> int:

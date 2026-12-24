@@ -144,7 +144,7 @@ dialog::backdrop{background:rgb(0 0 0/.55)}
 #sheet{margin:0 0 0 auto;width:min(56rem,100vw);max-width:none;height:100dvh;max-height:none;overflow:auto}
 #compose,#models,#stats,#trace,#reports{width:min(38rem,calc(100vw - 2rem));border-radius:.7rem;padding:1.5rem}
 #stats,#trace,#reports{width:min(56rem,calc(100vw - 2rem))}#trace h3,#reports h3{margin:1.25rem 0 .4rem;font-size:1rem}#trace .row,#reports .row{margin-top:1.25rem}#reports label{margin:.75rem 0}#reports p{margin:.4rem 0}.wide ul{margin:0;padding-left:1.1rem}#stats>label{margin:1rem 0;max-width:18rem}#stats h3{margin:1.5rem 0 .4rem;font-size:1rem}#stats .row{margin-top:1.25rem}
-.wide{overflow-x:auto}.proof td{vertical-align:top;overflow-wrap:anywhere;min-width:7rem}.gaps>div{margin:.75rem 0}.gaps .row{align-items:end;margin-top:.4rem}.gaps label{flex:1 1 18rem;margin:0}#stats td,#stats th{white-space:nowrap}#stats td:first-child{white-space:normal;min-width:9rem}
+.wide{overflow-x:auto}.parts{display:flex;gap:1rem;overflow-x:auto;margin:1rem 0}.parts>div{flex:1 1 12rem;min-width:11rem}.parts h4{margin:0 0 .4rem;font-size:.875rem;font-weight:400}.part{border:1px solid var(--line);border-radius:.5rem;padding:.6rem .75rem;margin-bottom:.5rem;background:var(--surface)}.part small{display:block;overflow-wrap:anywhere}.proof td{vertical-align:top;overflow-wrap:anywhere;min-width:7rem}.gaps>div{margin:.75rem 0}.gaps .row{align-items:end;margin-top:.4rem}.gaps label{flex:1 1 18rem;margin:0}#stats td,#stats th{white-space:nowrap}#stats td:first-child{white-space:normal;min-width:9rem}
 .facts{display:grid;gap:.6rem;margin:0}.facts dt{color:var(--soft);font-size:.875rem}.facts dd{margin:0;font-weight:600}
 .sheet-head{position:sticky;top:0;z-index:1;background:var(--surface);display:flex;gap:1rem;align-items:start;padding:1.25rem 1.5rem .9rem;border-bottom:1px solid var(--line)}
 .sheet-head div{flex:1} .sheet-head h2,#compose h2,#models h2,#stats h2,#trace h2,#reports h2{font-size:1.3125rem;line-height:1.3}
@@ -792,7 +792,8 @@ function actions(job) {
     h('label', {}, 'Or say what should change', text),
     h('div', {class:'row'}, button('Ask for another plan', () => send('feedback', {...id, text:text.value}, 'Sent back.')), drop));
   if (job.stage === 'planned') return h('div', {class:'panel'}, h('h3', {}, 'Is this the right way to cut it?'), h('div', {class:'why'}, markdown(job.waiting || '')),
-    h('p', {class:'meta'}, 'Each part becomes a GitHub issue and a job. A part starts when the one before it has merged. Read “breakdown” below for the details.'),
+    partsGraph(job.graph),
+    h('p', {class:'meta'}, 'Each part becomes a GitHub issue and a job. A part starts when what it needs has merged. Parts that change the same place wait for each other. Read “breakdown” below for the details.'),
     data.environments.length ? h('label', {}, 'After each merge', h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice))) : null,
     h('div', {class:'row'}, button('Accept and build', () => act('accept-breakdown', id, 'Accepted. Building the first part.'), 'primary')),
     h('label', {}, 'Or say what should change', text),
@@ -806,12 +807,21 @@ function actions(job) {
     h('div', {class:'row'}, button('Send back to the builder', () => send('feedback', {...id, text:text.value}, 'Sent back.')), drop));
   if (job.stage === 'deploying') return h('div', {class:'panel'}, h('h3', {}, 'Deploying'), h('p', {}, 'This can’t be stopped halfway. Follow it in the deploy log below.'));
   const select = h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice));
-  return h('div', {class:'panel'}, quietText(job), job.held === 'later' ? h('p', {}, `A connection failed, so it tries again by itself at ${new Date(job.hold.until).toLocaleTimeString([], {timeStyle:'short'})}. It said: ${job.hold.why}`) : job.held && h('p', {}, `It’s ${HELD[job.held]}, and goes on by itself.${job.held === 'day' ? ' You can allow more for today at the top of the board.' : ''}`), job.waits && h('p', {}, job.waits.blocks ? 'GitHub says that ' : 'It builds on ', link(job.waits.url, `#${job.waits.issue} ${job.waits.title}`), job.waits.blocks ? `${job.blocked_by.length > 1 ? ` and ${job.blocked_by.length - 1} more` : ''} comes first. It starts when that is closed.` : ', and starts when that has merged.'),
+  return h('div', {class:'panel'}, quietText(job), job.held === 'later' ? h('p', {}, `A connection failed, so it tries again by itself at ${new Date(job.hold.until).toLocaleTimeString([], {timeStyle:'short'})}. It said: ${job.hold.why}`) : job.held && h('p', {}, `It’s ${HELD[job.held]}, and goes on by itself.${job.held === 'day' ? ' You can allow more for today at the top of the board.' : ''}`), job.waits && job.waits.shares && h('p', {}, 'It waits for ', link(job.waits.url, `#${job.waits.issue} ${job.waits.title}`), job.waits.shares.length ? `, which is changing the same place: ${job.waits.shares.join(', ')}.` : ', because nobody said which files it changes.'), job.waits && !job.waits.shares && h('p', {}, job.waits.blocks ? 'GitHub says that ' : 'It builds on ', link(job.waits.url, `#${job.waits.issue} ${job.waits.title}`), job.waits.blocks ? `${job.blocked_by.length > 1 ? ` and ${job.blocked_by.length - 1} more` : ''} comes first. It starts when that is closed.` : ', and starts when that has merged.'),
     data.environments.length ? h('label', {}, 'After the merge', select) : null,
     job.deeper.length ? h('label', {}, 'How thoroughly', h('select', {onchange:event => event.target.value && act('set-profile', {...id, profile:event.target.value}, 'It goes deeper at the next plan, or once this build is done.')}, h('option', {value:''}, depthText(job)), job.deeper.map(name => h('option', {value:name}, DEPTHS[name])))) : null,
-    h('div', {class:'row'}, job.waits ? [job.waits.blocks && button('Build it anyway', () => act('build-anyway', id, 'Building it.')), drop].filter(Boolean) : job.held ? [job.held === 'later' && button('Try now', () => act('retry', id, 'Trying again.')), button('Stop this job', () => act('stop', id, 'Stopped.'), 'danger'), drop].filter(Boolean) : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
+    h('div', {class:'row'}, job.waits ? [(job.waits.blocks || job.waits.shares) && button('Build it anyway', () => act('build-anyway', id, 'Building it.')), drop].filter(Boolean) : job.held ? [job.held === 'later' && button('Try now', () => act('retry', id, 'Trying again.')), button('Stop this job', () => act('stop', id, 'Stopped.'), 'danger'), drop].filter(Boolean) : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
 }
 
+// The parts by when they can start: each column holds what can be built side by side.
+function partsGraph(parts) {
+  const depth = [];
+  parts.forEach(part => depth.push(1 + Math.max(0, ...part.needs.map(number => depth[number - 1]))));
+  if (new Set(depth).size === parts.length) return null;
+  const columns = [...new Set(depth)].map(step => h('div', {}, h('h4', {}, step === 1 ? 'First' : 'Then'), parts.map((part, index) => depth[index] === step && h('div', {class:'part'}, h('b', {}, `${index + 1}. ${part.title}`),
+    h('small', {}, `${part.needs.length ? `After ${inWords(part.needs.map(String))}. ` : ''}${part.touches.length ? `Changes ${part.touches.join(', ')}` : ''}`)))));
+  return h('div', {class:'parts', role:'group', 'aria-label':'Which parts are built side by side'}, columns);
+}
 const PROOF = {built:'built', tested:'tested', reviewed:'accepted by the code reviewer'};
 const LACKS = {built:'nothing in the change builds it', tested:'no test proves it', reviewed:'the code reviewer didn’t accept it'};
 const inWords = items => new Intl.ListFormat('en').format(items);
@@ -1036,7 +1046,7 @@ function drawSheet() {
   const job = data.jobs.find(found => found.id === openJob);
   if (!job) return;
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.hold, job.failures, job.at_limit, job.open_comments, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, job.profile, job.asked_profile, job.plan, job.plan_approved, job.conditions_broken, job.proof, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.hold, job.failures, job.at_limit, job.open_comments, job.history.length, job.wanted, job.waits, job.same_files, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, job.profile, job.asked_profile, job.plan, job.plan_approved, job.conditions_broken, job.proof, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
@@ -1053,7 +1063,7 @@ function drawSheet() {
   $('sheet').replaceChildren(
     h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`), job.spec && button(`Progress of ${job.spec}`, () => openTrace(job.spec))),
       h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
-    h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), asked, results), Object.values(job.notices).map(text => h('p', {class:'warn'}, inline(text))), actions(job), phaseView(job), job.kind === 'breakdown' ? null : flow(job)));
+    h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), asked, results), Object.values(job.notices).map(text => h('p', {class:'warn'}, inline(text))), job.same_files.map(other => h('p', {class:'warn'}, link(other.url, `#${other.issue}`), ` is changing the same files: ${other.files.join(', ')}. Whichever merges last takes in the other one and is tested again.`)), actions(job), phaseView(job), job.kind === 'breakdown' ? null : flow(job)));
   fillDrafts(job);
   if (again && heldId && $(heldId)) {
     $(heldId).focus({preventScroll:true});

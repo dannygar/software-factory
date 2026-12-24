@@ -353,8 +353,9 @@ factory add --spec docs/prds/gift-cards.md
 | A `tasks.md` from [Spec Kit](https://github.com/github/spec-kit) | Each phase that has open tasks becomes a job. The agents also read the `spec.md`, `plan.md` and other files beside it, and tick the tasks they finish |
 | A business or product requirements document (BRD or PRD), such as one written with [HVE Core](https://github.com/microsoft/hve-core), or any other Markdown spec | An agent proposes how to cut it into jobs. You accept that in the dashboard, or say what should change. Nothing is built before you accept |
 
-Every job gets its own GitHub issue and pull request, and starts when the one before it has merged. If you drop one, the
-next one stops and asks what to do.
+Every job gets its own GitHub issue and pull request, and starts when what it needs has merged. Parts of a requirements document
+that don't need each other and don't change the same folders are built side by side, and a last part checks them together. If you
+drop one, only the parts that need it stop and ask what to do.
 
 - **The file has to be on the main branch**, because the agents work from there. Spec Kit writes it on a feature branch,
   so merge that first.
