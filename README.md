@@ -51,6 +51,11 @@ Three ideas make it work:
 It runs on your computer with GitHub Copilot, and works with any language: you tell it which commands test and deploy
 your project. You install it once; each project keeps only its own settings.
 
+It's a delivery platform, not a better coder. Its agents can work by [HVE Core's RPI](#plan-with-hve-cores-rpi) or by their
+own instructions. For a small change that you'll read yourself, Copilot alone does as well and costs far less:
+[we measured it](docs/evaluation.md). Use the factory for work that goes on without you, and that needs limits, reviews,
+your approval and a trail.
+
 ## Install
 
 You need:
@@ -412,8 +417,8 @@ word in the dashboard.
   job's agents and saves work that wasn't in the pull request. If you merged before the tests had passed, it deploys
   nothing by itself.
 - **Nothing rolls back by itself.** A deploy that fails or is interrupted waits for you.
-- **Each job uses Copilot AI credits.** In three small test runs, one with the default models used about 220 credits, and
-  two with cheaper models used 27 and 54. Every agent run has a credit cap and a time limit you can change,
+- **Each job uses Copilot AI credits.** In [our evaluation](docs/evaluation.md), small changes took 24 to 127 credits
+  with everything on and claude-sonnet-5.6. Larger work takes more. Every agent run has a credit cap and a time limit you can change,
   and so do [a job and a day](#limits-and-notifications).
 
 ## When something goes wrong
@@ -464,6 +469,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `server.py`, `dashboard.html` | The dashboard |
 | `briefs/` | What each agent is told |
 | `skills/` | The method for recording decisions, by ZazenCodes |
+| `evals/` | Gives the same tasks to the factory and to its alternatives, and [compares them](docs/evaluation.md) |
 | `demo.py` | Pretend GitHub, Copilot and cloud, for the demo and the tests |
 
 ## Credit

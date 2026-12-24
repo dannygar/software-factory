@@ -153,7 +153,7 @@ A merge on GitHub counts at any stage. It deploys by itself only when the merged
 ## How deep a job is worked on
 
 ```json
-"execution": { "profile": "auto", "research": "adaptive", "critique": "adaptive", "refine": "adaptive" }
+"execution": { "profile": "auto", "research": "adaptive", "critique": "adaptive", "refine": "never" }
 ```
 
 A typo doesn't need research, and a change to payments shouldn't skip it. With `profile: "auto"`, which `factory init`
@@ -170,7 +170,8 @@ writes, rules pick a profile for each job from what intake rated:
   `standard`; over 800, `standard` becomes `thorough` (`express_max_lines` and `standard_max_lines`). A file in
   `human_required.paths` makes any job `critical`. It then gets the steps it skipped. Its commits stay.
 - Set `profile` to a name for a minimum. **How thoroughly** in a job's details asks for more on one job.
-- `research`, `critique` and `refine` can also be `always` or `never`. `never` doesn't count for `critical` work.
+- `research`, `critique` and `refine` can also be `always` or `never`. For `critical` work, `never` counts only for `refine`.
+  `factory init` turns `refine` off, because it found nothing in [the evaluation](https://github.com/dannygar/software-factory/blob/main/docs/evaluation.md).
 - A check with `"profiles": ["critical"]` runs only for those profiles. Use it for slow tests that risky work should pass.
 - `profile: "off"` is what a project without this setting has: every job gets a plan, and with `hve.rpi` also research and
   a critique.

@@ -16,6 +16,7 @@ separate jobs.
 
 - **ACCEPT** when it improves the project and one pull request can deliver it. Cut an oversized issue to its most
   useful first slice, and list everything you left out: it becomes an issue of its own, and what you don't list is lost.
+  A rule that the request states outright stays as it's written. Name your doubts about it, but don't reopen it.
 - **NEEDS-INFO** when a wrong guess would waste the build and only a person can answer. Ask at most three questions.
   Look in the code first; don't ask what it already answers.
 - **REJECT** when it's harmful, out of place, already done, or a duplicate.
@@ -37,7 +38,7 @@ Size, judged by the code you read, not by how long the issue is:
 - `wide`: it reaches across components, changes how they talk to each other, or has several plausible designs. When unsure
   between two sizes, pick the larger.
 
-Surfaces: `ui` when people will see a difference; `security` when it touches sign-in, permissions, secrets, payments,
+Surfaces: `ui` when a page or a screen will look or work differently, not for the text that a command prints; `security` when it touches sign-in, permissions, secrets, payments,
 personal data, or untrusted input reaching a query, a command or HTML.
 
 ## Report

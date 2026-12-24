@@ -49,7 +49,7 @@ def steps(config: dict, profile: str | None) -> set[str]:
         rule = config["execution"][name]
         if rule == "always":
             found.add(name)
-        elif rule == "never" and profile != "critical":
+        elif rule == "never" and (profile != "critical" or name == "refine"):  # that one is no safeguard
             found.discard(name)
     return found
 

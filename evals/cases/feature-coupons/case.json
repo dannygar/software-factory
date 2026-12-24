@@ -1,0 +1,16 @@
+{
+  "kind": "feature",
+  "title": "Let customers use a coupon",
+  "request": "We want to hand out coupons. They are kept in `coupons.json` in the data folder, which marketing edits by hand:\n\n```json\n{\"SPRING\": {\"percent\": 10, \"until\": \"2026-03-31\"}, \"WELCOME5\": {\"cents\": 500}}\n```\n\n- `Shop.place(wanted, now, coupon=\"SPRING\")` uses one. A coupon has either `percent`, which works like the discount that\n  `place` has today, or `cents`, which comes off the net sum before VAT.\n- Never more than the order is worth: the net sum doesn't go below zero.\n- `until` is the last day that it works, in UTC. Without it, a coupon never ends.\n- Upper and lower case don't matter, and neither do spaces around the code.\n- A code that doesn't exist or has ended is refused with a `ShopError`, and then nothing is ordered.\n- The order keeps the code as `coupon`, the way it's written in the file. An order without a coupon has no such key.\n- On the command line: `order 2xmug --coupon SPRING`.",
+  "answer": "A coupon and a discount together aren't needed: refuse that with a ShopError. Follow the issue for the rest.",
+  "criteria": {
+    "a percentage works like the discount": "test_percent",
+    "an amount comes off before VAT": "test_amount",
+    "never below zero": "test_floor",
+    "the last day still counts": "test_until",
+    "case and spaces don't matter": "test_spelling",
+    "a bad code orders nothing": "test_refused",
+    "the order keeps the code": "test_kept",
+    "the command line takes a coupon": "test_cli"
+  }
+}

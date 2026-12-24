@@ -1,0 +1,17 @@
+{
+  "kind": "across",
+  "title": "Cancel an order",
+  "request": "Customers change their mind. We need to cancel an order as long as it hasn't been sent.\n\n- `Shop.cancel(order_id, now)` returns the order, now with the state `cancelled`.\n- Everything that placing it did is taken back: the products are on the shelf again, and the customer gets the money back,\n  as a line of the kind `refund` in the ledger.\n- The warehouse must not pack it. If it hasn't read the message to pack the order yet, that message goes. If it has, it gets\n  a message of the kind `cancel`.\n- `Shop.sent(order_id)` marks an order as `sent`. The warehouse calls it. An order that has been sent can't be cancelled, and\n  a cancelled one can't be sent.\n- Cancelling twice is refused, and nothing is given back twice.\n- The day's report leaves cancelled orders out, both in the count and in the total.\n- On the command line: `cancel A0001`, which prints what goes back to the customer, such as `A0001: 26.17 back`.\n\nWhat can't be done is refused with a `ShopError`.",
+  "answer": "Follow the issue. The report shows a day as it stands now, so an order that is cancelled later leaves its day too.",
+  "criteria": {
+    "the order says so": "test_state",
+    "the shelf gets everything back": "test_stock",
+    "the customer gets the money back": "test_money",
+    "an unread message to pack goes": "test_unread",
+    "a warehouse that has read it is told": "test_read",
+    "a sent order can't be cancelled": "test_sent",
+    "nothing happens twice": "test_twice",
+    "the report leaves it out": "test_report",
+    "the command line cancels": "test_cli"
+  }
+}

@@ -18,7 +18,7 @@ NEW_LIMITS = {"job_credits": 2000, "day_credits": 6000, "job_minutes": 480}
 NEW_RECOVERY = {"on": True, "max_replans": 2}
 NEW_RETRIES = {"times": 2, "wait_seconds": [60, 300]}
 NEW_EVIDENCE = {"require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"]}
-NEW_EXECUTION = {"profile": "auto", "research": "adaptive", "critique": "adaptive", "refine": "adaptive"}
+NEW_EXECUTION = {"profile": "auto", "research": "adaptive", "critique": "adaptive", "refine": "never"}
 SKIP = {"node_modules", "vendor", "dist", "build", "target", "bin", "obj", "factory"}
 
 
