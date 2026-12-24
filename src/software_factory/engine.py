@@ -56,7 +56,7 @@ def is_judge(role: str) -> bool:
 class Engine:
     def __init__(self, config: dict, store: Store, *, briefs: dict[str, str], processes, git, github, agents,
                  checks, deployer, worktree_root: Path, skills: dict | None = None, hve: str = "", notifier=None,
-                 preview=None, workers=(), demo: bool = False):
+                 preview=None, workers=(), settings=None, demo: bool = False):
         self.config, self.store, self.demo = config, store, demo
         self.processes, self.git, self.github = processes, git, github
         self.agents, self.checks, self.deployer = agents, checks, deployer
@@ -71,6 +71,8 @@ class Engine:
             raise FactoryError(f"No brief for {', '.join(sorted(missing))}. Write factory/agents/<role>.md for each.")
         self.running = False
         self.closing = False
+        self.settings, self.trouble = settings, ""  # why the last restart didn't take the settings
+        self.started = now()
         self.queue: list[dict] = []
         self.notice = ""
         self.notifier, self.untold = notifier, ""
@@ -130,6 +132,39 @@ class Engine:
     def pause_queue(self) -> None:
         """Take nothing new. Jobs already moving finish their run."""
         self.running = False
+
+    def read_settings(self) -> dict:
+        if not self.settings:
+            raise FactoryError("This factory has no settings to show.")
+        return self.settings.show(self.config)
+
+    def save_settings(self, changes: list, mark: str) -> None:
+        """Write the project's settings. They count after a restart, so nothing changes under a job at work."""
+        if not self.settings:
+            raise FactoryError("This factory has no settings to change.")
+        self.settings.save(changes, mark)
+
+    def at_work(self) -> set[str]:
+        """The jobs that go on by themselves after a restart."""
+        return self._wanted | {
+            job["id"] for job in self.store.jobs() if job["stage"] in ACTIVE and self.live(job["id"])}
+
+    def take_over(self, running: bool, wanted: set[str]) -> None:
+        """Go on where the factory before a restart was."""
+        self._wanted |= wanted
+        if running:
+            try:
+                self.start_queue()
+            except FactoryError as error:
+                self.trouble = f"The queue didn't start again: {error}"
+
+    def ended(self, seconds: float = 60) -> None:
+        """Wait until nothing of this engine writes any more. Call it after :meth:`close`."""
+        end = time.monotonic() + seconds
+        for thread in [*self._threads.values(), *self.releases.threads()]:
+            thread.join(max(0, end - time.monotonic()))
+        while any(report["state"] == "running" for report in self.reports.all()) and time.monotonic() < end:
+            time.sleep(0.1)
 
     def poke(self) -> None:
         self._next_poll = 0.0
@@ -2810,7 +2845,10 @@ class Engine:
                                                   "factory can't wait for them. Update it with your package manager.")
         notice = "\n".join(filter(None, (self.notice, self.untold, old)))
         today = {**self._used_today(jobs), "limit": self._day_limit(), "usual": self.config["limits"]["day_credits"]}
-        return {"running": self.running, "demo": self.demo, "notice": notice, "queue": queue, "jobs": jobs,
+        return {"running": self.running, "demo": self.demo, "started": self.started,
+                "settings": {"there": bool(self.settings), "trouble": self.trouble,
+                             "changed": bool(self.settings) and self.settings.mark() != self.settings.loaded},
+                "notice": notice, "queue": queue, "jobs": jobs,
                 "today": today, "job_credits": self.config["limits"]["job_credits"],
                 "job_minutes": self.config["limits"]["job_minutes"],
                 "notify_on": self.config["notify"]["on"],

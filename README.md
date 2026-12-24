@@ -349,6 +349,12 @@ Close your laptop and let the work go on. Name a Linux machine that you reach ov
 run there too. Your machine keeps the decisions and every sign-in except Copilot's. When the connection drops, the work
 goes on, and its result is there when you're back. `factory guide` says how to set one up.
 
+### Change the settings
+
+**Settings** in the dashboard has every setting with an explanation and its default, from your checks to deployment. It writes
+`factory/config.json`, which you commit like any other file, and refuses what wouldn't work. New settings count after a restart,
+and the page offers that too.
+
 ### Good to know
 
 It works only while your computer is on and the factory is running. Each project has its own dashboard, so several can
@@ -500,6 +506,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | File | Job |
 |------|-----|
 | `project.py`, `setup.py` | Settings, and `factory init` |
+| `settings.py` | What each setting means, and saving it from the dashboard |
 | `core.py` | Job states, model choices, merge rules |
 | `profiles.py` | How deep each job is worked on |
 | `recovery.py` | Why a round failed, and where the job goes from there |

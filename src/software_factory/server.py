@@ -67,6 +67,7 @@ ACTIONS = {
     "reject": ("reject", {"job_id": str, "reason": str}),
     "set-deploy": ("set_deploy", {"job_id": str, "choice": str}),
     "deploy": ("request_deploy", {"job_id": str, "environments": list, "commit": str, "confirm": dict}),
+    "save-settings": ("save_settings", {"changes": list, "mark": str}),
     "set-models": ("set_models", {"models": dict}),
     "finish": ("finish", {"job_id": str}),
     "create-next-step": ("create_next_step", {"job_id": str, "index": int, "build": bool}),
@@ -78,7 +79,7 @@ OPTIONAL = {"run-issue": {"terms": dict}, "new-feature": {"terms": dict}, "add-s
 # What lets work through or lets it cost more. An agent that got at the token must not do these.
 DECISIONS = {"approve", "approve-plan", "accept-breakdown", "deploy", "set-deploy", "set-models", "allow-credits",
              "allow-today", "allow-time", "accept-gap", "end-watch", "roll-back",
-             "leave", "accept-lesson", "resume-feature"}
+             "leave", "accept-lesson", "resume-feature", "save-settings", "restart"}
 
 
 class Keys:
@@ -121,10 +122,13 @@ class Server(ThreadingHTTPServer):
     # On Windows this option lets a second process bind the same port.
     allow_reuse_address = os.name != "nt"
 
-    def __init__(self, engine, port: int):
+    def __init__(self, engine, port: int, before: Server | None = None):
+        """``before`` is the server that a restart replaces. Open pages and browsers that may approve go on."""
         self.engine = engine
-        self.token = secrets.token_urlsafe(32)
-        self.keys = Keys()
+        self.token = before.token if before else secrets.token_urlsafe(32)
+        self.keys = before.keys if before else Keys()
+        self.plan = None  # says on which port a restarted factory listens, and refuses when it can't restart
+        self.restarting = False
         self.guarded = not engine.demo  # there is nothing to protect in the demo
         self.show = None  # opens an address in the person's browser
         self._shown = 0.0
@@ -137,6 +141,17 @@ class Server(ThreadingHTTPServer):
     def address(self, minutes: float = 1) -> str:
         """The dashboard's address with a ticket for the browser that opens it."""
         return f"http://localhost:{self.port}/#unlock-{self.keys.ticket(minutes)}"
+
+    def restart(self) -> dict:
+        """End this server, so that `factory serve` begins again with the settings as they are now."""
+        if not self.plan:
+            raise FactoryError("There's nothing to restart in the demo.")
+        port = self.plan()
+        self.restarting = True
+        # A browser keeps its key for one address only, so a new port needs a new ticket.
+        moved = "" if port == self.port else f"http://localhost:{port}/#unlock-{self.keys.ticket(5)}"
+        threading.Timer(0.5, self.shutdown).start()  # after the answer has gone out
+        return {"address": moved}
 
     def open_browser(self) -> None:
         """Open the dashboard for the person at this machine. The ticket goes to the browser, never to who asked."""
@@ -171,6 +186,8 @@ class Handler(BaseHTTPRequestHandler):
                 "frame-ancestors 'none'"})
         elif url.path == "/api/state":
             self._reply(lambda: {**engine.snapshot(), "unlocked": self._may_decide()})
+        elif url.path == "/api/settings":
+            self._reply(engine.read_settings)
         elif url.path == "/api/models":
             self._reply(engine.available_models)
         elif url.path == "/api/specs":
@@ -220,6 +237,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if name in DECISIONS and not self._may_decide():
             self._json(403, {"error": "This browser can't approve yet.", "locked": True})
+            return
+        if name == "restart":
+            self._reply(lambda: {"result": self.server.restart()})
             return
         action = ACTIONS.get(name) or name == "unlock" and ("redeem", {"ticket": str})
         if not action:
