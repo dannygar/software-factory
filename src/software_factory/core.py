@@ -9,7 +9,7 @@ import os
 import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 # Stages where the factory itself is working, so the job holds a slot.
@@ -46,9 +46,12 @@ RISKS = ("low", "medium", "high")
 # suggestions: what the approver would do next, each with its issue once someone wants it. evidence: the PR has
 # the comment that says how it was checked. hve: each HVE Core that its agents worked by, oldest first.
 # resume: the error that the job goes on from, the agents it matters to, and how many runs there were by then.
+# more_credits: what a person allowed beyond the job limit, and at_limit: it stopped there. hold: the session that
+# waits for credits, when today's are used up. notified: what the operator was told about its state now.
 ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
          "follow_ups": [], "landed": False, "notices": {}, "left_out": "", "left_issue": None,
-         "suggestions": [], "evidence": False, "hve": [], "resume": None}
+         "suggestions": [], "evidence": False, "hve": [], "resume": None, "more_credits": 0,
+         "at_limit": False, "hold": None, "notified": None}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
@@ -61,12 +64,53 @@ class FactoryError(Exception):
     credits: float | None = None  # what an agent's session had used when its run failed, if Copilot said so
 
 
+class LimitReached(FactoryError):
+    """No credits are left for another agent: ``job`` for this job, or ``session``, which waits for today's."""
+
+    def __init__(self, message: str, session: str | None = None):
+        super().__init__(message)
+        self.session = session
+
+
 class Stopped(FactoryError):
     """The operator stopped the job."""
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def agent_cap(config: dict, role: str) -> int:
+    limits = config["agent_max_credits"]
+    return limits.get(role, limits["default"])
+
+
+# Copilot takes no lower cap, so an agent can't start with less than this.
+LEAST_CREDITS = 30
+
+
+def costs(runs: list[dict], going_on: str | None = None) -> list[float]:
+    """What each agent run counts toward the limits.
+
+    A run that still goes, or whose cost Copilot never said, counts as all it was allowed. A later run in the same
+    session covers it, because Copilot counts and caps whole sessions. ``going_on`` is a session about to have one.
+    """
+    counted, covered = [], {going_on}
+    for run in reversed(runs):
+        session = run.get("session")
+        if run.get("outcome", "ok") is None or run.get("cost_unknown"):
+            counted.append(0 if session in covered else run.get("cap", 0))
+        else:
+            counted.append(run["credits"])
+        covered.add(session)
+    return counted[::-1]
+
+
+def ran_on(run: dict, day: date) -> bool:
+    """Whether a run ended on this day here, or still goes. Runs from before 0.2.3 don't say."""
+    if run.get("outcome", "ok") is None:
+        return True
+    return bool(run.get("ended")) and datetime.fromisoformat(run["ended"]).astimezone().date() == day
 
 
 def matches(path: str, patterns) -> bool:
@@ -247,7 +291,7 @@ class Store:
                 "build_reason": "", "builder_session": None, "agents": [],
                 "deploy": {"choice": deploy, "merge_commit": None, "files": [], "results": {}},
                 "history": [{"stage": "intake", "at": stamp, "note": ""}],
-                "created": stamp, "updated": stamp, **copy.deepcopy(ADDED), **fields,
+                "created": stamp, "updated": stamp, **copy.deepcopy(ADDED), "notified": [], **fields,
             }
             self._write(job)
             return job
@@ -271,7 +315,7 @@ class Store:
             job["waiting"] = None
             job["error"] = None
             job["resume"] = None
-            job.update(fields)
+            job.update({"at_limit": False, "hold": None, **fields})
             job["stage"] = stage
             step = {"stage": stage, "at": now(), "note": note}
             job["history"].append({**step, "reasons": reasons} if reasons else step)

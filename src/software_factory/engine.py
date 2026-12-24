@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 import shutil
 import threading
 import time
 import traceback
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import deploy as deploying
 from . import specs
-from .core import ACTIVE, FINISHED, RISKS, TRANSITIONS, FactoryError, Models, Stopped, Store, human_reasons, now, route
+from .core import (ACTIVE, FINISHED, LEAST_CREDITS, RISKS, TRANSITIONS, FactoryError, LimitReached, Models, Stopped,
+                   Store, agent_cap, costs, human_reasons, now, ran_on, route)
 from .phases import phases
 from .project import deploy_choice
 
@@ -35,7 +38,8 @@ def is_judge(role: str) -> bool:
 
 class Engine:
     def __init__(self, config: dict, store: Store, *, briefs: dict[str, str], processes, git, github, agents,
-                 checks, deployer, worktree_root: Path, skills: dict | None = None, hve: str = "", demo: bool = False):
+                 checks, deployer, worktree_root: Path, skills: dict | None = None, hve: str = "", notifier=None,
+                 demo: bool = False):
         self.config, self.store, self.demo = config, store, demo
         self.processes, self.git, self.github = processes, git, github
         self.agents, self.checks, self.deployer = agents, checks, deployer
@@ -52,6 +56,9 @@ class Engine:
         self.closing = False
         self.queue: list[dict] = []
         self.notice = ""
+        self.notifier, self.untold = notifier, ""
+        # Held from asking how many credits are left until an agent has them.
+        self._credits = threading.Lock()
         self.activity: dict[str, dict[str, str]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._wanted: set[str] = set()
@@ -123,6 +130,7 @@ class Engine:
 
     def _tick(self) -> None:
         self._finish_ended()
+        self._announce()
         self._start_ready_jobs()
         if time.monotonic() < self._next_poll:
             return
@@ -131,7 +139,7 @@ class Engine:
         self.refresh_queue()
         if self.running:
             for issue in self.queue:
-                if self._free_slots() <= 0:
+                if self._free_slots() <= 0 or self._short():
                     break
                 self._start(self.store.create(issue, self.config["deploy"]["default"], self.worktree_root)["id"])
         self.notice = "\n".join(problems)
@@ -247,6 +255,11 @@ class Engine:
                 return
             if job["stage"] not in ACTIVE or job["error"] or job["id"] in self._ended:
                 continue
+            if job["hold"]:
+                if not self._short(job["hold"]["session"]):
+                    self.store.update(job["id"], {"hold": None})
+                    self._start(job["id"])
+                continue
             before = self.waits_for(job, jobs)
             if before and before["stage"] == "rejected":
                 self.store.update(job["id"], {"error": f"It builds on #{before['issue']}, which was dropped. Try again "
@@ -302,6 +315,10 @@ class Engine:
                 except FactoryError:
                     if not self._carry_on(job_id):
                         raise
+        except LimitReached as error:
+            if job_id not in self._ended:
+                self.store.update(job_id, {"hold": {"session": error.session, "since": now()}} if error.session else
+                                  {"error": str(error), "at_limit": True})
         except FactoryError as error:
             if not self.closing and job_id not in self._ended:
                 self.store.update(job_id, {"error": str(error)})
@@ -340,7 +357,7 @@ class Engine:
     def _go_on(self, job_id: str, error: str | None, roles: list[str]) -> None:
         """Clear what stopped a job, but keep it for the agents it matters to."""
         def change(job):
-            job["error"] = None
+            job.update(error=None, at_limit=False)
             if error:
                 job["resume"] = {"error": error, "roles": roles, "runs": len(job["agents"])}
         self.store.update(job_id, change)
@@ -364,7 +381,7 @@ class Engine:
 
     # ---- Agents -----------------------------------------------------------
 
-    def _agent(self, job: dict, role: str, task: str, *, writes=False, session=None, judge=False):
+    def _agent(self, job: dict, role: str, task: str, *, writes=False, session=None, judge=False, most=None):
         job = self.store.get(job["id"])  # it may have run, or been added to, since the caller read it
         model = self.models.pick(role, job["risk"])
         stem = f"{role}-r{job['round']}" if job["round"] else role
@@ -393,6 +410,7 @@ class Engine:
         entry = {"role": role, "model": model, "round": job["round"], "session": session, "step": len(job["history"]),
                  "log": f"{stem}.log", "started": now(), "ended": None, "outcome": None, "error": "", "verdict": "",
                  "credits": 0.0, "cost_unknown": False, "seconds": 0}
+        used = sum(run["credits"] for run in job["agents"] if run.get("session") == session)
         started = time.monotonic()
 
         def begin(saved):
@@ -416,14 +434,16 @@ class Engine:
                 if note["file"] in new or note["file"] in words and set(note["to"]) <= set(note.get("by", ())):
                     note["taken"] = note["taken"] or {"role": role, "round": job["round"]}
 
-        self.store.update(job["id"], begin)
+        with self._credits:
+            entry["cap"] = self._allowance(job["id"], role, session, most)
+            self.store.update(job["id"], begin)
         spent, entry["outcome"] = None, "failed"
         try:
             with self._doing(job["id"], role):
                 run = self.agents.run(
                     job_id=job["id"], role=role, model=model, prompt_file=prompt, extra_dir=folder,
                     cwd=Path(job["worktree"]), log=folder / "logs" / f"{stem}.log", writes=writes, session=session,
-                    judge=judge)
+                    judge=judge, credits=math.ceil(used) + entry["cap"])
             spent, entry["outcome"] = run.credits, "ok"
             found = re.search(r"^(?:VERDICT|DECISION):[ \t]*([A-Za-z-]+)", run.text, re.M) if judge else None
             entry["verdict"] = found.group(1).upper() if found else ""
@@ -432,9 +452,56 @@ class Engine:
             spent, entry["error"] = error.credits, str(error)[-600:]
             if isinstance(error, Stopped):
                 entry["outcome"] = "stopped"
+            else:
+                # Running out of credits looks like any other failure, so ask whether that's what it was.
+                self.store.update(job["id"], end)
+                self._allowance(job["id"], role, session)
             raise
         finally:
             self.store.update(job["id"], end)
+
+    def _allowance(self, job_id: str, role: str, session: str, most: int | None = None) -> int:
+        """How many credits an agent may use now. Raises when too few are left to start one."""
+        job, today = self.store.get(job_id), self._day_left(session)
+        left = self._job_left(job, session)
+        if left is not None and left < LEAST_CREDITS:
+            raise LimitReached(f"It reached its limit of {self._job_limit(job):,} credits. Fewer than {LEAST_CREDITS} "
+                               "are left, and no agent starts with less. Allow more to go on, or drop it.")
+        if today is not None and today < LEAST_CREDITS:
+            raise LimitReached("Today's credits are used up.", session)
+        return int(min(cap for cap in (agent_cap(self.config, role), most, left, today) if cap is not None))
+
+    def _job_limit(self, job: dict) -> int:
+        limit = self.config["limits"]["job_credits"]
+        return limit and limit + job["more_credits"]
+
+    def _job_left(self, job: dict, session: str | None = None) -> float | None:
+        limit = self._job_limit(job)
+        return limit - sum(costs(job["agents"], session)) if limit else None
+
+    def _day_limit(self) -> int:
+        limit, path = self.config["limits"]["day_credits"], self.store.root / "today.json"
+        if limit and path.is_file():
+            raised = json.loads(path.read_text(encoding="utf-8"))
+            if raised["day"] == self._today().isoformat():
+                return limit + raised["more"]
+        return limit
+
+    def _day_left(self, session: str | None = None) -> float | None:
+        limit = self._day_limit()
+        if not limit:
+            return None
+        return limit - sum(cost for job in self.store.jobs() for run, cost in zip(job["agents"], costs(
+            job["agents"], session)) if ran_on(run, self._today()))
+
+    def _short(self, session: str | None = None) -> bool:
+        """Whether too few of today's credits are left to start an agent."""
+        left = self._day_left(session)
+        return left is not None and left < LEAST_CREDITS
+
+    @staticmethod
+    def _today() -> date:
+        return date.today()
 
     def _session(self, job: dict, role: str) -> str | None:
         """The session an agent goes on with: its own from this stop, and for the builder from the rounds before too."""
@@ -720,25 +787,34 @@ class Engine:
             try:
                 report = self._agent(job, f"reviewer-{name}",
                                      f"Read spec.md, build.md and round-{number}/diff.patch in the job folder. Open "
-                                     f"the changed files in the checkout for context. {rules}", judge=True).text
+                                     f"the changed files in the checkout for context. {rules}", judge=True,
+                                     most=share).text
                 field(report, "VERDICT", ("PASS", "CHANGES"))
                 self.store.write(job["id"], f"round-{number}/review-{name}.md", report)
                 self._note_review(job["id"], name, report)
             except Exception as error:  # noqa: BLE001 - re-raised below once every reviewer is in
                 errors.append(error)
 
-        threads = []
+        names = []
         for name in job["reviewers"]:
             saved = folder / f"review-{name}.md"
             if saved.is_file():
                 self._note_review(job["id"], name, saved.read_text(encoding="utf-8"))
-                continue
-            threads.append(threading.Thread(target=review, args=(name,), daemon=True))
-            threads[-1].start()
+            else:
+                names.append(name)
+        left = min((left for left in (self._job_left(job), self._day_left()) if left is not None), default=None)
+        share = int(left // len(names)) if names and left is not None else None
+        # When a share is too small to start with, they take turns, and each may use all that's left.
+        together, share = share is None or share >= LEAST_CREDITS, share if (share or 0) >= LEAST_CREDITS else None
+        threads = [threading.Thread(target=review, args=(name,), daemon=True) for name in names]
+        for thread in threads:
+            thread.start()
+            if not together:
+                thread.join()
         for thread in threads:
             thread.join()
         if errors:
-            raise errors[0]
+            raise min(errors, key=lambda error: isinstance(error, LimitReached))
         reviews = self.store.get(job["id"])["reviews"]
         wants = [name for name, verdict in reviews.items() if verdict == "CHANGES"]
         if wants:
@@ -1318,7 +1394,8 @@ class Engine:
             # Building without the dropped one still means after those before it.
             after = self._standing(jobs[after]["after"], jobs)
         self.store.update(job_id, {"after": after})
-        self._go_on(job_id, "The operator stopped it." if job["error"] == "Stopped by you." else job["error"], roles)
+        error = "The operator stopped it." if job["error"] == "Stopped by you." else job["error"]
+        self._go_on(job_id, None if job["at_limit"] else error, roles)
         self._want(job_id)
 
     def stop(self, job_id: str) -> None:
@@ -1332,7 +1409,28 @@ class Engine:
             if self.live(job_id):
                 self.processes.stop(job_id)
                 return
-        self.store.update(job_id, {"error": "Stopped by you."})
+        self.store.update(job_id, {"error": "Stopped by you.", "hold": None})
+
+    def allow_credits(self, job_id: str, credits: int) -> None:
+        """Raise one job's limit, and go on when it had stopped there."""
+        self._enough(credits)
+        job = self.store.update(job_id, lambda saved: saved.update(more_credits=saved["more_credits"] + credits))
+        if job["at_limit"]:
+            self.retry(job_id)
+
+    def allow_today(self, credits: int) -> None:
+        """Raise the limit for the rest of today. Held jobs go on by themselves."""
+        self._enough(credits)
+        with self._credits:
+            more = self._day_limit() - self.config["limits"]["day_credits"] + credits
+            path = self.store.root / "today.json"
+            path.write_text(json.dumps({"day": self._today().isoformat(), "more": more}), encoding="utf-8")
+        self.poke()
+
+    @staticmethod
+    def _enough(credits: int) -> None:
+        if credits < LEAST_CREDITS:
+            raise FactoryError(f"Allow at least {LEAST_CREDITS} credits. Copilot starts no agent with less.")
 
     def reject(self, job_id: str, reason: str) -> None:
         stages = [stage for stage, targets in TRANSITIONS.items() if "rejected" in targets]
@@ -1378,6 +1476,59 @@ class Engine:
         self._expect(job_id, *SHIPPED)
         self.store.advance(job_id, "done", "You finished it.")
 
+    def _announce(self) -> None:
+        """Tell the operator what's new, once. What was told is saved first, so a restart doesn't repeat it."""
+        for job in self.store.jobs():
+            events, told = self._events(job), job["notified"]
+            if told == list(events):
+                continue
+            self.store.update(job["id"], {"notified": list(events)})
+            # A job that ended before the factory kept track isn't news.
+            if self.notifier and not (told is None and job["stage"] in FINISHED):
+                new = [{"event": event, "job": job["id"], "issue": job["issue"], "title": job["title"],
+                        "reason": reason,
+                        "link": job["pr_url"] if job["pr_url"] and event != "question" else job["url"]}
+                       for key, (event, reason) in events.items() if key not in (told or ())]
+                threading.Thread(target=self._send, args=(new,), daemon=True).start()
+
+    def _send(self, events: list[dict]) -> None:
+        for event in events:
+            try:
+                self.notifier.send(event)
+                self.untold = ""
+            except Exception as error:  # noqa: BLE001 - a job must never suffer from this
+                self.untold = f"Your notify command didn't work. {error}"
+
+    def _events(self, job: dict) -> dict[str, tuple[str, str]]:
+        """What the operator should hear about a job as it is now: a key for each event, its name and the reason."""
+        at = f"{len(job['history'])} {len(job['agents'])}"
+        if job["error"]:
+            name = "limit" if job["at_limit"] else "stopped"
+            return {f"{name} {at}": (name, job["error"])}
+        if job["hold"]:
+            day = self._today().isoformat()
+            return {f"limit {day}": ("limit", "Today's credits are used up.")} if self._held(job) == "day" else {}
+        if self.live(job["id"]):
+            return {f"quiet {role} {since}": ("quiet", f"{role} has written nothing since {since}.")
+                    for role, since in self._quiet(job).items()}
+        name = {"needs-info": "question", "needs-human": "decision", "planned": "decision", "deploy": "deploy",
+                "deploy-failed": "deploy-failed", "done": "finished"}.get(job["stage"])
+        return {f"{name} {at}": (name, job["waiting"] or job["history"][-1]["note"])} if name else {}
+
+    def _held(self, job: dict) -> str:
+        """What a held job waits for: another ``day``, or credits that are only ``reserved`` by running agents."""
+        if not job["hold"]:
+            return ""
+        used = self._used_today(self.store.jobs())
+        return "day" if self._day_limit() - used["spent"] < LEAST_CREDITS else "reserved"
+
+    def _used_today(self, jobs: list[dict]) -> dict:
+        runs = [(run, cost) for job in jobs for run, cost in zip(job["agents"], costs(job["agents"]))
+                if ran_on(run, self._today())]
+        going = sum(cost for run, cost in runs if run.get("outcome", "ok") is None)
+        return {"spent": round(sum(cost for _, cost in runs) - going, 1), "reserved": going,
+                "estimated": any(cost and run.get("cost_unknown") for run, cost in runs)}
+
     def _quiet(self, job: dict) -> dict[str, str]:
         """The running agents that have written nothing for a while, and since when."""
         found = {}
@@ -1398,7 +1549,11 @@ class Engine:
             before = self.waits_for(job, saved)
             job["waits"] = before and {"issue": before["issue"], "title": before["title"]}
             job["listeners"], job["quiet"] = self._listeners(job), self._quiet(job)
-            del job["parts"], job["steps"], job["resume"]
+            job["held"], job["credit_limit"] = self._held(job), self._job_limit(job)
+            job["counted"] = round(sum(costs(job["agents"])), 1)
+            job["events"] = [{"key": f"{job['id']} {key}", "event": event, "reason": reason}
+                             for key, (event, reason) in self._events(job).items()]
+            del job["parts"], job["steps"], job["resume"], job["notified"]
             job["live"] = self.live(job["id"]) or job["stage"] == "deploying"
             job["activity"] = dict(self.activity.get(job["id"], {}))
             job["files"] = self.store.files(job["id"])
@@ -1409,7 +1564,11 @@ class Engine:
             jobs.append(job)
         known = {job["issue"] for job in jobs}
         queue = [issue for issue in self.queue if issue["number"] not in known]
-        return {"running": self.running, "demo": self.demo, "notice": self.notice, "queue": queue, "jobs": jobs,
+        notice = "\n".join(filter(None, (self.notice, self.untold)))
+        today = {**self._used_today(jobs), "limit": self._day_limit(), "usual": self.config["limits"]["day_credits"]}
+        return {"running": self.running, "demo": self.demo, "notice": notice, "queue": queue, "jobs": jobs,
+                "today": today, "job_credits": self.config["limits"]["job_credits"],
+                "notify_on": self.config["notify"]["on"],
                 "models": self.models.settings(), "name": self.config["name"],
                 "environments": [{key: env[key] for key in ("name", "label", "confirm")}
                                  for env in self.config["deploy"]["environments"]],

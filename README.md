@@ -161,6 +161,7 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | Add something to a job that is already running | **Follow-ups** in the job's details |
 | Tell a stopped or stuck agent what to do | Open the job in the dashboard, or `factory tell <job> --text-file <file>`. See [Help a job that is stuck](#help-a-job-that-is-stuck) |
 | Choose AI models for each stop | **Models** in the dashboard |
+| Hear when a job needs you | **Notify me** in the dashboard, or [a command of your own](#limits-and-notifications) |
 | Stop it | `factory stop`. Jobs keep their progress |
 | Upgrade it | `factory stop` in each project where it's running, then `uv tool upgrade software-factory` |
 | Go back to an earlier version | `factory stop`, then `uv tool install --force git+https://github.com/dannygar/software-factory@v0.1.0` with the [version](https://github.com/dannygar/software-factory/tags) you want. Leave out `@v0.1.0` to get the newest again |
@@ -213,6 +214,22 @@ What you tell a reviewer or the approver helps it judge. It doesn't change the r
 
 From a terminal, `factory tell <job> --text-file <file>` does the same for a stopped job. For a running one, it adds a
 follow-up, and `--now` interrupts.
+
+### Limits and notifications
+
+New projects stop at 2,000 credits for a job and 6,000 for a day. You change that under `limits` in
+`factory/config.json`. Projects from before version 0.2.4 have no limit until you add one.
+
+- **A job at its limit** stops before the next agent. Choose **Allow more credits**, or drop it.
+- **A day at its limit** holds jobs and takes no new issues until midnight, or until you allow more for today. Held jobs
+  go on by themselves. Merges and deploys that need no agent aren't held.
+- **An agent never gets more than what is left.** Copilot checks this after each answer, so the last answer can go a
+  little over.
+- **An agent that was cut short** counts as all it was allowed, because Copilot doesn't say what it cost. The real figure
+  replaces that when the agent goes on.
+
+**Notify me** shows desktop notifications while the dashboard is open. To hear about it anywhere else, for example on your
+phone, let the factory run a command of yours. `factory guide` shows how.
 
 ### Good to know
 
@@ -314,7 +331,8 @@ word in the dashboard.
   nothing by itself.
 - **Nothing rolls back by itself.** A deploy that fails or is interrupted waits for you.
 - **Each job uses Copilot AI credits.** In three small test runs, one with the default models used about 220 credits, and
-  two with cheaper models used 27 and 54. Every agent run has a credit cap and a time limit you can change.
+  two with cheaper models used 27 and 54. Every agent run has a credit cap and a time limit you can change,
+  and so do [a job and a day](#limits-and-notifications).
 
 ## When something goes wrong
 

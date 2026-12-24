@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .core import FactoryError, Stopped, matches
+from .core import FactoryError, Stopped, agent_cap, matches
 from .project import fill, placeholders
 
 MARKER = "<!-- software-factory -->"
@@ -524,16 +524,17 @@ class Agents:
         self._sealed = Path(tempfile.gettempdir()) / "software-factory-no-credentials"
 
     def run(self, *, job_id: str, role: str, model: str, prompt_file: Path, extra_dir: Path, cwd: Path, log: Path,
-            writes: bool = False, session: str | None = None, judge: bool = False) -> AgentRun:
+            writes: bool = False, session: str | None = None, judge: bool = False,
+            credits: int | None = None) -> AgentRun:
+        """``credits`` caps the whole session, with what it used before: Copilot counts that too."""
         session = session or str(uuid.uuid4())
         usage = log.with_suffix(".usage.json")
-        limits = self.config["agent_max_credits"]
         args = [
             *copilot_command(), "-C", cwd, "--add-dir", extra_dir, "--session-id", session,
             "--model", model, "-s", "--no-ask-user", "--no-color", "--no-auto-update", "--disable-builtin-mcps",
             # Copilot itself may sign in with this; the commands an agent runs must not see it.
             "--secret-env-vars=COPILOT_GITHUB_TOKEN",
-            "--max-ai-credits", limits.get(role, limits["default"]), "--usage-output-file", usage,
+            "--max-ai-credits", credits or agent_cap(self.config, role), "--usage-output-file", usage,
         ]
         if writes:
             denied = [f"shell({name})" if " " in name else f"shell({name}:*)"
@@ -609,6 +610,26 @@ class Agents:
                    GIT_CONFIG_KEY_0="credential.helper", GIT_CONFIG_VALUE_0="", GIT_SSH_COMMAND="false", PYTHONUTF8="1",
                    PYTHONIOENCODING="utf-8")
         return env
+
+
+class Notifier:
+    """Runs the project's own command when a job needs someone."""
+
+    def __init__(self, processes: Processes, config: dict, root: Path):
+        self.processes, self.config, self.root = processes, config, root
+
+    def send(self, event: dict) -> None:
+        command = self.config["notify"]["command"]
+        if not command or event["event"] not in self.config["notify"]["on"]:
+            return
+        with tempfile.TemporaryDirectory(prefix="software-factory-") as folder:
+            # A title is someone else's text, and a .cmd file would parse it again. So it goes into a file.
+            path = Path(folder) / "event.json"
+            path.write_text(json.dumps(event, indent=2), encoding="utf-8")
+            env = dict(os.environ)
+            result = self.processes.run([*program(command, self.root, env), path], self.root, env=env, timeout=60)
+        if result.code != 0:
+            raise FactoryError(f"{command[0]} failed (exit {result.code}): {result.out.strip()[-300:]}")
 
 
 def copilot_command() -> list[str]:

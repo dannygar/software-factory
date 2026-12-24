@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -26,7 +27,7 @@ from software_factory.engine import Engine, quote_issue, read_left_out
 from software_factory.project import Project, complete, deploy_choice, load_briefs
 from software_factory.server import Server
 from software_factory.setup import detect, init
-from software_factory.tools import Agents, Checks, Git, Processes, Result, extract_report
+from software_factory.tools import Agents, Checks, Git, Notifier, Processes, Result, extract_report
 
 CONFIG = {**DEMO, "ci": {"timeout_minutes": 1, "poll_seconds": 0, "grace_seconds": 0}}
 
@@ -667,6 +668,126 @@ class TestTelling:
         assert list(engine.snapshot()["jobs"][0]["quiet"]) == ["builder"]
         engine.stop(job_id)
         assert settle(engine, job_id)["error"] == "Stopped by you."
+
+
+class TestLimits:
+    @pytest.fixture
+    def limited(self, world, tmp_path):
+        def arrange(job=0, day=0, **changes):
+            return make_engine(world, tmp_path, limits={"job_credits": job, "day_credits": day}, **changes)
+        return arrange
+
+    @pytest.fixture
+    def caps(self, world, monkeypatch):
+        """What each agent was allowed, and how many ran at the same time."""
+        agent, seen = world._agent, []
+
+        def run(**call):
+            seen.append((call["role"], call["credits"]))
+            return agent(**call)
+        monkeypatch.setattr(world, "_agent", run)
+        return seen
+
+    def test_a_job_stops_at_its_limit_and_goes_on_when_allowed_more(self, world, limited, caps):
+        engine = limited(job=80)
+        job = run(engine, 101)
+        assert "limit of 80 credits" in job["error"] and job["at_limit"] and job["stage"] == "review"
+        assert caps == [("intake", 80), ("spec", 75), ("builder", 63)]
+        engine.allow_credits(job["id"], 200)
+        assert settle(engine, job["id"])["stage"] == "deploy"
+
+    def test_the_day_limit_holds_a_job_until_the_next_day(self, world, limited, caps, monkeypatch):
+        engine = limited(day=80, concurrency=1)
+        engine.running = True
+        job_id = engine.run_issue(101, "ask")
+        deadline = time.monotonic() + 20
+        while not engine.store.get(job_id)["hold"]:
+            assert time.monotonic() < deadline
+            engine.tick()
+            time.sleep(0.01)
+        runs = len(caps)
+        for _ in range(5):
+            engine._next_poll = 0
+            engine.tick()
+        assert len(caps) == runs and len(engine.store.jobs()) == 1, "neither held nor new work starts"
+        assert engine.snapshot()["jobs"][0]["held"] == "day" and not engine.store.get(job_id)["error"]
+        engine.running = False
+        monkeypatch.setattr(engine, "_today", lambda: date.today() + timedelta(days=1))
+        assert settle(engine, job_id)["stage"] == "deploy"
+
+    def test_an_unknown_cost_counts_as_all_it_was_allowed_until_the_session_goes_on(self, world, limited, monkeypatch):
+        engine, agent, tried = limited(job=400), world._agent, []
+
+        def run_once(**call):
+            if call["role"] == "builder" and not tried:
+                tried.append(call["credits"])
+                raise Stopped("Stopped by you.")
+            return agent(**call)
+        monkeypatch.setattr(world, "_agent", run_once)
+        job = run(engine, 101)
+        told = engine.snapshot()["jobs"][0]
+        assert tried == [383] and told["counted"] == pytest.approx(16.1 + 383)
+        engine.retry(job["id"])
+        assert settle(engine, job["id"])["stage"] == "deploy"
+        assert engine.snapshot()["jobs"][0]["counted"] < 100
+
+    @pytest.mark.parametrize("limit, allowed", [(260, [67, 67, 67]), (120, [62, 60, 57])])
+    def test_reviewers_share_what_is_left_or_take_turns(self, world, limited, caps, limit, allowed):
+        run(limited(job=limit), 101)
+        assert [cap for role, cap in caps if role.startswith("reviewer")] == allowed
+
+    def test_a_resumed_session_is_capped_on_top_of_what_it_used(self, engine, world, caps):
+        run(engine, 102)
+        assert [cap for role, cap in caps if role == "builder"] == [3000, 3042, 3083]
+
+    def test_settings_from_before_have_no_limit(self):
+        assert complete({"name": "x"})["limits"] == {"job_credits": 0, "day_credits": 0}
+        with pytest.raises(FactoryError, match="limits.job_credits"):
+            complete({"limits": {"job_credits": 10}})
+
+
+class TestNotifying:
+    class Told:
+        def __init__(self):
+            self.events = []
+
+        def send(self, event):
+            self.events.append((event["event"], event["job"]))
+            raise FactoryError("The command fell over.")
+
+    def test_each_event_is_told_once_and_a_failing_command_harms_nothing(self, engine, world, tmp_path):
+        told = engine.notifier = self.Told()
+        asks, waits = run(engine, 104), run(engine, 101)
+        for _ in range(3):
+            engine._announce()
+        again = make_engine(world, tmp_path)
+        again.notifier = told
+        again._announce()
+        deadline = time.monotonic() + 5
+        while len(told.events) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert sorted(told.events) == [("deploy", waits["id"]), ("question", asks["id"])]
+        assert "fell over" in engine.snapshot()["notice"] and engine.store.get(waits["id"])["stage"] == "deploy"
+        engine.finish(waits["id"])
+        engine.answer(asks["id"], "The sales one.")
+        engine.stop(asks["id"])
+        engine._announce()
+        time.sleep(0.05)
+        assert told.events[2:] and set(told.events[2:]) == {("finished", waits["id"]), ("stopped", asks["id"])}
+
+    def test_the_command_gets_a_file_and_not_the_title(self, tmp_path):
+        script = tmp_path / "tell.py"
+        script.write_text("import json, sys, pathlib\n"
+                          "assert len(sys.argv) == 2\n"
+                          "event = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+                          "pathlib.Path('told.txt').write_text(event['title'], encoding='utf-8')\n", encoding="utf-8")
+        config = complete({"notify": {"command": [sys.executable, str(script)]}})
+        notifier = Notifier(Processes(), config, tmp_path)
+        notifier.send({"event": "question", "title": "A & calc \u2014 100%"})
+        assert (tmp_path / "told.txt").read_text(encoding="utf-8") == "A & calc \u2014 100%"
+        (tmp_path / "told.txt").unlink()
+        notifier.send({"event": "finished", "title": "x"})
+        assert not (tmp_path / "told.txt").exists()
 
 
 class TestPhases:

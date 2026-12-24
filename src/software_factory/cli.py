@@ -19,9 +19,10 @@ from .deploy import Deployer
 from .engine import Engine
 from .project import PACKAGE, Project, deploy_choice, find_root, git_output, load_briefs, placeholders
 from .server import Server
+from .setup import NEW_LIMITS
 from .setup import init as init_project
-from .tools import (Agents, Checks, Git, GitHub, Processes, copilot_command, die_with_us, list_models, program,
-                    venv_python)
+from .tools import (Agents, Checks, Git, GitHub, Notifier, Processes, copilot_command, die_with_us, list_models,
+                    program, venv_python)
 
 DEMO_PORT = 8699
 HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
@@ -53,7 +54,8 @@ def build(found: Project) -> Engine:
         github=GitHub(processes, config, found.root), agents=agents,
         checks=Checks(processes, config, agents.sealed_env, found.root, found.main),
         deployer=Deployer(processes, config, git, found.worktrees, found.root, found.main),
-        worktree_root=found.worktrees, skills=hve.load(config, found.root), hve=hve.describe(config, found.root))
+        worktree_root=found.worktrees, skills=hve.load(config, found.root), hve=hve.describe(config, found.root),
+        notifier=Notifier(processes, config, found.root))
 
 
 def build_demo() -> tuple[Engine, Path]:
@@ -186,7 +188,7 @@ def status(_args) -> int:
         before = Engine.waits_for(job, jobs)
         credits = sum(run["credits"] for run in job["agents"])
         going = "" if job["stage"] in FINISHED else f"starts after #{before['issue']}" if before else "in progress"
-        note = job["error"] or job["waiting"] or going
+        note = job["error"] or job["waiting"] or ("waits for today's credits" if job["hold"] else going)
         line = f"{job['id']:<46} {job['stage']:<14} round {job['round']}  {credits:7.1f} credits  {note}"
         print(line.splitlines()[0])
     return 0
@@ -283,6 +285,12 @@ def doctor(_args) -> int:
             raise FactoryError(f"Copilot doesn't offer {', '.join(sorted(missing))} to this account.")
         return ", ".join(sorted(used))
 
+    def notify():
+        path = program(config["notify"]["command"], found.root, None)[0]
+        if not Path(path).is_file():
+            raise FactoryError(f"{path} wasn't found.")
+        return path
+
     def locate(first, cwd, python):
         if first == "{python}":
             return venv_python(python, found.root, found.main)
@@ -299,7 +307,8 @@ def doctor(_args) -> int:
         return path
 
     settings = [("Settings", lambda: found.folder / "config.json"), ("GitHub access", access), ("Base branch", base),
-                ("Models", models), *([("HVE Core RPI", rpi)] if config["hve"]["rpi"] else [])]
+                ("Models", models), *([("HVE Core RPI", rpi)] if config["hve"]["rpi"] else []),
+                *([("Notifications", notify)] if config["notify"]["command"] else [])]
     steps = [(step["run"], step["cwd"], step["python"]) for step in config["setup"] + config["checks"]]
     steps += [([target[key] for key in ("before", "run", "after") if key in target], ".", target["python"])
               for target in config["deploy"]["targets"]]
@@ -327,6 +336,10 @@ def doctor(_args) -> int:
         print("note  HVE Core is installed. Set hve.rpi to true to plan, build and review with its RPI skills.")
     if not config["checks"]:
         print("todo  There are no checks. Add your lint and test commands.")
+    open_ended = [key.split("_")[0] for key, value in config["limits"].items() if not value]
+    if open_ended:
+        print(f"todo  There is no credit limit for a {' or a '.join(open_ended)}. New projects start with \"limits\": "
+              f"{json.dumps(NEW_LIMITS)}.")
     if config["merge"]["auto"] and not config["human_required"]["paths"]:
         print("todo  merge.auto is on, but no files are guarded in human_required.paths.")
     print(f"\nMerging: {'automatic unless a rule needs you' if config['merge']['auto'] else 'you approve every PR'}. "

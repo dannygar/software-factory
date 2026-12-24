@@ -13,6 +13,8 @@ SCRIPTS = ("lint", "typecheck", "type-check", "test", "build")
 # A starting point for files that a person should always merge. The project knows better.
 SENSITIVE = ["*auth*", "*secret*", "*credential*", "*payment*", "*billing*", "*migrations/*", "*Dockerfile*",
              "*.tf", "*.bicep"]
+# Small jobs took 27 to 220 credits, so these stop only what has gone wrong.
+NEW_LIMITS = {"job_credits": 2000, "day_credits": 6000}
 SKIP = {"node_modules", "vendor", "dist", "build", "target", "bin", "obj", "factory"}
 
 
@@ -84,7 +86,8 @@ def init(root: Path) -> list[str]:
     trouble = hve.problem()
     config = {"base_branch": base, "merge": {"auto": False}, **({"setup": setup} if setup else {}), "checks": checks,
               **({"hve": {"rpi": True}} if hve.find() and not trouble else {}),
-              "human_required": {"paths": SENSITIVE}, "deploy": {"environments": [], "targets": []}}
+              "human_required": {"paths": SENSITIVE}, "limits": NEW_LIMITS,
+              "deploy": {"environments": [], "targets": []}}
     files = {
         "factory/config.json": json.dumps(config, indent=2) + "\n",
         "factory/project.md": (PACKAGE / "templates" / "project.md").read_text(encoding="utf-8"),
