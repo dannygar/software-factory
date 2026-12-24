@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import math
 import re
@@ -11,18 +12,21 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import deploy as deploying
-from . import specs
-from .core import (ACTIVE, FINISHED, LEAST_CREDITS, RISKS, TRANSITIONS, FactoryError, LimitReached, Models, Stopped,
-                   Store, SECOND_OPINION, agent_cap, costs, human_reasons, now, ran_on, route)
+from . import profiles, specs
+from .core import (ACTIVE, FINISHED, LEAST_CREDITS, PROFILES, RISKS, TRANSITIONS, FactoryError, LimitReached, Models,
+                   Stopped, Store, SECOND_OPINION, agent_cap, costs, human_reasons, now, ran_on, route)
 from .phases import phases
 from .hve import Skill
 from .project import PACKAGE, REVIEW_CREDITS, deploy_choice
 
 SHIPPED = ("deploy", "deploy-failed")
+DEEPENS = ("intake", "needs-info", "spec", "build", "gate")  # where a job can still be planned more deeply
+RESTING = ("needs-human", "needs-info", "planned")  # where a job with a PR can wait for a person
 FOLLOW_UP = "Your follow-up"
 COMMENTS = "Comments on the pull request"
 RECORDERS = ("spec", "builder", "reviewer-code")  # who names, writes and checks a new decision
@@ -38,7 +42,7 @@ def field(report: str, name: str, allowed: tuple[str, ...]) -> str:
 
 
 def is_judge(role: str) -> bool:
-    return role in ("critic", "approver") or role.startswith("reviewer-")
+    return role in ("challenger", "critic", "refiner", "approver") or role.startswith("reviewer-")
 
 
 class Engine:
@@ -177,9 +181,10 @@ class Engine:
             issue = self.github.issue(job["issue"])
             if any(not c["factory"] and c["at"] > job["asked_at"] for c in issue["comments"]):
                 self._back_to_intake(job)
-        elif job["stage"] == "intake" and job["blocked_by"]:
+                return
+        if job["stage"] == "intake" and job["blocked_by"]:
             self.store.update(job["id"], {"blocked_by": self._blockers(job, self.github.issue(job["issue"]))})
-        elif job["stage"] in (*ACTIVE, "needs-human") and job["pr"]:
+        elif job["stage"] in (*ACTIVE, *RESTING) and job["pr"]:
             pr = self.github.pr(job["pr"])
             if pr["state"] != "OPEN":
                 self._pr_ended(job["id"], pr)
@@ -193,7 +198,7 @@ class Engine:
         """Finish a job whose PR isn't open any more. One that still runs is stopped first, and finished later."""
         with self._state:
             job = self.store.get(job_id)  # GitHub took a while to answer, and the job may have moved on
-            if job["stage"] not in (*ACTIVE, "needs-human") or job_id in self._landing:
+            if job["stage"] not in (*ACTIVE, *RESTING) or job_id in self._landing:
                 return
             if self.live(job_id):
                 self._ended[job_id] = pr
@@ -348,7 +353,7 @@ class Engine:
         except LimitReached as error:
             if job_id not in self._ended:
                 self.store.update(job_id, {"hold": {"session": error.session, "need": error.need}} if error.session else
-                                  {"error": str(error), "at_limit": True})
+                                  {"error": str(error), "at_limit": "time" if error.time else True})
         except FactoryError as error:
             if not self.closing and job_id not in self._ended:
                 self.store.update(job_id, {"error": str(error)})
@@ -400,9 +405,11 @@ class Engine:
         if self.live(job["id"]) and not job["error"] and all(run["outcome"] for run in visit):
             return []  # between two agents: it's running checks, or git
         if job["stage"] == "review":
-            return [f"reviewer-{name}" for name, verdict in job["reviews"].items() if verdict == "pending"]
+            pending = [f"reviewer-{name}" for name, verdict in job["reviews"].items() if verdict == "pending"]
+            return pending or ([] if job["steps"].get("refine") or visit[-1]["role"] != "refiner" else ["refiner"])
         role = visit[-1]["role"]
-        return [] if role == "critic" and job["steps"].get("critique") else [role]
+        step = {"critic": "critique", "challenger": "challenge"}.get(role)
+        return [] if step and job["steps"].get(step) else [role]
 
     @staticmethod
     def _visit(job: dict) -> list[dict]:
@@ -474,7 +481,7 @@ class Engine:
                     note["taken"] = note["taken"] or {"role": role, "round": job["round"]}
 
         with self._credits:
-            entry["cap"] = self._allowance(job["id"], role, session, most)
+            entry["cap"], minutes = self._allowance(job["id"], role, session, most), self._minutes(job["id"])
             self.store.update(job["id"], begin)
         spent, entry["outcome"] = None, "failed"
         try:
@@ -482,7 +489,7 @@ class Engine:
                 run = self.agents.run(
                     job_id=job["id"], role=role, model=model, prompt_file=prompt, extra_dir=folder,
                     cwd=Path(job["worktree"]), log=folder / "logs" / f"{stem}.log", writes=writes, session=session,
-                    judge=judge, credits=math.ceil(used) + entry["cap"], pictures=pictures)
+                    judge=judge, credits=math.ceil(used) + entry["cap"], pictures=pictures, minutes=minutes)
             spent, entry["outcome"] = run.credits, "ok"
             found = re.search(r"^(?:VERDICT|DECISION):[ \t]*([A-Za-z-]+)", run.text, re.M) if judge else None
             entry["verdict"] = found.group(1).upper() if found else ""
@@ -492,7 +499,7 @@ class Engine:
             if isinstance(error, Stopped):
                 entry["outcome"] = "stopped"
             else:
-                # Running out of credits looks like any other failure, so ask whether that's what it was.
+                # Running out of credits or time looks like any other failure, so ask whether that's what it was.
                 self.store.update(job["id"], end)
                 self._allowance(job["id"], role, session)
             raise
@@ -502,6 +509,10 @@ class Engine:
     def _allowance(self, job_id: str, role: str, session: str, most: int | None = None) -> int:
         """How many credits an agent may use now. Raises when too few are left to start one."""
         job, today = self.store.get(job_id), self._day_left(session)
+        time_left = self._time_left(job)
+        if time_left is not None and time_left < 60:
+            raise LimitReached(f"It reached its limit of {self._time_limit(job):,} minutes of work. Allow more to go "
+                               "on, or drop it.", time=True)
         left = self._job_left(job, session)
         if left is not None and left < LEAST_CREDITS:
             raise LimitReached(f"It reached its limit of {self._job_limit(job):,} credits. Fewer than {LEAST_CREDITS} "
@@ -509,6 +520,19 @@ class Engine:
         if today is not None and today < LEAST_CREDITS:
             raise LimitReached("Today's credits are used up.", session)
         return int(min(cap for cap in (agent_cap(self.config, role), most, left, today) if cap is not None))
+
+    def _time_limit(self, job: dict) -> int:
+        limit = self.config["limits"]["job_minutes"]
+        return limit and limit + job["more_minutes"]
+
+    def _time_left(self, job: dict) -> float | None:
+        """The seconds that agents and checks may still work on a job. Waiting costs nothing."""
+        limit = self._time_limit(job)
+        return 60 * limit - worked(job) if limit else None
+
+    def _minutes(self, job_id: str) -> int | None:
+        left = self._time_left(self.store.get(job_id))
+        return None if left is None else math.ceil(left / 60)
 
     def _job_limit(self, job: dict) -> int:
         limit = self.config["limits"]["job_credits"]
@@ -594,7 +618,11 @@ class Engine:
             self.github.label(job["issue"], remove=("needs_human",))
             return self._take_up(job)
         if job["stage"] == "planned" and self._queued(job["id"]):
-            self.store.advance(job["id"], "intake", FOLLOW_UP)
+            if job["kind"] == "breakdown":
+                self.store.advance(job["id"], "intake", FOLLOW_UP)
+            else:
+                self.github.label(job["issue"], remove=("needs_human",))
+                self._plan_again(job, FOLLOW_UP, "The operator added to the request. The new follow-ups are below.")
             return True
         return False
 
@@ -665,6 +693,17 @@ class Engine:
 
         return Doing()
 
+    @contextmanager
+    def _working(self, job_id: str, what: str):
+        """Something that isn't an agent, but takes time that counts."""
+        started = time.monotonic()
+        try:
+            with self._doing(job_id, what):
+                yield
+        finally:
+            took = time.monotonic() - started
+            self.store.update(job_id, lambda saved: saved.update(worked=round(saved["worked"] + took, 1)))
+
     # ---- Stages -----------------------------------------------------------
 
     def _intake(self, job: dict) -> None:
@@ -703,9 +742,30 @@ class Engine:
         risk = field(report, "RISK", tuple(risk.upper() for risk in RISKS)).lower()
         surfaces = read_surfaces(report, self.config["surface_reviewers"])
         left_out = read_left_out(report, bool(job["part"]))
+        profile, why = self._depth(job, report, risk, surfaces)
+        if job["profile"] == "critical":
+            risk = "high"  # what it changed counts for more than another reading of the request
         self.github.comment(job["issue"], f"The factory accepted this and started work.\n\n{report}")
-        self.store.advance(job["id"], "spec", risk=risk, surfaces=surfaces, left_out=left_out,
-                           reviewers=route(self.config, surfaces, risk))
+        rated = {"risk": risk, "surfaces": surfaces, "left_out": left_out, "profile": profile, "profile_why": why,
+                 "reviewers": route(self.config, surfaces, risk)}
+        if profile == "express":
+            # Every later step reads the plan from this file.
+            self.store.write(job["id"], "spec.md", intake_plan(report))
+            self._start_build(job, **rated)
+        else:
+            self.store.advance(job["id"], "spec", **rated)
+
+    def _depth(self, job: dict, report: str, risk: str, surfaces: list[str]) -> tuple[str | None, str]:
+        """How deep to work on a job that intake just rated, and why. Never less deep than it was before."""
+        if self.config["execution"]["profile"] == "off":
+            return None, ""
+        size = field(report, "SIZE", tuple(size.upper() for size in profiles.SIZES)).lower()
+        profile, why = profiles.choose(self.config, risk, surfaces, size, bool(job["part"]), job["asked_profile"])
+        if profile == "express" and not section(report, "Acceptance criteria"):
+            profile, why = "standard", "Intake gave no acceptance criteria to build from."
+        if profiles.depth(job["profile"]) >= profiles.depth(profile):
+            return job["profile"], job["profile_why"]
+        return profile, why
 
     def _ask_on_issue(self, job: dict, text: str, question: str) -> None:
         self.github.comment(job["issue"], f"The factory needs an answer before it can build this.\n\n{text}")
@@ -727,33 +787,115 @@ class Engine:
         self.store.advance(job["id"], "planned", parts=parts, waiting=waiting)
 
     def _spec(self, job: dict) -> None:
-        """Write the plan. With RPI, one agent researches first and another one criticizes the plan, once."""
-        task = "Read issue.md and intake.md in the job folder. Intake's scope wins over the issue's."
-        session = None
-        if self.rpi and not job["steps"].get("research"):
-            self.store.write(job["id"], "research.md", self._work(job, "researcher", task).text)
+        """Plan the work. How much of that a job gets depends on its profile; each step runs once."""
+        if profiles.depth(job["asked_profile"]) > profiles.depth(job["profile"]) >= 0:
+            job = self.store.update(job["id"], {"profile": job["asked_profile"], "profile_why": "You asked for it."})
+        wanted, folder = profiles.steps(self.config, job["profile"]), self.store.folder(job["id"])
+
+        def task() -> str:
+            there = [name for name in ("challenge.md", "research.md") if (folder / name).is_file()]
+            about = {"challenge.md": " challenge.md holds doubts about the request: settle each one in the plan.",
+                     "research.md": " research.md holds the research."}
+            return ("Read issue.md and intake.md in the job folder. Intake's scope wins over the issue's."
+                    + "".join(about[name] for name in there) + again)
+
+        again = ""
+        if job["replan"]:
+            again = f"\n\nThis is a new plan. {job['replan']['reason']} spec.md is the plan so far."
+            if job["pr"]:
+                self.store.write(job["id"], "so-far.patch", self.git.diff(job["worktree"]))
+                again += (" The branch already holds work: so-far.patch in the job folder shows it. Say under "
+                          "`## Change` what stays, what changes and what goes.")
+        if "challenge" in wanted and not job["steps"].get("challenge"):
+            report = self._agent(job, "challenger", f"Read issue.md and intake.md in the job folder. "
+                                 f"{self._base_rules(job)}", judge=True).text
+            verdict = field(report, "VERDICT", ("PASS", "ASK"))
+            self.store.write(job["id"], "challenge.md", report)
+            job = self._finished(job, challenge=verdict)
+        if job["steps"].get("challenge") == "ASK":
+            question = section(self.store.read_file(job["id"], "challenge.md"), "Question")
+            self._ask_on_issue(job, question, question)
+            return
+        if "research" in wanted and not job["steps"].get("research"):
+            self.store.write(job["id"], "research.md", self._work(job, "researcher", task()).text)
             job = self._finished(job, research=True)
-        if not job["steps"].get("critique"):
-            run = self._work(job, "spec", task + (" research.md holds the research." if self.rpi else ""))
-            self.store.write(job["id"], "spec.md", run.text)
-            if self.rpi:
-                session = run.session
-                report = self._agent(job, "critic", "Read issue.md, intake.md, research.md and spec.md in the job "
-                                     f"folder. {self._base_rules(job)}", judge=True).text
-                verdict = field(report, "VERDICT", ("PASS", "REVISE", "BLOCKED"))
-                self.store.write(job["id"], "critique.md", report)
-                job = self._finished(job, critique=verdict)
+        # Before 0.2.9, only the critique was remembered.
+        if not (job["steps"].get("spec") or job["steps"].get("critique")):
+            self.store.write(job["id"], "spec.md", self._work(job, "spec", task()).text)
+            job = self._finished(job, spec=True)
+        if "critique" in wanted and not job["steps"].get("critique"):
+            read = ", ".join(name for name in ("issue.md", "intake.md", "challenge.md", "research.md")
+                             if (folder / name).is_file())
+            report = self._agent(job, "critic", f"Read {read} and spec.md in the job folder. {self._base_rules(job)}",
+                                 judge=True).text
+            verdict = field(report, "VERDICT", ("PASS", "REVISE", "BLOCKED"))
+            self.store.write(job["id"], "critique.md", report)
+            job = self._finished(job, critique=verdict)
         if job["steps"].get("critique") == "BLOCKED":
             question = section(self.store.read_file(job["id"], "critique.md"), "Question")
             self._ask_on_issue(job, question, question)
             return
         if job["steps"].get("critique") == "REVISE":
             self.store.write(job["id"], "spec.md", self._work(
-                job, "spec", f"{task} spec.md is your plan and critique.md is what its critic found. Fix every "
-                "finding, or say under Risks why it doesn't hold, and report the whole plan again.",
-                session=session).text)
-        self.store.advance(job["id"], "build", round=1, last_round=self.config["max_rounds"],
-                           build_reason="First round: implement spec.md.")
+                job, "spec", f"{task()} spec.md is your plan and critique.md is what its critic found. Fix every "
+                "finding, or say under Risks why it doesn't hold, and report the whole plan again.").text)
+            job = self._finished(job, critique="REVISED")
+        plan = self._plan(job["id"])
+        if "approval" in wanted and job["plan_approved"] != plan:
+            self._ask_plan(job, plan)
+        else:
+            self._start_build(job)
+
+    def _plan(self, job_id: str) -> str:
+        """A name for the plan as it is now. Any change to it makes another one."""
+        return hashlib.sha256(self.store.read_file(job_id, "spec.md").encode("utf-8")).hexdigest()[:16]
+
+    def _ask_plan(self, job: dict, plan: str) -> None:
+        """Nothing is built for the most critical work before a person has accepted its plan."""
+        spec = self.store.read_file(job["id"], "spec.md")
+        doubts = section(self.store.read_file(job["id"], "challenge.md"), "Open points") if (
+            self.store.folder(job["id"]) / "challenge.md").is_file() else ""
+        waiting = [f"**A plan for you to approve.** {job['profile_why']}", section(spec, "Summary"),
+                   doubts and f"**Doubts about the request**\n\n{doubts}",
+                   job["pr"] and f"The branch already holds work. Read it with the plan: {job['pr_url']}/files"]
+        self.github.label(job["issue"], add="needs_human")
+        self.store.advance(job["id"], "planned", plan=plan, waiting="\n\n".join(filter(None, waiting)))
+
+    def _start_build(self, job: dict, **fields) -> None:
+        """Hand the plan to the builder: in round one, or in a new round with a fresh budget after a new plan."""
+        again, number = job["replan"], job["round"] + 1
+        self.store.advance(
+            job["id"], "build", again["note"] if again else "", round=number, replan=None, reviews={}, approved=None,
+            last_round=job["round"] + self.config["max_rounds"], idle_round=number if again and job["round"] else 0,
+            build_reason="First round: implement spec.md." if not job["round"] else
+            "The plan is new. Bring the branch in line with spec.md: keep the work that still holds, and change or "
+            "remove the rest. When nothing has to change, say so and commit nothing.", **fields)
+
+    def _plan_again(self, job: dict, note: str, reason: str, **fields) -> None:
+        """The one way back to the plan. Commits and finished research stay; verdicts on the old plan don't.
+
+        Rounds go on counting, so a review of earlier work never stands in for one of the new work.
+        """
+        spec = self.store.folder(job["id"]) / "spec.md"
+        if spec.is_file():
+            count = len(list(spec.parent.glob("earlier/spec-*.md"))) + 1
+            self.store.write(job["id"], f"earlier/spec-{count}.md", spec.read_text(encoding="utf-8"))
+        kept = {name: done for name, done in job["steps"].items() if name not in ("spec", "critique")}
+        self.store.advance(job["id"], "spec", note, steps=kept, replan={"note": note, "reason": reason}, reviews={},
+                           approved=None, tested_head=None, **fields)
+
+    def _outgrown(self, job: dict) -> bool:
+        """Go back for the steps that a job skipped, when its change turned out bigger or riskier than rated."""
+        found = profiles.outgrown(self.config, job, *self.git.changed(job["worktree"]))
+        if not found:
+            return False
+        profile, why = found
+        fields = {"profile": profile, "profile_why": why}
+        if profile == "critical":
+            fields.update(risk="high", reviewers=route(self.config, job["surfaces"], "high"))
+        self._plan_again(job, f"It went deeper: {why.rstrip('.')}", f"The job is worked on as {profile} now. {why}",
+                         **fields)
+        return True
 
     def _finished(self, job: dict, **steps) -> dict:
         """Remember a step of the Spec stop, so trying again doesn't pay for it twice."""
@@ -794,7 +936,7 @@ class Engine:
         if marker.is_file() and marker.read_text(encoding="utf-8") == base:
             return
         marker.unlink(missing_ok=True)
-        with self._doing(job["id"], "setup"):
+        with self._working(job["id"], "setup"):
             self.checks.setup(job_id=job["id"], worktree=Path(job["worktree"]),
                               log=self.store.folder(job["id"]) / "logs" / "setup.log")
         dirty = self.git.dirty(job["worktree"])
@@ -809,6 +951,8 @@ class Engine:
             return f"the checkout has uncommitted changes:\n{dirty[:800]}\n"
         if self.git.ahead(job["worktree"]) == 0:
             return "the branch has no commits. "
+        if job["idle_round"] == job["round"]:
+            return ""
         talk = job["talk"]
         declined = talk["asked"] and not any(talk["answers"][comment["name"]]["fixed"] for comment in talk["asked"])
         if job["round"] > 1 and self.git.head(job["worktree"]) == job["head"] and not declined:
@@ -816,6 +960,8 @@ class Engine:
         return ""
 
     def _gate(self, job: dict) -> None:
+        if self._outgrown(job):
+            return
         if not self._tests_pass(job):
             self._next_round(job, f"The tests failed. Read round-{job['round']}/checks.md and checks.log in the job "
                                   "folder, then fix the cause. Never weaken or skip a test to pass.")
@@ -827,9 +973,9 @@ class Engine:
         head = self.git.head(job["worktree"])
         files, _ = self.git.changed(job["worktree"])
         folder = self.store.folder(job["id"]) / f"round-{job['round']}"
-        with self._doing(job["id"], "tests"):
+        with self._working(job["id"], "tests"):
             results = self.checks.run(job_id=job["id"], worktree=Path(job["worktree"]), files=files,
-                                      log=folder / f"{name}.log")
+                                      log=folder / f"{name}.log", profile=job["profile"])
         dirty = self.git.dirty(job["worktree"])
         passed = all(result["ok"] for result in results) and not dirty
         lines = [f"GATE: {'PASS' if passed else 'FAIL'}", f"COMMIT: {head}", "", "## Results", ""]
@@ -850,7 +996,9 @@ class Engine:
         return passed
 
     def _review(self, job: dict) -> None:
-        number = job["round"]
+        number, refines = job["round"], "refine" in profiles.steps(self.config, job["profile"])
+        if job["plan_approved"] and self._plan(job["id"]) != job["plan_approved"]:
+            raise FactoryError("spec.md isn't the plan that you approved any more. Something changed the job's files.")
         folder = self.store.folder(job["id"]) / f"round-{number}"
         self.store.write(job["id"], f"round-{number}/diff.patch", self.git.diff(job["worktree"]))
         rules = self._base_rules(job)
@@ -860,9 +1008,12 @@ class Engine:
         def review(name: str) -> None:
             try:
                 sees = name in PICTURED
+                leave = (" Another agent looks for what could be simpler, so leave that out."
+                         if refines and name == SECOND_OPINION else "")
                 report = self._agent(job, f"reviewer-{name}",
                                      f"Read spec.md, build.md and round-{number}/diff.patch in the job folder. Open "
-                                     f"the changed files in the checkout for context. {rules}{sight if sees else ''}",
+                                     f"the changed files in the checkout for context. {rules}{leave}"
+                                     f"{sight if sees else ''}",
                                      judge=True, most=share, pictures=pictures if sees else ()).text
                 field(report, "VERDICT", ("PASS", "CHANGES"))
                 self.store.write(job["id"], f"round-{number}/review-{name}.md", report)
@@ -901,8 +1052,31 @@ class Engine:
         if wants:
             self._next_round(job, f"Reviewers asked for changes: {', '.join(wants)}. Read their round-{number}/"
                                   "review-*.md files in the job folder and address every blocking point.")
-        elif not self._take_up(job) and not self._talk(self.store.get(job["id"]), ask=True):
+        elif not (self._take_up(job) or refines and self._refine(self.store.get(job["id"]))
+                  or self._talk(self.store.get(job["id"]), ask=True)):
             self.store.advance(job["id"], "approve")
+
+    def _refine(self, job: dict) -> bool:
+        """Once, when the reviewers are satisfied, look for what can go. Returns whether the builder got a round."""
+        if job["steps"].get("refine"):
+            return False
+        name = f"round-{job['round']}/refine.md"
+        report = self._agent(job, "refiner", f"Read spec.md, build.md, round-{job['round']}/diff.patch and the reviews "
+                             f"in round-{job['round']}/ in the job folder. Open the changed files in the checkout for "
+                             f"context. {self._base_rules(job)}", judge=True).text
+        verdict = field(report, "VERDICT", ("PASS", "CHANGES"))
+        self.store.write(job["id"], name, report)
+        self._finished(job, refine=verdict)
+        if verdict == "PASS":
+            return False
+        if job["round"] >= job["last_round"]:
+            # Simpler is better, but not worth stopping for a person.
+            self._notice(job["id"], "refine", f"No round was left for what could be simpler. It's in {name}.")
+            return False
+        self._next_round(job, f"The refiner found what can go. Read {name} in the job folder. Do what holds, and say "
+                              "in your report why the rest doesn't. When nothing holds, commit nothing.")
+        self.store.update(job["id"], lambda saved: saved.update(idle_round=saved["round"]))
+        return True
 
     # ---- Comments on the pull request --------------------------------------
 
@@ -1054,7 +1228,7 @@ class Engine:
             if self.preview and self.config["preview"]["run"]:
                 head, ignored = self.git.head(job["worktree"]), self.git.ignored(job["worktree"])
                 try:
-                    with self._doing(job["id"], "pictures"):
+                    with self._working(job["id"], "pictures"):
                         trouble = self.preview.take(job_id=job["id"], worktree=Path(job["worktree"]), folder=place,
                                                     log=folder / "preview.log")
                 except Stopped:
@@ -1503,6 +1677,8 @@ class Engine:
         """Turn the proposed parts into jobs. Doing it again after a failure adds only what's missing."""
         with self._admission:
             job = self._expect(job_id, "planned")
+            if job["kind"] != "breakdown":
+                raise FactoryError(f"{job_id} waits with a plan, not with a breakdown.")
             ids, added = self._chain(job["spec"], job["parts"], job["deploy"]["choice"])
             issues = "\n".join(f"- [ ] #{self.store.get(name)['issue']}" for name in ids)
             self.github.comment(job["issue"], f"A person accepted these parts:\n\n{issues}\n\nThis issue tracks them. "
@@ -1574,6 +1750,28 @@ class Engine:
             raise FactoryError(f"{job_id} is running. Stop it first.")
         return job
 
+    def approve_plan(self, job_id: str, plan: str) -> None:
+        """Build a plan. That says nothing about merging what comes of it."""
+        job = self._expect(job_id, "planned")
+        if job["kind"] == "breakdown":
+            raise FactoryError(f"{job_id} waits with a breakdown, not with a plan.")
+        if plan != job["plan"] or plan != self._plan(job_id):
+            raise FactoryError("The plan changed since you opened it. Read it again, then approve.")
+        self.github.label(job["issue"], remove=("needs_human",))
+        self._start_build(job, plan_approved=plan)
+        self._want(job_id)
+
+    def set_profile(self, job_id: str, profile: str) -> None:
+        """Have a job worked on more deeply. It takes effect at the next plan, or once this build is done."""
+        job = self.store.get(job_id)
+        if profile not in PROFILES or self.config["execution"]["profile"] == "off" or job["kind"] == "breakdown":
+            raise FactoryError(f"This job can't be worked on as {profile!r}.")
+        if job["stage"] not in DEEPENS:
+            raise FactoryError(f"{job_id} is in {job['stage']}, so it's too late to plan it more deeply.")
+        if profiles.depth(profile) <= profiles.depth(job["profile"]):
+            raise FactoryError(f"It's already worked on as {job['profile']}. A job can only go deeper.")
+        self.store.update(job_id, {"asked_profile": profile})
+
     def approve(self, job_id: str, head: str) -> None:
         job = self._expect(job_id, "needs-human")
         if not job["pr"] or not job["head"]:
@@ -1591,9 +1789,16 @@ class Engine:
         if not text.strip():
             raise FactoryError("Write what should change.")
         if job["stage"] == "planned":
-            self._refuse_overlap(job["spec"], set())  # accepting may have failed halfway
+            if job["kind"] == "breakdown":
+                self._refuse_overlap(job["spec"], set())  # accepting may have failed halfway
             count = job["feedback"] + 1
             self.store.write(job_id, f"feedback-{count}.md", text.strip() + "\n")
+            if job["kind"] != "breakdown":
+                self.github.label(job["issue"], remove=("needs_human",))
+                self._plan_again(job, "Your feedback", "The operator read the plan and wants changes. Read "
+                                 f"feedback-{count}.md in the job folder and do what it asks.", feedback=count)
+                self._want(job_id)
+                return
             self.store.advance(job_id, "intake", "Your feedback", feedback=count)
             self._want(job_id)
             return
@@ -1619,7 +1824,11 @@ class Engine:
 
     def follow_up(self, job_id: str, text: str) -> None:
         """Add to the request of a job under way, without stopping what runs now."""
-        self._note_down(job_id, text, [])
+        job = self.store.get(job_id)
+        if job["stage"] == "planned" and job["kind"] != "breakdown":
+            self.feedback(job_id, text)  # the plan is what it changes
+        else:
+            self._note_down(job_id, text, [])
 
     def tell(self, job_id: str, text: str, now: bool = False) -> str:
         """Instruct the agent that a job stopped at, and try again. ``now`` interrupts the agents of a running job.
@@ -1672,7 +1881,9 @@ class Engine:
     def _back_to_intake(self, job: dict) -> None:
         self.github.label(job["issue"], remove=("needs_info",))
         # The answer may change everything that was planned without it.
-        self.store.advance(job["id"], "intake", "Answered", steps={})
+        # Only the doubts aren't raised twice: the answer is what they asked for.
+        steps = {"challenge": "ANSWERED"} if job["steps"].get("challenge") == "ASK" else {}
+        self.store.advance(job["id"], "intake", "Answered", steps=steps)
         self._want(job["id"])
 
     def retry(self, job_id: str) -> None:
@@ -1708,6 +1919,14 @@ class Engine:
         self._enough(credits)
         job = self.store.update(job_id, lambda saved: saved.update(more_credits=saved["more_credits"] + credits))
         if job["at_limit"]:
+            self.retry(job_id)
+
+    def allow_time(self, job_id: str, minutes: int) -> None:
+        """Raise one job's time limit, and go on when it had stopped there."""
+        if minutes < 1:
+            raise FactoryError("Allow at least one minute.")
+        job = self.store.update(job_id, lambda saved: saved.update(more_minutes=saved["more_minutes"] + minutes))
+        if job["at_limit"] == "time":
             self.retry(job_id)
 
     def allow_today(self, credits: int) -> None:
@@ -1848,9 +2067,14 @@ class Engine:
             job["listeners"], job["quiet"] = self._listeners(job), self._quiet(job)
             job["held"], job["credit_limit"] = self._held(job), self._job_limit(job)
             job["counted"] = round(sum(costs(job["agents"])), 1)
+            job["minutes"], job["time_limit"] = round(worked(job) / 60), self._time_limit(job)
+            deeper = (job["stage"] in DEEPENS and job["kind"] != "breakdown"
+                      and self.config["execution"]["profile"] != "off")
+            job["deeper"] = [name for name in PROFILES if deeper and profiles.depth(name) > max(
+                profiles.depth(job["profile"]), profiles.depth(job["asked_profile"]))]
             job["events"] = [{"key": f"{job['id']} {key}", "event": event, "reason": reason}
                              for key, (event, reason) in self._events(job).items()]
-            del job["parts"], job["steps"], job["resume"], job["notified"]
+            del job["parts"], job["steps"], job["resume"], job["notified"], job["replan"]
             job["live"] = self.live(job["id"]) or job["stage"] == "deploying"
             job["activity"] = dict(self.activity.get(job["id"], {}))
             job["files"] = self.store.files(job["id"])
@@ -1867,6 +2091,7 @@ class Engine:
         today = {**self._used_today(jobs), "limit": self._day_limit(), "usual": self.config["limits"]["day_credits"]}
         return {"running": self.running, "demo": self.demo, "notice": notice, "queue": queue, "jobs": jobs,
                 "today": today, "job_credits": self.config["limits"]["job_credits"],
+                "job_minutes": self.config["limits"]["job_minutes"],
                 "notify_on": self.config["notify"]["on"],
                 "models": self.models.settings(), "name": self.config["name"],
                 "environments": [{key: env[key] for key in ("name", "label", "confirm")}
@@ -1880,6 +2105,19 @@ def _end_open_runs(job: dict) -> None:
     for run in job["agents"]:
         if run.get("outcome", "ok") is None:
             run.update(outcome="stopped", cost_unknown=True, error="The factory ended during this run.")
+
+
+def worked(job: dict) -> float:
+    """The seconds that agents and checks worked on a job. Agents side by side each count."""
+    return job["worked"] + sum(run["seconds"] for run in job["agents"])
+
+
+def intake_plan(report: str) -> str:
+    """The plan of work too small for one of its own: what intake wrote about it."""
+    parts = [f"## {title}\n\n{text}" for title, text in (
+        ("Summary", section(report, "Summary")), ("Change", section(report, "Scope")),
+        ("Acceptance criteria", section(report, "Acceptance criteria"))) if text]
+    return "\n\n".join(("SPEC: READY", "This is small work, so intake's scope is the plan.", *parts)) + "\n"
 
 
 def counted(number: int, thing: str) -> str:
@@ -2018,7 +2256,8 @@ def evidence(job: dict, store: Store, ending: str) -> str:
     if talk["old"]:
         seen.append(f"{counted(len(talk['old']), 'comment')} answered on this pull request.")
     text = "\n\n".join([
-        f"**How the factory checked this:** {counted(job['round'], 'round')}, {total:.0f} credits. {ending}",
+        f"**How the factory checked this:** {counted(job['round'], 'round')}, {total:.0f} credits. {ending}"
+        + (f" It was worked on as {job['profile']}. {job['profile_why']}" if job["profile"] else ""),
         "<details><summary>Checks, reviews and decision</summary>",
         "### Rounds", "\n".join(f"{number}. {end.rstrip('.')}." for number, end in enumerate(ends, 1)),
         "### Checks in the last round", "\n".join(checks) or "None finished.",

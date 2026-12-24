@@ -92,7 +92,8 @@ DOCUMENTS = {
 # What `factory serve --demo` turns on, so that every step can be seen. The tests start from less.
 TOUR = {
     "hve": {"rpi": True, "folder": ""},
-    "limits": {"job_credits": 220, "day_credits": 6000},
+    "execution": {**DEMO["execution"], "profile": "auto"},
+    "limits": {"job_credits": 220, "day_credits": 6000, "job_minutes": 480},
     "second_opinion": {"risks": ["medium", "high"]},
     "preview": {**DEMO["preview"], "run": ["demo"]},
     "copilot_review": {**DEMO["copilot_review"], "on": True},
@@ -197,6 +198,7 @@ class DemoWorld:
         self.remarks: dict[int, list[list[dict]]] = {}  # the same as copilot_says, but for one PR
         self.answers = False  # whether the builder answers comments by itself
         self.spent: dict[str, float] = {}
+        self.sizes: dict[int, int] = {}  # how many lines a job changes
 
     def _pause(self, job_id: str, factor: float = 1.0) -> None:
         end = time.monotonic() + self.delay * factor
@@ -357,7 +359,8 @@ class DemoWorld:
         return 1
 
     def changed(self, worktree):
-        return self._files(self._number(str(worktree))), 42
+        number = self._number(str(worktree))
+        return self._files(number), self.sizes.get(number, 42)
 
     @staticmethod
     def _files(number):
@@ -414,7 +417,7 @@ class DemoWorld:
         return self._agent(**call) if "role" in call else self._checks(**call)
 
     def _agent(self, *, job_id, role, model, prompt_file, extra_dir, cwd, log, writes=False, session=None,
-               judge=False, credits=None, pictures=()):
+               judge=False, credits=None, pictures=(), minutes=None):
         self.calls.append(("agent", job_id, role, model))
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(f"[demo] {role} on {model}\nReading the code...\n", encoding="utf-8")
@@ -433,7 +436,7 @@ class DemoWorld:
             body += "\n\n## Pull request comments\n" + "\n".join(
                 f"- {name}: fixed. It uses the reader's own time zone now." for name in names)
         log.write_text(f"[demo] {role} on {model}\n<<<REPORT\n{body}\nREPORT>>>\n", encoding="utf-8")
-        credits = {"builder": 41.5, "spec": 12.0, "researcher": 7.3, "critic": 5.8, "approver": 6.2,
+        credits = {"builder": 41.5, "spec": 12.0, "researcher": 7.3, "critic": 5.8, "approver": 6.2, "challenger": 3.9,
                    "intake": 4.1}.get(role, 2.4)
         session = session or str(uuid.uuid4())
         self.spent[session] = self.spent.get(session, 0) + credits
@@ -455,13 +458,15 @@ class DemoWorld:
                         "Mining on customers' machines would harm them and has nothing to do with the shop.")
             risk, surfaces = {101: ("low", "ui"), 102: ("medium", "ui"), 103: ("high", "ui, security")}.get(
                 number, ("low", "none"))
-            head = f"DECISION: ACCEPT\nRISK: {risk}\nSURFACES: {surfaces}\nRESCOPED: "
+            size = {102: "wide", 106: "small"}.get(number, "normal")
+            head = f"DECISION: ACCEPT\nRISK: {risk}\nSURFACES: {surfaces}\nSIZE: {size}\nRESCOPED: "
             if number == 102:
                 return (f"{head}yes\n\n## Summary\n- Worth building, in two steps.\n- Arrow keys first.\n\n"
                         "## Scope\nArrow keys move between photos.\n\n## Left out\nZooming with + and -, and closing "
                         "the gallery with Escape.")
             return (f"{head}no\n\n## Summary\n- Worth building.\n- {title}.\n\n## Scope\nOnly what the issue asks "
-                    "for.")
+                    "for." + ("\n\n## Acceptance criteria\n1. The change is visible where the issue asks."
+                              if size == "small" else ""))
         if role == "breakdown":
             return ("DECISION: ACCEPT\n\n## Summary\n- Two slices, each useful by itself.\n\n## Parts\n\n"
                     "### 1. Buy a gift card\nCovers: FR-001\n\nA customer picks an amount and pays for it.\n\n"
@@ -470,6 +475,11 @@ class DemoWorld:
         if role == "researcher":
             return (f"RESEARCH: READY\n\n## Summary\n- {title}.\n- The code already has what this needs.\n\n"
                     "## Recommendation\nExtend the component that shows it today.")
+        if role == "challenger":
+            return ("VERDICT: PASS\n\n## Summary\n- The request makes sense. One thing is easy to get wrong.\n\n"
+                    "## Open points\n1. What happens to orders that are on their way to the old address?")
+        if role == "refiner":
+            return "VERDICT: PASS\n\n## Summary\n- Nothing can go without losing something."
         if role == "critic":
             if number == 103:
                 return ("VERDICT: REVISE\n\n## Summary\n- One gap.\n\n## Findings\n"
@@ -504,7 +514,7 @@ class DemoWorld:
 
     # Checks
 
-    def _checks(self, *, job_id, worktree, files, log):
+    def _checks(self, *, job_id, worktree, files, log, profile=None):
         self._pause(job_id)
         turn = int(log.parent.name.split("-")[1])
         ok = not (self._number(job_id) == 102 and turn == 1)

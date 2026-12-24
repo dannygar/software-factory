@@ -27,7 +27,8 @@ the steps in order, change only the files named here, and ask before committing.
 | `.github/skills/factory/SKILL.md` | The `/factory` command in Copilot |
 
 Roles: `intake`, `breakdown` (cuts up a BRD or PRD), `spec`, `builder`, `reviewer-code`, `reviewer-ux`, `reviewer-ui`,
-`reviewer-security`, `approver`. With `hve.rpi` on, also `researcher` and `critic`. With `second_opinion`, also
+`reviewer-security`, `approver`. With `hve.rpi` or `execution` on, also `researcher` and
+`critic`; with `execution`, also `challenger` and `refiner`. With `second_opinion`, also
 `reviewer-rubber-duck`.
 
 ## Path patterns
@@ -149,6 +150,42 @@ A merge on GitHub counts at any stage. It deploys by itself only when the merged
   can't see. The defaults cover pushing, `gh`, cloud tools, and names such as `AWS_*` and `*_TOKEN`. To lift one, name it
   in `allowed_commands` or `visible_env`; for example, `"visible_env": ["NPM_TOKEN"]` for a private registry.
 
+## How deep a job is worked on
+
+```json
+"execution": { "profile": "auto", "research": "adaptive", "critique": "adaptive", "refine": "adaptive" }
+```
+
+A typo doesn't need research, and a change to payments shouldn't skip it. With `profile: "auto"`, which `factory init`
+writes, rules pick a profile for each job from what intake rated:
+
+| Profile | When | Before building | After building |
+|---------|------|-----------------|----------------|
+| `express` | low risk and small, no security surface, not a part of a spec | nothing: intake's scope is the plan | tests, reviews, decision |
+| `standard` | everything else | a plan | the same |
+| `thorough` | it reaches across components | research, a plan and its critique | also one look for what could go |
+| `critical` | high risk | also doubts about the request first, and **you approve the plan** | the same as `thorough`, and checks for `critical` only |
+
+- **A job only goes deeper.** After each build the factory looks at the real change. Over 200 lines, `express` becomes
+  `standard`; over 800, `standard` becomes `thorough` (`express_max_lines` and `standard_max_lines`). A file in
+  `human_required.paths` makes any job `critical`. It then gets the steps it skipped. Its commits stay.
+- Set `profile` to a name for a minimum. **How thoroughly** in a job's details asks for more on one job.
+- `research`, `critique` and `refine` can also be `always` or `never`. `never` doesn't count for `critical` work.
+- A check with `"profiles": ["critical"]` runs only for those profiles. Use it for slow tests that risky work should pass.
+- `profile: "off"` is what a project without this setting has: every job gets a plan, and with `hve.rpi` also research and
+  a critique.
+
+## Who can approve
+
+Approving a plan or a merge, deploying, accepting a breakdown, choosing models and raising limits work only in a browser that
+the factory opened itself. Any program on your computer can read the dashboard's page, and an agent must not approve its own
+work. When a browser can't approve yet, the dashboard offers to open one that can. So does `factory open`.
+
+- The address that the factory opens works once. When something uses it a second time, no browser can approve until you open
+  a new one.
+- After the factory restarts, open the dashboard again the same way.
+- A program that takes over your browser can still approve. Keep the builder's sandbox on.
+
 ## Stronger reviews
 
 ### A second opinion
@@ -245,11 +282,13 @@ systems and, for Linux, the packages.
 ## Limits
 
 ```json
-"limits": { "job_credits": 2000, "day_credits": 6000 }
+"limits": { "job_credits": 2000, "day_credits": 6000, "job_minutes": 480 }
 ```
 
 - `0` means no limit, and that's what a project has until it sets one. `factory init` writes the numbers above. The lowest
   limit is 30, because Copilot starts no agent with less.
+- `job_minutes` counts the time that agents, checks and setup work on a job, not the time it waits. Agents side by side each
+  count. At the limit the job stops, and **Allow more time** lets it go on.
 - A day is a calendar day on your computer, and covers this project only.
 - `agent_max_credits` still caps each run. The lowest of the three wins.
 - What a running agent may still use is set aside, so agents that run side by side can't pass the limit together. When
@@ -310,7 +349,8 @@ urllib.request.urlopen(request, timeout=30)
 to `factory/config.json`:
 
 ```json
-"limits": { "job_credits": 2000, "day_credits": 6000 },
+"limits": { "job_credits": 2000, "day_credits": 6000, "job_minutes": 480 },
+"execution": { "profile": "auto" },
 "sandbox": { "builder": true },
 "second_opinion": { "risks": ["medium", "high"] },
 "decisions": { "write": true }
@@ -330,5 +370,6 @@ After a few weeks, `factory stats` shows what each reviewer finds and what it co
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
 An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
+`execution`, `limits.job_minutes` and `profiles` in a check came with 0.2.9,
 `decisions` came with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits`
 and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

@@ -76,7 +76,7 @@ def connect(project: Project) -> Client | None:
 
 
 def start(project: Project, *options: str) -> Client:
-    """Start the dashboard so that it outlives the terminal or chat that asked for it."""
+    """Start the dashboard so that it outlives the terminal or chat that asked for it. It opens the browser itself."""
     port, log = project.config["port"], project.state / "server.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     # -P keeps the project's own modules, such as a secrets.py, from replacing the ones we import.

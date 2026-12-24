@@ -17,13 +17,13 @@ ACTIVE = ("intake", "spec", "build", "gate", "review", "approve", "merging")
 FINISHED = ("done", "rejected")
 
 TRANSITIONS = {
-    "intake": {"spec", "needs-info", "planned", "rejected"},
-    "needs-info": {"intake", "rejected"},
-    "planned": {"intake", "done", "rejected"},
-    "spec": {"build", "needs-info", "rejected"},
+    "intake": {"spec", "build", "needs-info", "planned", "rejected"},
+    "needs-info": {"intake", "deploy", "rejected"},
+    "planned": {"intake", "spec", "build", "done", "deploy", "rejected"},
+    "spec": {"build", "needs-info", "planned", "deploy", "rejected"},
     # From build on, a person can merge the PR on GitHub at any moment.
     "build": {"gate", "needs-human", "deploy", "rejected"},
-    "gate": {"review", "build", "needs-human", "deploy", "rejected"},
+    "gate": {"review", "build", "spec", "needs-human", "deploy", "rejected"},
     "review": {"approve", "build", "needs-human", "deploy", "rejected"},
     "approve": {"merging", "build", "needs-human", "deploy", "rejected"},
     "merging": {"deploy", "build", "needs-human", "rejected"},
@@ -36,6 +36,7 @@ TRANSITIONS = {
 }
 
 RISKS = ("low", "medium", "high")
+PROFILES = ("express", "standard", "thorough", "critical")  # how deep a job is worked on, least first
 
 # Fields that came later, so jobs saved before them still load.
 # kind: "change", or "breakdown" for a document that becomes other jobs. spec: the file it came from.
@@ -46,18 +47,24 @@ RISKS = ("low", "medium", "high")
 # suggestions: what the approver would do next, each with its issue once someone wants it. evidence: the PR has
 # the comment that says how it was checked. hve: each HVE Core that its agents worked by, oldest first.
 # resume: the error that the job goes on from, the agents it matters to, and how many runs there were by then.
-# more_credits: what a person allowed beyond the job limit, and at_limit: it stopped there. hold: the session that
+# more_credits and more_minutes: what a person allowed beyond the job limits, and at_limit: it stopped at one, "time"
+# or credits. worked: the seconds that checks and setup took, beside the agents'. hold: the session that
 # waits for credits, when today's are used up. notified: what the operator was told about its state now.
 # talk: the comments on the PR. requests counts Copilot's reviews and rounds the rounds for comments, both since a
 # person last asked for a round. reviewed is the commit that Copilot saw last, asked what the builder has to answer,
 # answers what it said, and old what was answered before. open_comments: how many wait while a person decides.
 # blocked_by: the open issues that GitHub says come first, and anyway: a person had it built regardless.
+# profile: how deep it's worked on, or none when the project doesn't use profiles, profile_why the reason, and
+# asked_profile what a person wants at least. plan: names the plan that waits for a person, and plan_approved the one
+# that got a yes. replan: why the plan is written again. idle_round: a round in which the builder may commit nothing.
 ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
          "follow_ups": [], "landed": False, "notices": {}, "left_out": "", "left_issue": None,
          "suggestions": [], "evidence": False, "hve": [], "resume": None, "more_credits": 0,
          "at_limit": False, "hold": None, "notified": None,
          "talk": {"requests": 0, "rounds": 0, "reviewed": None, "asked": [], "answers": {}, "old": []},
-         "open_comments": 0, "blocked_by": [], "anyway": False}
+         "open_comments": 0, "blocked_by": [], "anyway": False, "profile": None, "profile_why": "",
+         "asked_profile": None, "plan": None, "plan_approved": None, "replan": None, "idle_round": 0,
+         "more_minutes": 0, "worked": 0}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
@@ -76,11 +83,11 @@ LEAST_CREDITS = 30
 
 
 class LimitReached(FactoryError):
-    """No credits are left for another agent: ``job`` for this job, or ``session``, which waits for today's."""
+    """No agent may start: this job is at a limit, or ``session`` waits for tomorrow's credits."""
 
-    def __init__(self, message: str, session: str | None = None, need: int = 0):
+    def __init__(self, message: str, session: str | None = None, need: int = 0, time: bool = False):
         super().__init__(message)
-        self.session, self.need = session, need or LEAST_CREDITS
+        self.session, self.need, self.time = session, need or LEAST_CREDITS, time
 
 
 class Stopped(FactoryError):
@@ -177,13 +184,15 @@ class Models:
     def __init__(self, config: dict, path: Path):
         self.path = Path(path)
         self._lock = threading.Lock()
-        rpi = config["hve"]["rpi"]
+        deep = config["execution"]["profile"] != "off"
+        planners = config["hve"]["rpi"] or deep
         # These run before intake has rated the risk, so they can't have a model for each.
         unrated = ["intake", "breakdown"]
-        roles = [*unrated, *(["researcher"] if rpi else []), "spec", *(["critic"] if rpi else []), "builder",
+        roles = [*unrated, *(["challenger"] if deep else []), *(["researcher"] if planners else []), "spec",
+                 *(["critic"] if planners else []), "builder",
                  *(f"reviewer-{name}" for name in route(config, list(config["surface_reviewers"]),
                                                         next(iter(config["second_opinion"]["risks"]), ""))),
-                 "approver"]
+                 *(["refiner"] if deep else []), "approver"]
         self.defaults: dict[str, str] = {}
         for role in roles:
             value = config["models"].get(role)

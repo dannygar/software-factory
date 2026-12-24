@@ -29,6 +29,14 @@ Risk:
 - `high`: anything that could lose or expose data, move or charge money, lock people out, break other systems that
   depend on this one, or can't be undone by a revert. When unsure between two levels, pick the higher.
 
+Size, judged by the code you read, not by how long the issue is:
+
+- `small`: one place, no choice of design, and obvious how to check it. Write its acceptance criteria yourself: they and
+  your scope are the whole plan.
+- `normal`: ordinary work inside one part of the system.
+- `wide`: it reaches across components, changes how they talk to each other, or has several plausible designs. When unsure
+  between two sizes, pick the larger.
+
 Surfaces: `ui` when people will see a difference; `security` when it touches sign-in, permissions, secrets, payments,
 personal data, or untrusted input reaching a query, a command or HTML.
 
@@ -38,6 +46,7 @@ personal data, or untrusted input reaching a query, a command or HTML.
 DECISION: ACCEPT | NEEDS-INFO | REJECT
 RISK: low | medium | high
 SURFACES: none | ui | security | ui, security
+SIZE: small | normal | wide
 RESCOPED: yes | no
 
 ## Summary
@@ -45,6 +54,9 @@ Three to five short bullets a busy person can skim.
 
 ## Scope
 What to build and what is out of scope (ACCEPT).
+
+## Acceptance criteria
+Numbered. Each one can be checked by a test or by looking at a named screen (SIZE: small).
 
 ## Left out
 What the issue asks for that this job won't build, complete enough to build from later (RESCOPED: yes).
@@ -56,6 +68,6 @@ The questions, numbered (NEEDS-INFO).
 Why not, in plain words the author can act on (REJECT).
 ```
 
-Include only the sections your decision needs. RISK, SURFACES and RESCOPED are required for ACCEPT;
+Include only the sections your decision needs. RISK, SURFACES, SIZE and RESCOPED are required for ACCEPT;
 RESCOPED is `yes` when the issue asks for more than your scope, and always `no` for a part of a spec. The report is posted on the
 issue, so never quote secrets or private data in it.
