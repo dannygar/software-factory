@@ -428,6 +428,34 @@ class Git:
     def dirty(self, worktree) -> str:
         return self("status", "--porcelain", cwd=worktree)
 
+    def state(self, worktree) -> tuple[str, str]:
+        """What a checkout holds: its commit, and a commit on top with everything that isn't committed.
+
+        Without changes both are the same. The same files always give the same names.
+        """
+        head = self.head(worktree)
+        if not self.dirty(worktree):
+            return head, head
+        self("add", "-A", cwd=worktree)
+        tree = self("write-tree", cwd=worktree)
+        self("reset", "--quiet", cwd=worktree)
+        who = {f"GIT_{kind}_{key}": value for kind in ("AUTHOR", "COMMITTER") for key, value in (
+            ("NAME", "factory"), ("EMAIL", "factory@localhost"), ("DATE", "2000-01-01T00:00:00Z"))}
+        made = self.processes.run(["git", "commit-tree", tree, "-p", head, "-m", "Not committed yet"], worktree,
+                                  env={**os.environ, **who}, merge=False)
+        if made.code != 0:
+            raise FactoryError(f"git commit-tree failed: {made.err.strip()[-600:]}")
+        return head, made.out.strip()
+
+    def take_state(self, worktree, head: str, state: str) -> None:
+        """Make a checkout hold what :meth:`state` described, on this machine or another. Ignored files stay."""
+        lock = Path(self("rev-parse", "--path-format=absolute", "--git-path", "index.lock", cwd=worktree))
+        lock.unlink(missing_ok=True)
+        self("reset", "--hard", "--quiet", state, cwd=worktree)
+        self("clean", "-fd", "--quiet", cwd=worktree)
+        if state != head:
+            self("reset", "--quiet", head, cwd=worktree)
+
     def ignored(self, worktree) -> set[str]:
         listed = self("ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", cwd=worktree)
         return {name for name in listed.split("\0") if name}

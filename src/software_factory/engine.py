@@ -20,7 +20,7 @@ from . import deploy as deploying
 from . import evidence, lessons, profiles, recovery, specs
 from .core import (ACTIVE, FINISHED, LEAST_CREDITS, PROFILES, RISKS, TRANSITIONS, WRITERS, FactoryError, LimitReached,
                    Models, Passing, Stopped, Store, SECOND_OPINION, agent_cap, costs, human_reasons, matches, now,
-                   overlap,                   ran_on, route)
+                   overlap, ran_on, route)
 from .evidence import section
 from .phases import phases
 from .hve import Skill
@@ -28,6 +28,7 @@ from .project import PACKAGE, REVIEW_CREDITS, deploy_choice
 from .releases import Releases
 from .reports import Reports
 from .tools import PASSING
+from .workers import HERE, Crew, Left
 
 SHIPPED = ("deploy", "deploy-failed")
 DEEPENS = ("intake", "needs-info", "spec", "build", "gate")  # where a job can still be planned more deeply
@@ -54,7 +55,7 @@ def is_judge(role: str) -> bool:
 class Engine:
     def __init__(self, config: dict, store: Store, *, briefs: dict[str, str], processes, git, github, agents,
                  checks, deployer, worktree_root: Path, skills: dict | None = None, hve: str = "", notifier=None,
-                 preview=None, demo: bool = False):
+                 preview=None, workers=(), demo: bool = False):
         self.config, self.store, self.demo = config, store, demo
         self.processes, self.git, self.github = processes, git, github
         self.agents, self.checks, self.deployer = agents, checks, deployer
@@ -101,6 +102,7 @@ class Engine:
         self._wake = threading.Event()
         self._next_poll = 0.0
         self.poll_seconds = 30.0
+        self.crew = Crew(self, workers)
         self._recover()
 
     # ---- Life cycle -------------------------------------------------------
@@ -113,6 +115,9 @@ class Engine:
                 self.store.update(job["id"], lambda saved: saved["deploy"].update(choice="ask"))
             if any(run.get("outcome", "ok") is None for run in job["agents"]):
                 self.store.update(job["id"], _end_open_runs)
+            for key, run in job["remote"].items():
+                if run["machine"] not in self.crew.machines:
+                    self.crew.give_up(job["id"], key)  # that worker isn't in the settings any more
             self.releases.recover(job)
 
     def start_queue(self) -> None:
@@ -130,6 +135,7 @@ class Engine:
         self._wake.set()
 
     def loop(self) -> None:
+        self.crew.tidy()
         while not self.closing:
             self._wake.clear()
             try:
@@ -153,6 +159,7 @@ class Engine:
         if time.monotonic() < self._next_poll:
             return
         self._next_poll = time.monotonic() + self.poll_seconds
+        self.crew.tidy()
         problems = self._poll_waiting()
         self.refresh_queue()
         if self.running:
@@ -255,6 +262,7 @@ class Engine:
                                                  "apply` can read.")
 
     def _remove_checkout(self, job: dict) -> None:
+        self.crew.end(self.store.get(job["id"]))
         if "checkout" not in self.store.get(job["id"])["notices"]:
             self.git.remove_worktree(job)
 
@@ -273,15 +281,17 @@ class Engine:
 
     def _free_slots(self) -> int:
         with self._state:
-            busy = sum(1 for job in self.store.jobs() if job["stage"] in ACTIVE and self.live(job["id"]))
-        return self.config["concurrency"] - busy
+            return self.crew.free_slots()
 
     def _start_ready_jobs(self) -> None:
         jobs = {job["id"]: job for job in self.store.jobs()}
         for job in jobs.values():
-            if self._free_slots() <= 0:
-                return
-            if job["stage"] not in ACTIVE or job["error"] or job["id"] in self._ended:
+            if job["stage"] not in ACTIVE or job["error"] or job["id"] in self._ended or self.live(job["id"]):
+                continue
+            if not self.crew.can_take(job):
+                continue
+            if job["remote"] and not job["hold"]:
+                self._start(job["id"])  # a worker went on with it while no factory was running
                 continue
             if job["hold"] and "until" in job["hold"]:
                 if datetime.now(timezone.utc) >= datetime.fromisoformat(job["hold"]["until"]):
@@ -387,6 +397,7 @@ class Engine:
 
     def _run(self, job_id: str) -> None:
         try:
+            self.crew.settle(job_id)
             while not self.closing:
                 try:
                     if not self._step(job_id):
@@ -449,7 +460,7 @@ class Engine:
                 return False
             roles = self._interrupted.pop(job_id)
             self.processes.clear_stop(job_id)
-        self._go_on(job_id, "The operator interrupted it to tell you something.", roles)
+        self._go_on(job_id, "The operator interrupted it, to tell you something or to move it.", roles)
         return True
 
     def _go_on(self, job_id: str, error: str | None, roles: list[str]) -> None:
@@ -506,7 +517,15 @@ class Engine:
         told = [note["file"] for note in added if note["taken"]]
         new = [] if judge or role == "tester" else [note["file"] for note in added if not note["taken"]]
         words = [note["file"] for note in job["follow_ups"] if role in note.get("to", ())]
-        session = session or self._session(job, role) or str(uuid.uuid4())
+        key, machine = f"{len(job['history'])} {role}", self.crew.of(job)
+        # A run that a worker went on with while this factory was away.
+        left = self.crew.waiting(job["id"], key, Path(job["worktree"])) if machine.lasts else None
+        going = left and next((run for run in job["agents"] if run.get("session") == left["session"]
+                               and run["outcome"] is None), None)
+        session = left["session"] if left else session or self._session(job, role)
+        if any(run.get("session") == session and run.get("machine", HERE) != machine.name for run in job["agents"]):
+            session = None  # sessions don't move
+        session = session or str(uuid.uuid4())
         learned = self._lessons(job, role)
         if learned:
             brief += f"\n\n{learned}\n"
@@ -520,10 +539,13 @@ class Engine:
             "line:\n\n<<<REPORT\n(the report, starting with the header lines this role requires)\nREPORT>>>\n"))
         entry = {"role": role, "model": model, "round": job["round"], "session": session, "step": len(job["history"]),
                  "log": f"{stem}.log", "started": now(), "ended": None, "outcome": None, "error": "", "verdict": "",
-                 "credits": 0.0, "cost_unknown": False, "seconds": 0, "passing": False,
+                 "credits": 0.0, "cost_unknown": False, "seconds": 0, "passing": False, "machine": machine.name,
                  "sandbox": bool(self.agents.sandbox) and role in WRITERS}
         used = sum(run["credits"] for run in job["agents"] if run.get("session") == session)
         started = time.monotonic()
+        if going:
+            entry = dict(going)
+            started -= (datetime.now(timezone.utc) - datetime.fromisoformat(going["started"])).total_seconds()
 
         def begin(saved):
             # Saved first: whatever happens to this run, its session can go on.
@@ -547,19 +569,26 @@ class Engine:
                     note["taken"] = note["taken"] or {"role": role, "round": job["round"]}
 
         with self._credits:
-            entry["cap"], minutes = self._allowance(job["id"], role, session, most), self._minutes(job["id"])
-            self.store.update(job["id"], begin)
+            minutes = self._minutes(job["id"])
+            if not going:
+                entry["cap"] = self._allowance(job["id"], role, session, most)
+                self.store.update(job["id"], begin)
         spent, entry["outcome"] = None, "failed"
         try:
             with self._doing(job["id"], role):
-                run = self.agents.run(
-                    job_id=job["id"], role=role, model=model, prompt_file=prompt, extra_dir=folder,
-                    cwd=Path(job["worktree"]), log=folder / "logs" / f"{stem}.log", writes=writes, session=session,
-                    judge=judge, credits=math.ceil(used) + entry["cap"], pictures=pictures, minutes=minutes)
+                run = self.crew.do(
+                    job["id"], "agent", Path(job["worktree"]), log=folder / "logs" / entry["log"], key=key,
+                    changes="commits" if writes else "", role=role, model=model,
+                    prompt=prompt.relative_to(folder).as_posix(), writes=writes, session=session, judge=judge,
+                    credits=math.ceil(used) + entry["cap"], minutes=minutes,
+                    pictures=[path.relative_to(folder).as_posix() for path in pictures])
             spent, entry["outcome"] = run.credits, "ok"
             found = re.search(r"^(?:VERDICT|DECISION):[ \t]*([A-Za-z-]+)", run.text, re.M) if judge else None
             entry["verdict"] = found.group(1).upper() if found else ""
             return run
+        except Left:
+            entry["outcome"] = None  # it still goes, on another machine
+            raise
         except FactoryError as error:
             spent, entry["error"], entry["passing"] = error.credits, str(error)[-600:], isinstance(error, Passing)
             if isinstance(error, Stopped):
@@ -570,7 +599,8 @@ class Engine:
                 self._allowance(job["id"], role, session)
             raise
         finally:
-            self.store.update(job["id"], end)
+            if entry["outcome"]:
+                self.store.update(job["id"], end)
 
     def _allowance(self, job_id: str, role: str, session: str, most: int | None = None) -> int:
         """How many credits an agent may use now. Raises when too few are left to start one."""
@@ -1068,7 +1098,7 @@ class Engine:
         return self.store.update(job["id"], lambda saved: saved["steps"].update(steps))
 
     def _build(self, job: dict) -> None:
-        if self.git.ahead(job["worktree"]) == 0 and not self.git.dirty(job["worktree"]):
+        if not job["remote"] and self.git.ahead(job["worktree"]) == 0 and not self.git.dirty(job["worktree"]):
             self.git.sync(job["worktree"])  # nothing built yet, so start from the latest
         self._set_up(job)
         job = self._write_tests(job)
@@ -1134,8 +1164,8 @@ class Engine:
             return
         marker.unlink(missing_ok=True)
         with self._working(job["id"], "setup"):
-            self.checks.setup(job_id=job["id"], worktree=Path(job["worktree"]),
-                              log=self.store.folder(job["id"]) / "logs" / "setup.log")
+            self.crew.do(job["id"], "setup", Path(job["worktree"]),
+                         log=self.store.folder(job["id"]) / "logs" / "setup.log")
         dirty = self.git.dirty(job["worktree"])
         if dirty:
             raise FactoryError(f"Setup left files that git doesn't ignore. Add them to .gitignore on "
@@ -1262,8 +1292,8 @@ class Engine:
         try:
             self.git.lay_out(place, self.git.base_commit(checkout), self.git.head(checkout), files)
             with self._working(job["id"], "tests"):
-                self.checks.setup(job_id=job["id"], worktree=place, log=folder / "logs" / "setup-without.log")
-                results = [self.checks.test(job_id=job["id"], worktree=place, name=name, log=log) for name in names]
+                self.crew.do(job["id"], "setup", place, log=folder / "logs" / "setup-without.log")
+                results = self.crew.do(job["id"], "tests", place, log=log, names=list(names))
         finally:
             self.git.drop(place)
         lines = ["The acceptance tests ran on the code as it was, without the change.", "", "## Results", ""]
@@ -1326,13 +1356,12 @@ class Engine:
         files, _ = self.git.changed(job["worktree"])
         folder = self.store.folder(job["id"]) / f"round-{job['round']}"
         with self._working(job["id"], "tests"):
-            results = self.checks.run(job_id=job["id"], worktree=Path(job["worktree"]), files=files,
-                                      log=folder / f"{name}.log", profile=job["profile"])
+            checkout, log = Path(job["worktree"]), folder / f"{name}.log"
+            results = self.crew.do(job["id"], "checks", checkout, log=log, files=files, profile=job["profile"])
             record = evidence.load(self.store, job["id"]) if self._tests(job)["files"] else None
             wanted = dict.fromkeys(test["name"] for item in (record or {}).get("criteria", ())
                                    for test in item["tests"] if test["failed_before"] is not None)
-            apart = [self.checks.test(job_id=job["id"], worktree=Path(job["worktree"]), name=test,
-                                      log=folder / f"{name}.log") for test in wanted]
+            apart = self.crew.do(job["id"], "tests", checkout, log=log, names=list(wanted)) if wanted else []
         results += apart
         dirty = self.git.dirty(job["worktree"])
         passed = all(result["ok"] for result in results) and not dirty
@@ -1618,8 +1647,9 @@ class Engine:
                 head, ignored = self.git.head(job["worktree"]), self.git.ignored(job["worktree"])
                 try:
                     with self._working(job["id"], "pictures"):
-                        trouble = self.preview.take(job_id=job["id"], worktree=Path(job["worktree"]), folder=place,
-                                                    log=folder / "preview.log")
+                        at = place.relative_to(self.store.folder(job["id"])).as_posix()
+                        trouble = self.crew.do(job["id"], "preview", Path(job["worktree"]), folder=at,
+                                               log=folder / "preview.log", brings=[f"{at}/*.png"])
                 except Stopped:
                     raise
                 except FactoryError as error:
@@ -2508,6 +2538,27 @@ class Engine:
                 return
         self.store.update(job_id, {"error": "Stopped by you.", "hold": None})
 
+    def move(self, job_id: str, machine: str) -> None:
+        """Go on with a job on another machine. Its agents start new sessions there."""
+        if machine not in self.crew.machines:
+            raise FactoryError(f"There is no machine called {machine}.")
+        with self._state:
+            job = self.store.get(job_id)
+            if job["stage"] in FINISHED or job["deploy"]["merge_commit"]:
+                raise FactoryError("Its work is done, so there is nothing to move.")
+            if job["machine"] in (machine, None):
+                raise FactoryError(f"It isn't on another machine than {machine}.")
+            roles = self._listeners(job)
+            self.store.update(job_id, {"machine": machine})
+            if Path(job["worktree"]).exists():
+                self.git.setup_marker(job["worktree"]).unlink(missing_ok=True)  # that says it for the other machine
+            if self.live(job_id):
+                self._interrupted[job_id] = roles
+                self.processes.stop(job_id)
+        self.crew.forget(job_id, job["machine"])
+        self._notice(job_id, "worker", "")
+        self.poke()
+
     def allow_credits(self, job_id: str, credits: int) -> None:
         """Raise one job's limit, and go on when it had stopped there."""
         self._enough(credits)
@@ -2644,8 +2695,8 @@ class Engine:
         for run in job["agents"]:
             if run.get("outcome", "ok") is not None or not self.live(job["id"]):
                 continue
-            sign = self.agents.last_sign(run["session"], self.store.folder(job["id"]) / "logs" / run["log"],
-                                         run["role"], Path(job["worktree"]))
+            sign = self.crew.sign(job, run["session"]) if run.get("machine", HERE) != HERE else self.agents.last_sign(
+                run["session"], self.store.folder(job["id"]) / "logs" / run["log"], run["role"], Path(job["worktree"]))
             if sign is None:
                 continue
             since = max(datetime.fromtimestamp(sign, timezone.utc), datetime.fromisoformat(run["started"]))
@@ -2683,7 +2734,7 @@ class Engine:
                 profiles.depth(job["profile"]), profiles.depth(job["asked_profile"]))]
             job["events"] = [{"key": f"{job['id']} {key}", "event": event, "reason": reason}
                              for key, (event, reason) in self._events(job).items()]
-            del job["parts"], job["steps"], job["resume"], job["notified"], job["replan"]
+            del job["parts"], job["steps"], job["resume"], job["notified"], job["replan"], job["remote"]
             record, wanted = evidence.load(self.store, job["id"]), self._wanted_proof(job)
             job["proof"] = record and [{**item, "has": evidence.has(item, record),
                                         "lacks": evidence.lacks(item, record, wanted)} for item in record["criteria"]]
@@ -2711,7 +2762,8 @@ class Engine:
                 "models": self.models.settings(), "name": self.config["name"],
                 "environments": [{key: env[key] for key in ("name", "label", "confirm")}
                                  for env in self.config["deploy"]["environments"]],
-                "repo": self.config["repo"], "concurrency": self.config["concurrency"],
+                "repo": self.config["repo"], "machines": self.crew.snapshot(),
+                "concurrency": sum(machine.slots for machine in self.crew.machines.values()),
                 "default_deploy": self.config["deploy"]["default"], "folder": str(self.store.root)}
 
 
@@ -2750,8 +2802,9 @@ def repository_rules(git) -> str:
 
 def _end_open_runs(job: dict) -> None:
     """The factory ended while these ran, so nobody saw how they did."""
+    going = {run["session"] for run in job["remote"].values()}  # on a worker, which didn't end with us
     for run in job["agents"]:
-        if run.get("outcome", "ok") is None:
+        if run.get("outcome", "ok") is None and run.get("session") not in going:
             run.update(outcome="stopped", cost_unknown=True, error="The factory ended during this run.")
 
 

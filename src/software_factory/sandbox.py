@@ -37,6 +37,28 @@ def base_python(environment: Path) -> Path | None:
     return folder.parent if folder.name == "bin" else folder
 
 
+def copilot_config() -> Path:
+    return Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot") / "config.json"
+
+
+def sign_in() -> dict[str, str]:
+    """Copilot's own sign-in, for a builder with a Copilot home of its own.
+
+    Where there is no keychain, such as on a Linux server, Copilot keeps it in its settings, and another home doesn't
+    have those. Copilot hides this variable from the commands that an agent runs. A copy of the file would be open to
+    them.
+    """
+    if os.environ.get("COPILOT_GITHUB_TOKEN"):
+        return {}
+    try:
+        lines = copilot_config().read_text(encoding="utf-8").splitlines()
+        found = json.loads("\n".join(line for line in lines if not line.lstrip().startswith("//")))
+        user, tokens = found["lastLoggedInUser"], found["authTokens"]
+        return {"COPILOT_GITHUB_TOKEN": tokens[f"{user['host']}:{user['login']}"]["token"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}  # it's in the keychain, and Copilot finds it there
+
+
 class Sandbox:
     def __init__(self, config: dict, root: Path, main: Path):
         self.config, self.root, self.main = config, Path(root), Path(main)
@@ -48,7 +70,7 @@ class Sandbox:
         # The whole file each time: nothing that an earlier run left in it counts.
         (home / "settings.json").write_text(json.dumps({"sandbox": self.policy(worktree, folder)}, indent=2),
                                             encoding="utf-8")
-        return {"COPILOT_HOME": str(home), **self._author()}
+        return {"COPILOT_HOME": str(home), **self._author(), **sign_in()}
 
     def policy(self, worktree: Path, folder: Path) -> dict:
         extra = self.config["sandbox"]
@@ -62,7 +84,7 @@ class Sandbox:
                 "filesystem": {
                     "readwritePaths": self._paths(extra["write"]),
                     "readonlyPaths": _unique([folder, self.main, *pythons, *self._paths(extra["read"])]),
-                    "deniedPaths": _unique([*self._secrets(), *self._paths(extra["deny"])])},
+                    "deniedPaths": _unique([copilot_config(), *self._secrets(), *self._paths(extra["deny"])])},
                 "network": {"allowOutbound": True, "allowLocalNetwork": True}}}
 
     def _paths(self, given: list[str]) -> list[str]:

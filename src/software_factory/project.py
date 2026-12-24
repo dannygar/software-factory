@@ -23,6 +23,7 @@ DEFAULTS = {
     "base_branch": "main",
     "port": 0,
     "concurrency": 2,
+    "workers": [],
     "max_rounds": 3,
     "stall_minutes": 10,
     "worktree_root": "",
@@ -178,6 +179,28 @@ def _steps(entries, section: str, names: set[str], required: set[str], optional:
     return steps
 
 
+def _workers(entries) -> list[dict]:
+    need(isinstance(entries, list), "workers must be a list.")
+    workers = []
+    for index, entry in enumerate(entries):
+        where = f"workers[{index}]"
+        _keys(entry, where, {"name", "ssh"}, {"root", "slots"})
+        worker = {"root": "factory-worker", "slots": 1, **entry}
+        need(all(isinstance(worker[key], str) for key in ("name", "ssh", "root")), f"{where} has something that isn't "
+             "text.")
+        need(re.fullmatch(r"[a-z][a-z0-9-]*", worker["name"]) and worker["name"] != "here",
+             f"{where}.name must be lowercase letters, digits and dashes, and not here.")
+        # Both become arguments of a program, so nothing in them may look like an option or another command.
+        need(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._@-]*", worker["ssh"]),
+             f"{where}.ssh must be a host, as in factory@build-1. Put a port or a key in your SSH settings.")
+        need(re.fullmatch(r"/?[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*", worker["root"]),
+             f"{where}.root must be a folder there, from the home folder or from /.")
+        need(type(worker["slots"]) is int and worker["slots"] >= 1, f"{where}.slots must be a whole number, 1 or more.")
+        workers.append(worker)
+    need(len({worker["name"] for worker in workers}) == len(workers), "workers has the same name twice.")
+    return workers
+
+
 def _release(target: dict, where: str, rules: dict) -> list[tuple[str, list[str], set[str]]]:
     """Check how a target is watched, promoted and rolled back. Returns its commands: name, command, extra values."""
     commands = []
@@ -304,8 +327,12 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
             config[key] = value
     # Both read before anything is rated, so a project that chose a model for one has chosen for the other.
     config["models"].setdefault("breakdown", config["models"]["intake"])
-    for key in ("concurrency", "max_rounds", "stall_minutes"):
+    config["workers"] = _workers(config["workers"])
+    for key in ("max_rounds", "stall_minutes"):
         need(type(config[key]) is int and config[key] >= 1, f"{key} must be a whole number, 1 or more.")
+    slots = config["concurrency"]
+    need(type(slots) is int and slots >= (0 if config["workers"] else 1),
+         "concurrency must be a whole number, 1 or more. With workers, it can be 0.")
     for key, value in config["limits"].items():
         least = 1 if key == "job_minutes" else LEAST_CREDITS
         need(type(value) is int and (value == 0 or value >= least),

@@ -674,7 +674,7 @@ function drawBoard() {
   $('toggle').textContent = data.running ? 'Pause the queue' : 'Start the queue';
   $('toggle').disabled = false;
   document.title = (waiting.length ? `(${waiting.length}) ` : '') + `${project} factory`;
-  $('notices').replaceChildren(...[
+  $('notices').replaceChildren(...data.machines.map(machineTrouble).filter(Boolean).map(text => h('p', {class:'notice'}, text)), ...[
     data.demo && h('p', {class:'notice demo'}, 'Demo. Nothing here touches GitHub, your code or any cloud.'),
     data.today.limit && data.today.limit - data.today.spent < LEAST_CREDITS && h('div', {class:'notice'}, h('p', {}, `Today’s limit of ${number(data.today.limit)} credits is reached. No agent starts until tomorrow. Merges and deploys go on.`),
       h('div', {class:'row'}, button(`Allow ${number(data.today.usual)} more today`, () => act('allow-today', {credits:data.today.usual}, 'Allowed. Held jobs go on.')))),
@@ -839,6 +839,7 @@ function actions(job) {
   const select = h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice));
   return h('div', {class:'panel'}, quietText(job), job.held === 'later' ? h('p', {}, `A connection failed, so it tries again by itself at ${new Date(job.hold.until).toLocaleTimeString([], {timeStyle:'short'})}. It said: ${job.hold.why}`) : job.held && h('p', {}, `It’s ${HELD[job.held]}, and goes on by itself.${job.held === 'day' ? ' You can allow more for today at the top of the board.' : ''}`), job.waits && job.waits.shares && h('p', {}, 'It waits for ', link(job.waits.url, `#${job.waits.issue} ${job.waits.title}`), job.waits.shares.length ? `, which is changing the same place: ${job.waits.shares.join(', ')}.` : ', because nobody said which files it changes.'), job.waits && !job.waits.shares && h('p', {}, job.waits.blocks ? 'GitHub says that ' : 'It builds on ', link(job.waits.url, `#${job.waits.issue} ${job.waits.title}`), job.waits.blocks ? `${job.blocked_by.length > 1 ? ` and ${job.blocked_by.length - 1} more` : ''} comes first. It starts when that is closed.` : ', and starts when that has merged.'),
     data.environments.length ? h('label', {}, 'After the merge', select) : null,
+    movable(job) ? h('label', {}, 'Where it runs. Moving it starts its agents’ sessions afresh', h('select', {onchange:event => event.target.value !== job.machine && act('move', {...id, machine:event.target.value}, 'Moving it.')}, data.machines.map(machine => h('option', {value:machine.name, selected:machine.name === job.machine ? '' : null}, machineName(machine.name) + (machine.trouble ? ' (can’t take work)' : ''))))) : null,
     job.deeper.length ? h('label', {}, 'How thoroughly', h('select', {onchange:event => event.target.value && act('set-profile', {...id, profile:event.target.value}, 'It goes deeper at the next plan, or once this build is done.')}, h('option', {value:''}, depthText(job)), job.deeper.map(name => h('option', {value:name}, DEPTHS[name])))) : null,
     h('div', {class:'row'}, job.waits ? [(job.waits.blocks || job.waits.shares) && button('Build it anyway', () => act('build-anyway', id, 'Building it.')), drop].filter(Boolean) : job.held ? [job.held === 'later' && button('Try now', () => act('retry', id, 'Trying again.')), button('Stop this job', () => act('stop', id, 'Stopped.'), 'danger'), drop].filter(Boolean) : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
 }
@@ -882,6 +883,9 @@ function tellHint(job) {
   if (['intake','spec'].includes(job.stage)) return `No agent was at work. The next one at ${stations()[lastStation(job)]} gets this.`;
   return `No agent was at work. The builder gets this and the error above in ${job.stage === 'build' ? 'its next turn' : 'a new round'}.`;
 }
+const machineName = name => name === 'here' ? 'This machine' : name;
+const movable = job => data.machines.length && job.machine && !job.deploy.merge_commit && !['done', 'rejected'].includes(job.stage);
+const machineTrouble = machine => machine.trouble ? `${machine.name} can’t take work: ${machine.trouble}` : machine.silent ? `${machine.name} hasn’t answered for ${machine.silent} ${machine.silent === 1 ? 'minute' : 'minutes'}. Its jobs wait for it, or you can move them.` : '';
 const quietText = job => Object.entries(job.quiet).map(([role, since]) => h('p', {class:'warn'}, `${stageName(role)} has written nothing since ${new Date(since).toLocaleTimeString([], {timeStyle:'short'})}. It may be waiting for a long command. If it’s stuck, interrupt it under Follow-up.`));
 // What happens to a follow-up that is sent now.
 function followUpHint(job) {
@@ -1076,7 +1080,7 @@ function drawSheet() {
   const job = data.jobs.find(found => found.id === openJob);
   if (!job) return;
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.hold, job.failures, job.at_limit, job.open_comments, job.history.length, job.wanted, job.waits, job.same_files, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, job.profile, job.asked_profile, job.plan, job.plan_approved, job.conditions_broken, job.proof, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.hold, job.failures, job.at_limit, job.open_comments, job.history.length, job.wanted, job.waits, job.same_files, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, job.profile, job.asked_profile, job.plan, job.plan_approved, job.conditions_broken, job.proof, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases, job.machine, data.machines.map(machine => [machine.name, machine.trouble])]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
@@ -1086,7 +1090,7 @@ function drawSheet() {
   const heldId = held?.id, caret = held?.tagName === 'TEXTAREA' && [held.selectionStart, held.selectionEnd];
   sheet.dataset.job = job.id;
   const verdicts = Object.entries(job.reviews).map(([name, verdict]) => `${name} ${{PASS:'passed', CHANGES:'wants changes', SKIPPED:'was skipped', pending:job.live ? 'reading' : 'did not finish'}[verdict]}`).join(', ');
-  const facts = [`${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${job.profile ? `Worked on as ${job.profile}: ${job.profile_why[0].toLowerCase()}${job.profile_why.slice(1)} ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
+  const facts = [`${data.machines.length && job.machine && job.machine !== 'here' ? `Runs on ${job.machine}. ` : ''}${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${job.profile ? `Worked on as ${job.profile}: ${job.profile_why[0].toLowerCase()}${job.profile_why.slice(1)} ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
   const own = [job.max_credits && `${number(job.max_credits)} credits`, job.max_minutes && `${number(job.max_minutes)} minutes of work`].filter(Boolean);
   const asked = [job.conditions.length && h('p', {}, `You want to be asked before: ${job.conditions.join('; ')}.${job.conditions_broken ? ' The code review says that this wasn’t kept.' : ''}`), own.length && h('p', {}, `You allowed it at most ${own.join(' and ')}.`)].filter(Boolean);
   const taught = Object.entries(job.lessons).filter(([, got]) => got.given.length || got.left);
