@@ -13,7 +13,8 @@ PHASES = {"research": "Research", "plan": "Plan", "implementation": "Implementat
 # needs-info, needs-human and rejected belong to the stop before them.
 PHASE_OF = {"intake": "research", "planned": "plan", "spec": "plan", "build": "implementation",
             "gate": "implementation", "review": "review", "approve": "review", "merging": "review",
-            "deploy": "follow-up", "deploying": "follow-up", "deploy-failed": "follow-up", "done": "follow-up"}
+            "deploy": "follow-up", "deploying": "follow-up", "verifying": "follow-up",
+            "deploy-failed": "follow-up", "done": "follow-up"}
 ASKS = ("needs-info", "needs-human", "planned", "deploy", "deploy-failed")
 ROLES = {"intake": "research", "breakdown": "research", "challenger": "research", "researcher": "research",
          "spec": "plan", "critic": "plan", "tester": "implementation", "builder": "implementation",

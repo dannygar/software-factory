@@ -42,6 +42,7 @@ HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
   factory plan --issue 53   write and criticize a plan, and stop there
   factory build JOB         build a plan that you approved
   factory resume JOB        go on with a job that stopped
+  factory verify JOB        check once more that a deployed job works where it runs
   factory ask KIND SUBJECT  a report and no change: research, challenge, review, refine, estimate
   factory open              open the dashboard in a browser that can approve
   factory status            list the jobs
@@ -167,6 +168,13 @@ def resume(args) -> int:
     factory = client.connect(found) or client.start(found)
     factory.act("retry", job_id=args.job)
     print(f"{args.job} goes on where it stopped.\nDashboard: {factory.address}")
+    return 0
+
+
+def verify(args) -> int:
+    found = project()
+    factory = client.connect(found) or client.start(found)
+    print("\n".join(factory.act("verify", job_id=args.job)))
     return 0
 
 
@@ -595,6 +603,9 @@ def main() -> int:
     resumer = commands.add_parser("resume", help="go on with a job that stopped")
     resumer.add_argument("job", help="the job's name, as `factory status` shows it")
     resumer.set_defaults(run=resume)
+    verifier = commands.add_parser("verify", help="check once more that a deployed job works where it runs")
+    verifier.add_argument("job", help="the job's name, as `factory status` shows it")
+    verifier.set_defaults(run=verify)
     asker = commands.add_parser("ask", help="a report from one agent that changes nothing")
     asker.add_argument("kind", choices=KINDS)
     asker.add_argument("subject", nargs="+", help="a question for research, a pull request's number for review and "

@@ -399,7 +399,10 @@ function track(job) {
       const env = data.environments[index - LINE.length].name, result = job.deploy.results[env];
       if (result?.status === 'ok') [kind, mark, note] = ['live', '✓', 'Live'];
       else if (result?.status === 'failed' || result?.status === 'unknown') [kind, mark, note] = ['bad', '!', result.status === 'failed' ? 'Failed' : 'Unknown'];
-      else if (result?.status === 'running') [kind, note] = ['now', 'Deploying'];
+      else if (result?.status === 'running') [kind, note] = ['now', result.share ? `Deploying, ${result.share}%` : 'Deploying'];
+      else if (result?.status === 'verifying') [kind, note] = ['now', result.share && result.share < 100 ? `${result.share}%, checking` : 'Checking'];
+      else if (result?.status === 'rolling-back') [kind, note] = ['now', 'Going back'];
+      else if (result?.status === 'rolled-back') [kind, mark, note] = ['bad', '!', 'Went back'];
       else if (result?.status === 'queued') [kind, note] = ['hold', 'Next'];
       else if (merged && (finished(job) || !job.deploy.environments.includes(env))) kind = 'skip';
       else if (merged) kind = 'hold';
@@ -426,6 +429,7 @@ function stageText(job) {
   if (job.stage === 'done') return job.history.at(-1).note || 'Finished';
   if (job.stage === 'rejected') return 'Dropped';
   if (job.stage === 'deploying') return 'Deploying';
+  if (job.stage === 'verifying') return `Checking ${envLabel(job.deploy.watch?.env)}`;
   if (needsYou(job)) return 'Waiting for you';
   if (job.held) return `${job.kind === 'breakdown' ? 'Breaking it down' : stations()[lastStation(job)]}, ${HELD[job.held]}`;
   if (job.waits) return `Starts when #${job.waits.issue} ${job.waits.blocks ? 'is closed' : 'has merged'}`;
@@ -435,7 +439,7 @@ function stageText(job) {
 // The flow, drawn once for each round. Nodes: label, left, middle, width.
 const NODES = {issue:['GitHub issue',4,104,100], intake:['Intake',134,104,62], spec:['Spec',226,62,54], build:['Build',318,62,56], tests:['Tests',448,34,56],
   review:['Review',540,66,66], decision:['Decision',634,66,76], merge:['Merge',762,100,60], deploy:['Deploy',850,100,64], you:['You',664,165,48]};
-const NODE_OF = {intake:'intake','needs-info':'you',planned:'you',spec:'spec',build:'build',gate:'tests',review:'review',approve:'decision',merging:'merge','needs-human':'you',deploy:'deploy',deploying:'deploy','deploy-failed':'deploy',done:'deploy'};
+const NODE_OF = {intake:'intake','needs-info':'you',planned:'you',spec:'spec',build:'build',gate:'tests',review:'review',approve:'decision',merging:'merge','needs-human':'you',deploy:'deploy',deploying:'deploy',verifying:'deploy','deploy-failed':'deploy',done:'deploy'};
 // Path, then label with its position.
 const EDGES = {
   'issue-intake':['M104 104H128'],
@@ -712,6 +716,27 @@ function markdown(text) {
   return out;
 }
 
+const wayBack = job => Object.entries(job.deploy.results).find(([, result]) => result.status === 'failed' && result.back && !result.went_back)?.[0];
+function backPanel(job, env) {
+  const {back, issue} = job.deploy.results[env], label = envLabel(env);
+  return h('div', {class:'panel'}, h('h3', {}, `Go back in ${label}?`), h('p', {class:'why'}, job.waiting || ''),
+    issue && h('p', {}, link(job.url.replace(/\d+$/, issue), `#${issue}`), ' says what to repair.'),
+    back.to ? h('p', {}, 'The last version that passed its check there is ', h('code', {}, back.to.slice(0, 8)), '. Going back runs your rollback once, then checks again.') : null,
+    back.others.length ? h('div', {class:'warn'}, h('p', {}, 'These changes go too:'), h('ul', {}, back.others.map(other => h('li', {}, `#${other.issue} ${other.title}`)))) : null,
+    back.forbids.map(text => h('p', {class:'warn'}, text)),
+    h('p', {class:'meta'}, 'Your main branch keeps the change either way, so the next deploy brings it again.'),
+    h('div', {class:'row'}, back.to && button('Roll back', () => act('roll-back', {job_id:job.id, env}, 'Going back.'), 'primary'), button('Leave it', () => act('leave', {job_id:job.id, env}, 'It stays.'))));
+}
+function watchPanel(job) {
+  const watch = job.deploy.watch;
+  if (!watch) return h('div', {class:'panel'}, h('h3', {}, 'Checking'));
+  const {share} = job.deploy.results[watch.env], left = Math.ceil(watch.left / 60);
+  return h('div', {class:'panel'}, h('h3', {}, `Checking whether it works in ${envLabel(watch.env)}`),
+    h('p', {}, `${watch.checks === 1 ? 'Checked once' : `Checked ${watch.checks} times`}. ${left > 1 ? `About ${left} minutes are left` : 'Less than a minute is left'}${share && share < 100 ? `, then more than the ${share}% of now get it` : watch.then.length ? `, then it goes to ${inWords(watch.then.map(envLabel))}` : ''}.`),
+    watch.last.length ? h('p', {class:'fail'}, `The last check found: ${watch.last.join('; ')}.`) : null,
+    h('p', {class:'meta'}, 'Ending it leaves what’s out as it is, and nothing goes further by itself.'),
+    h('div', {class:'row'}, button('End the check', () => act('end-watch', {job_id:job.id}, 'Ended.'))));
+}
 function deployPanel(job) {
   const panel = h('div', {class:'panel'}, h('h3', {}, 'Deploy'), h('p', {class:'why'}, job.waiting || ''));
   if (!preview || preview.job !== job.id) {
@@ -723,7 +748,7 @@ function deployPanel(job) {
   const again = button('Check again', async () => { preview = null; sheetKey = ''; drawSheet(); });
   const finish = button('Finish here', () => act('finish', {job_id:job.id}, 'Finished.'));
   if (preview.error) { panel.append(h('p', {class:'fail'}, preview.error), h('div', {class:'row'}, again, finish)); return panel; }
-  const {targets, skipped, manual, also, commit, environments} = preview;
+  const {targets, skipped, manual, also, commit, environments, steps, watches} = preview;
   const chosen = () => [...panel.querySelectorAll('[name=env]:checked')].map(box => box.value);
   const shippable = environments.filter(env => targets[env.name].length);
   const words = Object.fromEntries(shippable.filter(env => env.confirm).map(env => [env.name, h('input', {autocomplete:'off', spellcheck:'false', id:'confirm-' + env.name, oninput:() => update()})]));
@@ -745,6 +770,9 @@ function deployPanel(job) {
       h('small', {}, targets[env.name].join(', ') || 'Nothing in this change deploys here'))))),
     shippable.length > 1 ? h('p', {class:'meta'}, 'They deploy in this order. If one fails, the rest don’t start.') : '',
     h('p', {class:'meta'}, 'Ships ', h('code', {}, commit.slice(0, 8)), ', the latest merged code, including anything merged earlier that hasn’t been deployed yet.'));
+  const slow = Object.entries(steps).filter(([name]) => shippable.some(env => targets[env.name].includes(name)));
+  if (slow.length) panel.append(h('p', {class:'meta'}, `${slow.map(([name, shares]) => `${name} goes to ${inWords(shares.map(share => `${share}%`))}`).join('; ')}, with a full check after each step. A word that you type covers all steps.`));
+  else if (shippable.some(env => targets[env.name].some(name => watches.includes(name)))) panel.append(h('p', {class:'meta'}, 'Each environment is checked before the next one starts.'));
   if (also.length) panel.append(h('p', {class:'warn'}, 'Merged after this job, and included:\n' + also.join('\n')));
   for (const env of shippable) if (skipped[env.name].length) panel.append(h('p', {class:'meta'}, `Not available in ${env.label}: ${skipped[env.name].join(', ')}.`));
   for (const text of manual) panel.append(h('p', {class:'warn'}, text));
@@ -758,6 +786,8 @@ const DEPTHS = {express:'Express: straight to building', standard:'Standard: a p
 const depthText = job => Object.keys(DEPTHS).indexOf(job.asked_profile) > Object.keys(DEPTHS).indexOf(job.profile) ? `You asked for ${job.asked_profile}` : job.profile ? DEPTHS[job.profile] : 'As intake rates it';
 function actions(job) {
   if (finished(job)) return null;
+  if (job.stage === 'deploy-failed' && wayBack(job)) return backPanel(job, wayBack(job));
+  if (job.stage === 'verifying') return watchPanel(job);
   if (['deploy','deploy-failed'].includes(job.stage)) return deployPanel(job);
   const id = {job_id:job.id};
   const text = h('textarea', {id:'reply', ...(job.error ? {'aria-describedby':'reply-hint'} : {})});
@@ -1059,7 +1089,7 @@ function drawSheet() {
   const facts = [`${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${job.profile ? `Worked on as ${job.profile}: ${job.profile_why[0].toLowerCase()}${job.profile_why.slice(1)} ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
   const own = [job.max_credits && `${number(job.max_credits)} credits`, job.max_minutes && `${number(job.max_minutes)} minutes of work`].filter(Boolean);
   const asked = [job.conditions.length && h('p', {}, `You want to be asked before: ${job.conditions.join('; ')}.${job.conditions_broken ? ' The code review says that this wasn’t kept.' : ''}`), own.length && h('p', {}, `You allowed it at most ${own.join(' and ')}.`)].filter(Boolean);
-  const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:'live', running:'deploying', queued:'next', failed:'failed', unknown:'unknown'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})`));
+  const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:result.verified ? 'live, and checked' : 'live', running:'deploying', verifying:'being checked', queued:'next', failed:'failed', unknown:'unknown', 'rolling-back':'going back', 'rolled-back':'went back'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})${result.rechecked ? ` Checked again ${ago(result.rechecked.at)} ago: ${result.rechecked.wrong.join('; ') || 'fine'}.` : ''}`));
   $('sheet').replaceChildren(
     h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`), job.spec && button(`Progress of ${job.spec}`, () => openTrace(job.spec))),
       h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
@@ -1184,6 +1214,7 @@ async function drawStats() {
     reviewers.length && statsTable('Do the reviewers find something?', [['Reviewer'], ['Model'], ['Asked for changes', 'num']], reviewers.map(row => [stageName(`reviewer-${row.reviewer}`), row.model, share(row.changes, row.reviews)])),
     people.length && statsTable('Why jobs came to a person', [['Reason'], ['Times', 'num']], people.map(row => [row.reason, String(row.times)])),
     statsTable('Agents', [['Agent'], ['Model'], ['Runs', 'num'], ['Failed', 'num'], ['Stopped', 'num'], ['Time', 'num'], ['Credits', 'num']], agents.map(row => [stageName(row.role), row.model, String(row.runs), String(row.failed), String(row.stopped), minutes(row.seconds), spentText(row)])),
+    found.deploys.length && statsTable('Deploys', [['Environment'], ['Finished', 'num'], ['Checked and fine', 'num'], ['Failed', 'num'], ['Went back', 'num']], found.deploys.map(row => [envLabel(row.environment), String(row.finished), String(row.verified), String(row.failed), String(row.rolled_back)])),
     merged.length && statsTable('Merged jobs', [['Job'], ['Risk'], ['Rounds', 'num'], ['Time', 'num'], ['Credits', 'num']], merged.map(job => [`#${job.issue} ${job.title}`, job.risk || '', String(job.rounds), minutes(job.seconds), spentText(job)])),
     agents.some(row => row.estimated) && h('p', {class:'meta'}, '“About” marks estimates: runs that were cut short, at most what they were allowed, and GitHub Copilot’s reviews.')].filter(Boolean));
 }
@@ -1204,7 +1235,7 @@ async function openTrace(spec) {
   const proof = job => job.criteria.map(item => `${item.id} ${item.exception ? 'accepted without proof' : item.has.length ? inWords(item.has) : 'not proven'}`).join('; ');
   body.replaceChildren(h('p', {}, `${Object.entries(found.counts).filter(([, count]) => count).map(([state, count]) => `${count} ${STATES[state].toLowerCase()}`).join(', ')}.`),
     statsTable('Requirements', [['Requirement'], ['State'], ['Jobs and proof']], found.requirements.map(row => [row.id + (row.in_document ? '' : ' (gone from the document)'), STATES[row.state],
-      row.jobs.length ? h('ul', {}, row.jobs.map(job => h('li', {}, link(job.url, `#${job.issue}`), job.pr ? [', ', link(job.pr_url, `PR #${job.pr}`)] : '', job.live.length ? `, live in ${inWords(job.live.map(envLabel))}` : '', job.criteria.length ? `: ${proof(job)}` : ''))) : ''])));
+      row.jobs.length ? h('ul', {}, row.jobs.map(job => h('li', {}, link(job.url, `#${job.issue}`), job.pr ? [', ', link(job.pr_url, `PR #${job.pr}`)] : '', job.live.length ? `, live in ${inWords(job.live.map(env => envLabel(env) + (job.checked.includes(env) ? ' (checked)' : '')))}` : '', job.criteria.length ? `: ${proof(job)}` : ''))) : ''])));
 }
 $('trace-close').addEventListener('click', () => $('trace').close());
 

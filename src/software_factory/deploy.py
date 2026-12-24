@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 
 from .core import FactoryError, matches
@@ -56,14 +58,36 @@ def plan(config: dict, files: list[str]) -> dict:
     return result
 
 
+def over_limits(target: str, limits: dict, found: dict | None, before: dict | None) -> list[str]:
+    """Which limits the numbers of a target break. Numbers that aren't there break them too."""
+    if found is None:
+        return [f"{target} gave no numbers"]
+    wrong = []
+    for name, limit in limits.items():
+        if name not in found:
+            wrong.append(f"{target} doesn't say {name}")
+            continue
+        value, old = found[name], (before or {}).get(name)
+        if "max" in limit and value > limit["max"]:
+            wrong.append(f"{name} of {target} is {value:g}, over {limit['max']:g}")
+        if "min" in limit and value < limit["min"]:
+            wrong.append(f"{name} of {target} is {value:g}, under {limit['min']:g}")
+        # Without a number from before there is nothing to compare with, as at the very first deploy.
+        if "max_increase" in limit and old is not None and value - old > limit["max_increase"]:
+            wrong.append(f"{name} of {target} went from {old:g} to {value:g}, up by more than "
+                         f"{limit['max_increase']:g}")
+    return wrong
+
+
 class Deployer:
     def __init__(self, processes: Processes, config: dict, git: Git, worktree_root: Path, root: Path, main: Path):
         self.processes, self.config, self.git = processes, config, git
         self.root, self.main = Path(root), Path(main)
         self.folder = Path(worktree_root) / "_deploy"
 
-    def deploy(self, *, job_id: str, env: str, commit: str, targets: list[str], log: Path) -> str:
-        """Ship ``targets`` to ``env`` from ``commit``. Returns a one-line result; raises on failure."""
+    @contextmanager
+    def _checkout(self, commit: str):
+        """A clean checkout of a commit, with the project's linked folders in it."""
         links = [self.folder / link for link in self.config["deploy"]["links"]]
         # A crash can leave links behind. They must be gone before the checkout is cleaned,
         # or cleaning could reach the folders they point at.
@@ -73,42 +97,108 @@ class Deployer:
         if left:
             raise FactoryError(f"Remove {', '.join(left)} by hand. It links to a folder in your main checkout.")
         self.git.checkout_release(self.folder, commit)
-        chosen = [target for target in self.config["deploy"]["targets"] if target["name"] in targets]
         try:
             for name in self.config["deploy"]["links"]:
                 self._copy(name) if is_azd(name) else self._link(name)
+            yield
+        finally:
+            self._unlink(links)
+            self._return_copies()
+
+    def deploy(self, *, job_id: str, env: str, commit: str, targets: list[str], log: Path,
+               percent: dict[str, int] | None = None) -> str:
+        """Ship ``targets`` to ``env`` from ``commit``. Returns a one-line result; raises on failure.
+
+        ``percent`` says how much traffic a target gets that is promoted in steps.
+        """
+        percent = percent or {}
+        chosen = [target for target in self.config["deploy"]["targets"] if target["name"] in targets]
+        with self._checkout(commit):
             # Every check comes before the first deploy, so a refusal can't stop it halfway.
             for target in chosen:
                 self._step("before", target, env, commit, job_id, log)
             for target in chosen:
-                self._step("run", target, env, commit, job_id, log)
+                self._step("run", target, env, commit, job_id, log, {"percent": percent.get(target["name"], 100)})
                 self._step("after", target, env, commit, job_id, log)
-        finally:
-            self._unlink(links)
-            self._return_copies()
-        return f"Deployed {', '.join(target['name'] for target in chosen)}."
+        return "Deployed " + ", ".join(
+            target["name"] + (f" for {percent[target['name']]}%" if target["name"] in percent else "")
+            for target in chosen) + "."
 
-    def _step(self, kind: str, target: dict, env: str, commit: str, job_id: str, log: Path) -> None:
-        if kind not in target:
-            return
-        command = target[kind]
+    def roll_back(self, *, job_id: str, env: str, commit: str, targets: list[str], log: Path) -> None:
+        """Run each target's own way back, from a clean checkout of the version to go back to."""
+        with self._checkout(commit):
+            for target in self.config["deploy"]["targets"]:
+                if target["name"] in targets:
+                    self._step("rollback", {**target, "rollback": target["rollback"]["run"]}, env, commit, job_id, log,
+                               {"previous": commit})
+
+    def _watcher(self, env: str) -> Deployer:
+        """The same, in a checkout of its own: a deploy elsewhere resets the shared one at any moment."""
+        found = Deployer(self.processes, self.config, self.git, self.folder.parent, self.root, self.main)
+        found.folder = self.folder.with_name(f"_watch-{env}")
+        return found
+
+    def check(self, *, job_id: str, env: str, commit: str, target: dict, before: dict | None, log: Path) -> list[str]:
+        """What is wrong with a target where it runs. A check that can't run says so, which is just as bad."""
+        rules, wrong, watcher = target["verify"], [], self._watcher(env)
+        try:
+            with watcher._checkout(commit):
+                if "run" in rules:
+                    result = watcher._run(rules["run"], target, env, commit, job_id, log)
+                    if result.code:
+                        wrong.append(f"the check of {target['name']} failed (exit {result.code})")
+                if "metrics" in rules:
+                    found = watcher._numbers(target, env, commit, job_id, log)
+                    wrong += over_limits(target["name"], rules["limits"], found, before)
+        except FactoryError as error:
+            wrong.append(f"the check of {target['name']} couldn't run: {str(error)[:200]}")
+        return wrong
+
+    def measure(self, *, job_id: str, env: str, commit: str, target: dict, log: Path) -> dict | None:
+        """The numbers before a deploy, to compare with. None when there are none, as before the very first one."""
+        watcher = self._watcher(env)
+        try:
+            with watcher._checkout(commit):
+                return watcher._numbers(target, env, commit, job_id, log)
+        except FactoryError:
+            return None
+
+    def _numbers(self, target: dict, env: str, commit: str, job_id: str, log: Path) -> dict[str, float] | None:
+        """What a target's metrics command prints: one JSON object of numbers. None for anything else."""
+        result = self._run(target["verify"]["metrics"], target, env, commit, job_id, log)
+        try:
+            found = json.loads(result.out[result.out.index("{"):])
+        except ValueError:
+            return None
+        numbers = isinstance(found, dict) and all(type(value) in (int, float) for value in found.values())
+        return found if numbers and not result.code else None
+
+    def _run(self, command: list[str], target: dict, env: str, commit: str, job_id: str, log: Path,
+             more: dict | None = None):
         values = {**environment(self.config, env)["vars"], "env": env, "target": target["name"], "commit": commit,
-                  "main": self.main}
+                  "main": self.main, **(more or {})}
         if "python" in placeholders(command):
             values["python"] = venv_python(target["python"], self.root, self.main)
         variables = self._variables()
-        title = {"before": "Checking", "run": "Deploying", "after": "Verifying"}[kind]
+        return self.processes.run(
+            program(fill(command, values), self.folder, variables), self.folder, job_id=job_id, env=variables, log=log,
+            timeout=60 * self.config["deploy"]["timeout_minutes"])
+
+    def _step(self, kind: str, target: dict, env: str, commit: str, job_id: str, log: Path,
+              more: dict | None = None) -> None:
+        if kind not in target:
+            return
+        title = {"before": "Checking", "run": "Deploying", "after": "Verifying", "rollback": "Rolling back"}[kind]
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a", encoding="utf-8") as handle:
             handle.write(f"\n===== {title} {target['name']} in {env} at {commit[:8]}\n")
-        result = self.processes.run(
-            program(fill(command, values), self.folder, variables), self.folder, job_id=job_id, env=variables, log=log,
-            timeout=60 * self.config["deploy"]["timeout_minutes"])
+        result = self._run(target[kind], target, env, commit, job_id, log, more)
         if result.code != 0:
             raise FactoryError({
                 "before": f"The check before deploying {target['name']} refused (exit {result.code}). Nothing shipped.",
                 "run": f"{target['name']} failed to deploy (exit {result.code}). Nothing after it ran.",
                 "after": f"{target['name']} was deployed, but verifying it failed (exit {result.code}). Check {env}.",
+                "rollback": f"{target['name']} failed to roll back (exit {result.code}).",
             }[kind])
 
     def _variables(self) -> dict[str, str]:

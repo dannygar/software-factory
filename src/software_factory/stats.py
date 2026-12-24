@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 
 from .core import FactoryError, Store, costs
+from .releases import counts
 
 NOT_RECORDED = "Not recorded (from before 0.2.3)"
 QUESTION = "An agent had a question"
@@ -36,6 +37,7 @@ def collect(store: Store, days: int | None = None) -> dict:
                    for key in ("credits", "estimated", "seconds", "rounds")},
         "first_round": {"passed": first.count("PASS"), "of": len(first)},
         "agents": _agents(jobs),
+        "deploys": counts(changes),
         "reviewers": _reviewers(store, jobs),
         "people": [{"reason": reason, "times": times} for reason, times in _people(changes).most_common()]}
 
@@ -153,6 +155,10 @@ def report(found: dict) -> str:
     if found["people"]:
         lines += ["", *_table(("Why it came to a person", "Times"), [
             (row["reason"], str(row["times"])) for row in found["people"]])]
+    if found["deploys"]:
+        lines += ["", *_table(("Deploys to", "Finished", "Checked and fine", "Failed", "Rolled back"), [
+            (row["environment"], *(str(row[key]) for key in ("finished", "verified", "failed", "rolled_back")))
+            for row in found["deploys"]])]
     if any(row["estimated"] for row in found["agents"]):
         lines += ["", "\"About\" marks estimates: runs that were cut short, at most what they were allowed, and GitHub "
                   "Copilot's reviews."]

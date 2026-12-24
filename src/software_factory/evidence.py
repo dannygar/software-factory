@@ -223,7 +223,8 @@ def trace(store: Store, path: str, document: str) -> dict:
                 "stage": job["stage"], "merged": bool(job["deploy"]["merge_commit"]),
                 "criteria": [{"id": item["id"], "has": has(item, record), "exception": bool(item["exception"])}
                              for item in items],
-                "live": [env for env, result in job["deploy"]["results"].items() if result["status"] == "ok"]})
+                "live": [env for env, result in job["deploy"]["results"].items() if result["status"] == "ok"],
+                "checked": [env for env, result in job["deploy"]["results"].items() if result.get("verified")]})
     if not document and not rows:
         raise FactoryError(f"{path} isn't on the base branch, and no job came from it.")
     found = [{"id": name, "in_document": name in wanted, "state": _state(jobs), "jobs": jobs}
@@ -255,6 +256,7 @@ def report(found: dict) -> str:
             where = f"PR #{job['pr']}" if job["pr"] else job["stage"]
             proof = "; ".join(f"{item['id']} {', '.join(item['has']) or 'not proven'}"
                               + (" (accepted without)" if item["exception"] else "") for item in job["criteria"])
-            live = f"; live in {', '.join(job['live'])}" if job["live"] else ""
+            where_live = [f"{env}{' (checked)' if env in job['checked'] else ''}" for env in job["live"]]
+            live = f"; live in {', '.join(where_live)}" if job["live"] else ""
             lines.append(f"          #{job['issue']}, {where}{f': {proof}' if proof else ''}{live}")
     return "\n".join(lines)

@@ -1,11 +1,11 @@
 ---
 name: factory
-description: Hands work to this project's software factory, which plans, builds, tests, reviews and merges it with Copilot agents, and answers questions about the code or a pull request. Use when the user types /factory with a feature, a bug, a GitHub issue number, a spec file such as tasks.md, a BRD or a PRD, or with plan, research, challenge, build, review, refine, explain, resume or estimate.
-argument-hint: "[plan|research|challenge|build|review|refine|explain|resume|estimate] <what to build or ask, an issue number, a file or a job>"
+description: Hands work to this project's software factory, which plans, builds, tests, reviews and merges it with Copilot agents, and answers questions about the code or a pull request. Use when the user types /factory with a feature, a bug, a GitHub issue number, a spec file such as tasks.md, a BRD or a PRD, or with plan, research, challenge, build, review, refine, explain, resume, verify or estimate.
+argument-hint: "[plan|research|challenge|build|review|refine|explain|resume|verify|estimate] <what to build or ask, an issue number, a file or a job>"
 disable-model-invocation: true
 ---
 
-<!-- factory skill 2 -->
+<!-- factory skill 3 -->
 
 # Factory
 
@@ -29,7 +29,8 @@ The first word can say it:
 | `review <pull request>` | `factory ask review <number>`. Add `--as security` for each other reviewer they name |
 | `refine <pull request>` | `factory ask refine <number>` |
 | `explain <job or question about one>` | Nothing. See [Explain](#explain) |
-| `verify`, `learn` | Nothing. Say that this factory can't do that yet |
+| `verify <job>` | `factory verify <job>`. It checks once more that a deployed job works where it runs |
+| `learn` | Nothing. Say that this factory can't do that yet |
 
 Only when what follows fits the word. "Review page is slow" is a request, not a review, and so is "build a wishlist". "Plan" and
 "estimate" with a description instead of an issue or a file: for `plan`, it's a new issue. For the others, ask whether they want an

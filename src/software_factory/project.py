@@ -74,7 +74,7 @@ DEFAULTS = {
     "setup": [],
     "checks": [],
     "deploy": {"default": "ask", "environments": [], "targets": [], "ignore_paths": ["*.md"], "manual_paths": {},
-               "links": [], "unset_env": [], "timeout_minutes": 60},
+               "links": [], "unset_env": [], "timeout_minutes": 60, "irreversible_paths": []},
 }
 # Sections whose keys are fixed, so an unknown one is a typo worth stopping for.
 FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox",
@@ -176,6 +176,48 @@ def _steps(entries, section: str, names: set[str], required: set[str], optional:
     return steps
 
 
+def _release(target: dict, where: str, rules: dict) -> list[tuple[str, list[str], set[str]]]:
+    """Check how a target is watched, promoted and rolled back. Returns its commands: name, command, extra values."""
+    commands = []
+    if "verify" in target:
+        name = f"{where}.verify"
+        _keys(target["verify"], name, set(), {"run", "metrics", "minutes", "every_seconds", "failures", "limits"})
+        verify = target["verify"] = {"minutes": 15, "every_seconds": 60, "failures": 2, "limits": {},
+                                     **target["verify"]}
+        need("run" in verify or "metrics" in verify, f"{name} needs run or metrics.")
+        for key, most in (("minutes", 24 * 60), ("every_seconds", 3600), ("failures", 100)):
+            need(type(verify[key]) is int and 1 <= verify[key] <= most,
+                 f"{name}.{key} must be a whole number, 1 to {most}.")
+        need(isinstance(verify["limits"], dict), f"{name}.limits must be an object.")
+        need(("metrics" in verify) == bool(verify["limits"]), f"{name}: metrics and limits need each other.")
+        for metric, limit in verify["limits"].items():
+            _keys(limit, f"{name}.limits.{metric}", set(), {"max", "min", "max_increase"})
+            need(limit and all(type(value) in (int, float) for value in limit.values()),
+                 f"{name}.limits.{metric} needs max, min or max_increase, each a number.")
+        for key in ("run", "metrics"):
+            if key in verify:
+                verify[key] = argv(verify[key], f"{name}.{key}")
+                commands.append((f"{name}.{key}", verify[key], set()))
+    if "steps" in target:
+        steps = target["steps"]
+        need("verify" in target, f"{where}.steps needs verify, or nothing would look between them.")
+        need(isinstance(steps, list) and len(steps) > 1 and all(type(step) is int for step in steps)
+             and steps == sorted(set(steps)) and steps[0] > 0 and steps[-1] == 100,
+             f"{where}.steps must be percentages that grow and end with 100, as in [10, 50, 100].")
+    if "rollback" in target:
+        name = f"{where}.rollback"
+        _keys(target["rollback"], name, {"run"}, {"auto"})
+        back = target["rollback"] = {"auto": False, **target["rollback"]}
+        need("verify" in target, f"{name} needs verify, which says what went wrong and whether going back helped.")
+        need(type(back["auto"]) is bool, f"{name}.auto must be true or false.")
+        need(not back["auto"] or rules["irreversible_paths"], f"{name}.auto needs deploy.irreversible_paths: the files "
+             "whose changes can't be undone, such as migrations/*.")
+        back["run"] = argv(back["run"], f"{name}.run")
+        need("previous" in placeholders(back["run"]), f"{name}.run needs {{previous}}, the version to go back to.")
+        commands.append((f"{name}.run", back["run"], {"previous"}))
+    return commands
+
+
 def _deploy(rules: dict) -> dict:
     environments, targets = [], []
     for index, entry in enumerate(rules["environments"]):
@@ -196,23 +238,32 @@ def _deploy(rules: dict) -> dict:
     need(len(set(names)) == len(names), "deploy.environments has the same name twice.")
     for index, entry in enumerate(rules["targets"]):
         where = f"deploy.targets[{index}]"
-        _keys(entry, where, {"name", "paths", "run"}, {"environments", "before", "after", "python"})
+        _keys(entry, where, {"name", "paths", "run"}, {"environments", "before", "after", "python", "verify", "steps",
+                                                       "rollback"})
         target = {"environments": names, "python": ".venv", **entry}
         _patterns(target["paths"], f"{where}.paths")
         _strings(target["environments"], f"{where}.environments")
         unknown = set(target["environments"]) - set(names)
         need(not unknown, f"{where} names an environment that isn't defined: {', '.join(sorted(unknown))}.")
+        commands = _release(target, where, rules)
         for key in ("before", "run", "after"):
             if key in target:
                 target[key] = argv(target[key], f"{where}.{key}")
-                for env in environments:
-                    if env["name"] in target["environments"]:
-                        _known(target[key], DEPLOY_NAMES | set(env["vars"]), f"{where}.{key} for {env['name']}")
+                more = {"percent"} if key == "run" and "steps" in target else set()
+                commands.append((f"{where}.{key}", target[key], more))
+        need("steps" not in target or "percent" in placeholders(target["run"]),
+             f"{where}.steps needs {{percent}} in run, so your command knows how much traffic to send.")
+        for name, command, more in commands:
+            for env in environments:
+                if env["name"] in target["environments"]:
+                    _known(command, DEPLOY_NAMES | more | set(env["vars"]), f"{name} for {env['name']}")
         targets.append(target)
     need(len({target["name"] for target in targets}) == len(targets), "deploy.targets has the same name twice.")
     for key in ("ignore_paths", "links", "unset_env"):
         _strings(rules[key], f"deploy.{key}")
     need(isinstance(rules["manual_paths"], dict), "deploy.manual_paths must map a path pattern to an instruction.")
+    _strings(rules["irreversible_paths"], "deploy.irreversible_paths")
+    _patterns(rules["irreversible_paths"], "deploy.irreversible_paths")
     _patterns(rules["ignore_paths"], "deploy.ignore_paths")
     _patterns(list(rules["manual_paths"]), "deploy.manual_paths")
     need(all(not Path(link).is_absolute() and ".." not in Path(link).parts for link in rules["links"]),

@@ -524,6 +524,10 @@ class Git:
         names = self("diff", "--name-only", "--no-renames", "-z", f"{commit}^1", commit)
         return [name for name in names.split("\0") if name]
 
+    def between(self, old: str, new: str) -> list[str]:
+        """The files that differ between two commits."""
+        return [name for name in self("diff", "--name-only", "--no-renames", "-z", old, new).split("\0") if name]
+
     def merges_between(self, old: str, new: str) -> list[str]:
         return self("log", "--first-parent", "--format=%h %s", f"{old}..{new}").splitlines()
 
