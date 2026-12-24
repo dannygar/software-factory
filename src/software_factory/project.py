@@ -41,6 +41,7 @@ DEFAULTS = {
         "approver": "claude-opus-5.6",
     },
     "hve": {"rpi": False, "folder": ""},
+    "decisions": {"folder": "docs/adr", "write": False},
     "second_opinion": {"risks": []},
     "copilot_review": {"on": False, "effort": "lite", "max_reviews": 3, "timeout_minutes": 20},
     "preview": {"run": "", "cwd": ".", "url": "http://127.0.0.1:{port}", "pages": ["/"], "wait_seconds": 60,
@@ -66,7 +67,7 @@ DEFAULTS = {
 }
 # Sections whose keys are fixed, so an unknown one is a typo worth stopping for.
 FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox",
-         "second_opinion", "preview", "copilot_review")
+         "second_opinion", "preview", "copilot_review", "decisions")
 EVENTS = (*DEFAULTS["notify"]["on"], "finished")
 
 # What GitHub says a review costs on average, in credits. The real cost can't be read.
@@ -250,6 +251,10 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
     need(type(config["hve"]["rpi"]) is bool, "hve.rpi must be true or false.")
     need(isinstance(config["hve"]["folder"], str), "hve.folder must be text.")
     need(config["merge"]["method"] in ("merge", "squash", "rebase"), "merge.method must be merge, squash or rebase.")
+    decisions = config["decisions"]
+    need(type(decisions["write"]) is bool, "decisions.write must be true or false.")
+    _patterns([f"{decisions['folder']}/*"], "decisions.folder")
+    need(".." not in Path(decisions["folder"]).parts, "decisions.folder must be inside the repository.")
     review = config["copilot_review"]
     need(type(review["on"]) is bool, "copilot_review.on must be true or false.")
     need(review["effort"] in REVIEW_CREDITS, f"copilot_review.effort must be {', '.join(REVIEW_CREDITS)}.")

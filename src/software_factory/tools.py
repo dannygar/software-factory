@@ -241,6 +241,7 @@ class Git:
         self.processes, self.repo, self.base = processes, Path(repo), base
         self._common: Path | None = None
         self._own_settings = False
+        self._folders: dict[str, dict[str, str]] = {}
 
     def __call__(self, *args, cwd=None, check=True, timeout=600) -> str:
         result = self._run(args, cwd, timeout)
@@ -299,6 +300,18 @@ class Git:
     def base_file(self, name: str) -> str:
         """A file as it is on the base branch, or nothing."""
         return self("show", f"{self.upstream}:{name}", check=False)
+
+    def base_folder(self, folder: str) -> dict[str, str]:
+        """The Markdown files in a folder as they are on the base branch, by their name in it."""
+        tree = self("rev-parse", "--verify", "--quiet", f"{self.upstream}:{folder}", check=False)
+        if not tree:
+            return {}
+        if tree not in self._folders:
+            names = [name for name in self("ls-tree", "-r", "--name-only", "-z", tree).split("\0")
+                     if name.lower().endswith(".md")]
+            # The tree's id changes with anything in it, so this is read again only then.
+            self._folders = {tree: {name: self("show", f"{tree}:{name}") for name in names}}
+        return dict(self._folders[tree])
 
     def documents(self) -> list[str]:
         """The Markdown files on the base branch."""
@@ -453,6 +466,7 @@ class GitHub:
     def __init__(self, processes: Processes, config: dict, root: Path):
         self.processes, self.config, self.repo, self.root = processes, config, config["repo"], Path(root)
         self._writers: dict[str, bool] = {}
+        self.knows_order = True  # until this GitHub CLI turns out to be too old to say what blocks an issue
 
     def _gh(self, *args, check=True, body: str | None = None) -> Result:
         with tempfile.TemporaryDirectory() as temp:
@@ -478,13 +492,35 @@ class GitHub:
             self._gh("label", "create", self.config["labels"][key], "-R", self.repo, "--color", color,
                      "--description", text, "--force")
 
+    def _issues(self, *args, fields: str):
+        """Read issues, with the open ones that block each where this GitHub CLI can tell."""
+        found = None
+        if self.knows_order:
+            said = self._gh(*args, "-R", self.repo, "--json", f"{fields},blockedBy", check=False)
+            if said.code == 0:
+                found = json.loads(said.out)
+            elif "Unknown JSON field" in said.err:
+                self.knows_order = False
+            else:
+                raise FactoryError(f"gh {' '.join(args[:2])} failed: {(said.err or said.out).strip()[-600:]}")
+        if found is None:
+            found = self._json(*args, "-R", self.repo, "--json", fields)
+        for issue in found if isinstance(found, list) else [found]:
+            nodes = (issue.pop("blockedBy", None) or {}).get("nodes", [])
+            issue["blocked_by"] = [{"number": node["number"], "title": node["title"], "url": node["url"]}
+                                   for node in nodes if node["state"] == "OPEN"]
+        return found
+
     def queue(self) -> list[dict]:
-        return self._json("issue", "list", "-R", self.repo, "--label", self.config["labels"]["queue"], "--state",
-                          "open", "--limit", "100", "--json", "number,title,url,createdAt")
+        return self._issues("issue", "list", "--label", self.config["labels"]["queue"], "--state", "open", "--limit",
+                            "100", fields="number,title,url,createdAt")
+
+    def show_order(self, number: int, before: int) -> None:
+        """Let GitHub show which issue comes first. The factory's own order doesn't depend on it."""
+        self._gh("issue", "edit", str(number), "-R", self.repo, "--add-blocked-by", str(before), check=False)
 
     def issue(self, number: int) -> dict:
-        issue = self._json("issue", "view", str(number), "-R", self.repo, "--json",
-                           "number,title,url,body,state,labels,author,comments")
+        issue = self._issues("issue", "view", str(number), fields="number,title,url,body,state,labels,author,comments")
         issue["labels"] = [label["name"] for label in issue["labels"]]
         issue["author"] = (issue["author"] or {}).get("login", "ghost")
         issue["comments"] = [

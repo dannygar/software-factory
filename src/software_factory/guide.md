@@ -195,6 +195,27 @@ account doesn't have that model, jobs go on without a second opinion and say so.
 - With `on: false`, comments by people still count. Only those who may write to the repository are heard, and an approval
   with a kind word isn't a request. `max_reviews` limits these rounds too.
 
+## Decisions
+
+```json
+"decisions": { "folder": "docs/adr", "write": true }
+```
+
+- Agents read the Markdown files in `folder` as the base branch has them, so a branch can't change the rules it's judged
+  by. Name each file after its claim, such as `2026-01-02-postgres-is-the-only-database.md`: agents choose what to open by
+  the names.
+- With `write: true`, the spec names each new lasting decision, the builder writes the file in the same change, and the
+  code reviewer checks it. `factory init` turns this on; other projects only read until they set it.
+- A person always merges changes to that folder, because they steer every later agent.
+
+## Issues that wait for others
+
+The factory respects GitHub's **blocked by** links between issues. The queue skips a blocked issue until every blocker is
+closed, for whatever reason. One that you add yourself waits too, with **Build it anyway**. This needs a GitHub CLI that
+knows these links, such as 2.108; with an older one, everything else works, and `factory doctor` says so.
+
+Between the parts of one spec, the factory's own order decides. The links there only show it.
+
 ## The sandbox
 
 ```json
@@ -291,5 +312,5 @@ urllib.request.urlopen(request, timeout=30)
 
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
-An older version refuses settings it doesn't know. Before you go back to one, remove those that came later: `second_opinion`,
-`preview` and `copilot_review` came with 0.2.6, `sandbox` with 0.2.5, `limits` and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.
+An older version refuses settings it doesn't know. Before you go back to one, remove those that came later: `decisions` came
+with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits` and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

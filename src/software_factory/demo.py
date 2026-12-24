@@ -131,6 +131,9 @@ class DemoWorld:
         self.ci_results: list[list[dict]] = []
         self.fail_deploys: list[str] = []
         self.leftovers = ""
+        self.blocked: dict[int, list[int]] = {}
+        self.knows_order = True
+        self.decisions: dict[str, str] = {}
         # What stands on each PR, what Copilot says in its next reviews, and why it can't.
         self.talk: dict[int, list[dict]] = {}
         self.copilot_says: list[list[dict]] = []
@@ -156,13 +159,23 @@ class DemoWorld:
 
     def queue(self):
         label = self.config["labels"]["queue"]
-        return [{"number": i["number"], "title": i["title"], "url": i["url"], "createdAt": ""}
+        return [{"number": i["number"], "title": i["title"], "url": i["url"], "createdAt": "",
+                 "blocked_by": self._blockers(i["number"])}
                 for i in self.issues.values() if i["state"] == "OPEN" and label in i["labels"]]
+
+    def _blockers(self, number):
+        return [{key: self.issues[before][key] for key in ("number", "title", "url")}
+                for before in self.blocked.get(number, []) if self.issues[before]["state"] == "OPEN"]
+
+    def show_order(self, number, before):
+        self.calls.append(("order", number, before))
+        self.blocked.setdefault(number, []).append(before)
 
     def issue(self, number):
         if number not in self.issues:
             raise FactoryError(f"No issue #{number}.")
-        return {**self.issues[number], "comments": list(self.issues[number]["comments"]),
+        return {**self.issues[number], "blocked_by": self._blockers(number),
+                "comments": list(self.issues[number]["comments"]),
                 "labels": list(self.issues[number]["labels"])}
 
     def create_issue(self, title, body, queued=True):
@@ -308,6 +321,9 @@ class DemoWorld:
 
     def base_file(self, name):
         return DOCUMENTS.get(name, "")
+
+    def base_folder(self, folder):
+        return dict(self.decisions)
 
     def documents(self):
         return list(DOCUMENTS)

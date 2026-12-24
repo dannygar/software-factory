@@ -23,6 +23,8 @@ ACTIONS = {
     "pause": ("pause_queue", {}),
     "refresh": ("poke", {}),
     "run-issue": ("run_issue", {"number": int, "deploy": str}),
+    "run-anyway": ("run_anyway", {"number": int, "deploy": str}),
+    "build-anyway": ("build_anyway", {"job_id": str}),
     "new-feature": ("new_feature", {"title": str, "body": str, "deploy": str}),
     "add-spec": ("add_spec", {"path": str, "deploy": str}),
     "accept-breakdown": ("accept_breakdown", {"job_id": str}),
