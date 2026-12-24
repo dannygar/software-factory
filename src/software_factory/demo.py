@@ -311,7 +311,7 @@ class DemoWorld:
         return self._agent(**call) if "role" in call else self._checks(**call)
 
     def _agent(self, *, job_id, role, model, prompt_file, extra_dir, cwd, log, writes=False, session=None,
-               judge=False):
+               judge=False, credits=None):
         self.calls.append(("agent", job_id, role, model))
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(f"[demo] {role} on {model}\nReading the code...\n", encoding="utf-8")

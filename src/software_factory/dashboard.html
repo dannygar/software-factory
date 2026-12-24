@@ -202,6 +202,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 <header class="top">
   <h1>__NAME__ factory</h1>
   <p class="state" id="state">Connecting…</p>
+  <button class="button" id="notify" type="button" aria-pressed="false">Notify me</button>
   <button class="button" id="open-models" type="button">Models</button>
   <button class="button" id="open-compose" type="button">Add work</button>
   <button class="button primary" id="toggle" type="button" disabled>Start the queue</button>
@@ -318,8 +319,10 @@ const ago = stamp => {
 const minutes = seconds => seconds < 60 ? `${seconds} s` : `${Math.round(seconds / 60)} min`;
 const credits = job => job.agents.reduce((sum, run) => sum + run.credits, 0);
 const finished = job => ['done','rejected'].includes(job.stage);
+const creditsText = job => `${credits(job).toFixed(0)}${job.agents.some(run => run.cost_unknown) ? ' or more' : ''} credits`;
 const needsYou = job => !finished(job) && (job.error || ['needs-info','needs-human','planned','deploy','deploy-failed'].includes(job.stage));
-const idle = job => job.stage in AT && !['needs-info','planned'].includes(job.stage) && !job.live && !job.error;
+const idle = job => job.stage in AT && !['needs-info','planned'].includes(job.stage) && !job.live && !job.error && !job.held;
+const HELD = {day:'waiting for tomorrow’s credits', reserved:'waiting for credits that running agents may still use'};
 
 function lastStation(job) {
   // Intake and Spec can both ask, so a question belongs to the stop before it.
@@ -351,7 +354,7 @@ function track(job) {
     } else if (index === at) {
       if (job.stage === 'rejected' || job.error) [kind, mark, note] = ['bad', '!', job.error ? 'Stopped' : 'Dropped'];
       else if (job.live) [kind, note] = ['now', Object.keys(job.activity).map(role => role.replace('reviewer-', '') + (job.quiet[role] ? ' (quiet)' : '')).join(', ')];
-      else [kind, note] = ['hold', job.stage === 'needs-human' || job.stage === 'needs-info' ? 'Waiting' : job.waits ? `After #${job.waits.issue}` : job.wanted ? 'Next' : 'Paused'];
+      else [kind, note] = ['hold', job.stage === 'needs-human' || job.stage === 'needs-info' ? 'Waiting' : job.held ? 'No credits' : job.waits ? `After #${job.waits.issue}` : job.wanted ? 'Next' : 'Paused'];
     }
     if (index === 2 && job.round > 1 && !note) note = `Round ${job.round}`;
     return h('div', {class:'stop ' + kind}, h('i', {}, mark), note && h('em', {}, note));
@@ -367,6 +370,7 @@ function stageText(job) {
   if (job.stage === 'rejected') return 'Dropped';
   if (job.stage === 'deploying') return 'Deploying';
   if (needsYou(job)) return 'Waiting for you';
+  if (job.held) return `${job.kind === 'breakdown' ? 'Breaking it down' : stations()[lastStation(job)]}, ${HELD[job.held]}`;
   if (job.waits) return `Starts when #${job.waits.issue} has merged`;
   if (job.kind === 'breakdown') return `Breaking it down${idle(job) ? job.wanted ? ', waiting for a free slot' : ', paused' : ''}`;
   return `${stations()[lastStation(job)]}${idle(job) ? job.wanted ? ', waiting for a free slot' : ', paused' : ''}`;
@@ -567,10 +571,9 @@ function flow(job) {
 }
 function row(job) {
   const ask = needsYou(job) && headline(job);
-  const spent = credits(job);
   return h('button', {type:'button', class:'job', id:'job-' + job.id, onclick:() => show(job.id)},
     h('span', {}, h('span', {class:'name'}, job.title), h('br'),
-      h('span', {class:'meta'}, `#${job.issue}, ${stageText(job).replace(/\.$/, '')}, ${ago(job.history.at(-1).at)}` + (spent ? `, ${spent.toFixed(0)} credits` : ''))),
+      h('span', {class:'meta'}, `#${job.issue}, ${stageText(job).replace(/\.$/, '')}, ${ago(job.history.at(-1).at)}` + (job.agents.length ? `, ${creditsText(job)}` : ''))),
     track(job),
     ask && h('span', {class:'ask'}, h('b', {class: ask[2] ? 'bad' : ''}, ask[0]), ask[1] || ''));
 }
@@ -578,21 +581,30 @@ function group(title, jobs, kind = '') {
   return jobs.length ? h('section', {class:kind}, h('h2', {}, title + ' ', h('span', {}, String(jobs.length))), jobs.map(row)) : null;
 }
 
+const LEAST_CREDITS = 30;
+const number = value => Math.round(value).toLocaleString('en');
+function todayText() {
+  const {spent, reserved, estimated, limit} = data.today;
+  if (!limit && !spent && !reserved) return '';
+  return ` Today: ${estimated ? 'up to ' : ''}${number(spent)}${limit ? ` of ${number(limit)}` : ''} credits${limit && reserved ? `, and running agents may use ${number(reserved)}` : ''}.`;
+}
 function drawBoard() {
   // Minutes are part of the key so elapsed times stay fresh without redrawing on every poll.
-  const key = JSON.stringify([data.jobs, data.queue, data.running, data.notice, Math.floor(Date.now() / 60000)]);
+  const key = JSON.stringify([data.jobs, data.queue, data.running, data.notice, data.today, Math.floor(Date.now() / 60000)]);
   if (key === boardKey) return;
   boardKey = key;
   const focused = document.activeElement?.id, wasOpen = document.querySelector('.finished')?.open;
   const {jobs} = data, waiting = jobs.filter(needsYou), done = jobs.filter(finished).reverse();
   const moving = jobs.filter(job => !needsYou(job) && !finished(job));
   const active = jobs.filter(job => job.live).length;
-  $('state').textContent = `${data.repo}. ` + (data.running ? `Taking issues, up to ${data.concurrency} at once.` : active ? 'Queue paused. Jobs already moving will finish.' : 'Queue paused.');
+  $('state').textContent = `${data.repo}. ` + (data.running ? `Taking issues, up to ${data.concurrency} at once.` : active ? 'Queue paused. Jobs already moving will finish.' : 'Queue paused.') + todayText();
   $('toggle').textContent = data.running ? 'Pause the queue' : 'Start the queue';
   $('toggle').disabled = false;
   document.title = (waiting.length ? `(${waiting.length}) ` : '') + `${project} factory`;
   $('notices').replaceChildren(...[
     data.demo && h('p', {class:'notice demo'}, 'Demo. Nothing here touches GitHub, your code or any cloud.'),
+    data.today.limit && data.today.limit - data.today.spent < LEAST_CREDITS && h('div', {class:'notice'}, h('p', {}, `Today’s limit of ${number(data.today.limit)} credits is reached. No agent starts until tomorrow. Merges and deploys go on.`),
+      h('div', {class:'row'}, button(`Allow ${number(data.today.usual)} more today`, () => act('allow-today', {credits:data.today.usual}, 'Allowed. Held jobs go on.')))),
     data.notice && h('p', {class:'notice', role:'alert'}, data.notice)].filter(Boolean));
   const queue = data.queue.length ? h('section', {}, h('h2', {}, 'In the queue ', h('span', {}, String(data.queue.length))),
     h('ul', {class:'queue'}, data.queue.map(issue => h('li', {}, link(issue.url, `#${issue.number} ${issue.title}`),
@@ -682,6 +694,11 @@ function actions(job) {
     const reason = prompt('Why? This is posted on the issue.');
     if (reason?.trim()) await act('reject', {...id, reason}, 'Dropped.');
   }, 'danger');
+  if (job.error && job.at_limit) {
+    const more = h('input', {id:'more', type:'number', min:'30', step:'1', inputmode:'numeric', value:String(data.job_credits || 1000)});
+    return h('div', {class:'panel'}, h('h3', {}, 'It reached its credit limit'), h('p', {class:'why'}, job.error), h('p', {class:'meta'}, `It counts as ${number(job.counted)} credits so far.${job.agents.some(run => run.cost_unknown) ? ' That includes an estimate: a run that was cut short counts as all it was allowed.' : ''}`),
+      h('label', {}, 'Credits to add', more), h('div', {class:'row'}, button('Allow more credits', () => act('allow-credits', {...id, credits:Math.floor(Number(more.value)) || 0}, 'Allowed. It goes on.'), 'primary'), drop));
+  }
   if (job.error) return h('div', {class:'panel'}, h('h3', {}, 'This job stopped'), h('p', {class:'why'}, job.error), h('div', {class:'row'}, button('Try again', () => act('retry', id, 'Trying again.'), 'primary'), drop),
     h('label', {}, 'Or say what it should do', text), h('p', {class:'meta', id:'reply-hint'}, tellHint(job)),
     h('div', {class:'row'}, button('Tell it and try again', () => send('tell', {...id, text:text.value, now:false}, 'Trying again with your instructions.'))));
@@ -700,9 +717,9 @@ function actions(job) {
     h('div', {class:'row'}, button('Send back to the builder', () => send('feedback', {...id, text:text.value}, 'Sent back.')), drop));
   if (job.stage === 'deploying') return h('div', {class:'panel'}, h('h3', {}, 'Deploying'), h('p', {}, 'This can’t be stopped halfway. Follow it in the deploy log below.'));
   const select = h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice));
-  return h('div', {class:'panel'}, quietText(job), job.waits && h('p', {}, `It builds on #${job.waits.issue}, ${job.waits.title}, and starts when that has merged.`),
+  return h('div', {class:'panel'}, quietText(job), job.held && h('p', {}, `It’s ${HELD[job.held]}, and goes on by itself.${job.held === 'day' ? ' You can allow more for today at the top of the board.' : ''}`), job.waits && h('p', {}, `It builds on #${job.waits.issue}, ${job.waits.title}, and starts when that has merged.`),
     data.environments.length ? h('label', {}, 'After the merge', select) : null,
-    h('div', {class:'row'}, job.waits ? drop : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
+    h('div', {class:'row'}, job.waits ? drop : job.held ? [button('Stop this job', () => act('stop', id, 'Stopped.'), 'danger'), drop] : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
 }
 
 const JUDGES = /^(critic|approver|reviewer-.*)$/;
@@ -840,7 +857,7 @@ function reportView(job, name) {
 function runTable(runs, caption = 'Agent runs') {
   const ended = {failed:' (failed)', stopped:' (stopped)'};
   return h('table', {}, h('caption', {hidden:true}, caption), h('thead', {}, h('tr', {}, h('th', {scope:'col'}, 'Agent'), h('th', {scope:'col'}, 'Model'), h('th', {class:'num', scope:'col'}, 'Time'), h('th', {class:'num', scope:'col'}, 'Credits'))),
-    h('tbody', {}, runs.map(run => h('tr', {}, h('td', {}, stageName(run.role) + (ended[run.outcome] || '')), h('td', {}, run.model), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.cost_unknown ? 'unknown' : run.credits.toFixed(1))))));
+    h('tbody', {}, runs.map(run => h('tr', {}, h('td', {}, stageName(run.role) + (ended[run.outcome] || '')), h('td', {}, run.model), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.cost_unknown ? run.cap ? `up to ${number(run.cap)}` : 'unknown' : run.credits.toFixed(1))))));
 }
 function phaseGroup(job, phase, group, current) {
   const names = [...group.reports, ...group.files], key = `${job.id} ${phase.key} ${group.round}`;
@@ -893,7 +910,7 @@ function drawSheet() {
   const job = data.jobs.find(found => found.id === openJob);
   if (!job) return;
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.at_limit, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
@@ -1010,14 +1027,40 @@ $('models-form').addEventListener('submit', async event => {
   if (ok) $('models').close();
 });
 
+// Desktop notifications, while this page is open. What was shown is remembered, so a reload doesn't repeat it.
+const NEWS = {question:'It has a question', decision:'It needs your decision', stopped:'It stopped', quiet:'An agent went quiet', limit:'It reached a credit limit', deploy:'Ready to deploy', 'deploy-failed':'The deploy failed', finished:'Finished'};
+const notifying = () => 'Notification' in window && Notification.permission === 'granted' && localStorage.getItem('notify') === 'on';
+function drawNotify() {
+  $('notify').hidden = !('Notification' in window);
+  $('notify').setAttribute('aria-pressed', String(notifying()));
+  $('notify').textContent = notifying() ? 'Notifications on' : 'Notify me';
+}
+function notify() {
+  const news = data.jobs.flatMap(job => job.events.filter(({event}) => data.notify_on.includes(event)).map(found => ({...found, job})));
+  const told = new Set(JSON.parse(localStorage.getItem('told') || '[]'));
+  if (notifying()) for (const {key, event, reason, job} of news) if (!told.has(key)) {
+    const note = new Notification(`#${job.issue} ${job.title}`, {body:`${NEWS[event]}. ${reason || ''}`.slice(0, 300), tag:key});
+    note.onclick = () => { window.focus(); show(job.id); note.close(); };
+  }
+  localStorage.setItem('told', JSON.stringify(news.map(({key}) => key)));
+}
+$('notify').addEventListener('click', async () => {
+  if (notifying()) localStorage.setItem('notify', 'off');
+  else if (await Notification.requestPermission() === 'granted') { localStorage.setItem('notify', 'on'); say('You’ll hear about it while this page is open.'); }
+  else say('Your browser blocks notifications for this page. Allow them in its settings.');
+  drawNotify();
+});
+drawNotify();
+
 async function refresh() {
   try { data = await get('/api/state'); }
   catch { $('state').textContent = 'The factory isn’t running. Start it with: factory serve'; boardKey = ''; $('toggle').disabled = true; return; }
   drawBoard();
+  notify();
   if (openJob) drawSheet();
 }
 (async function poll() {
-  if (!data || !document.hidden) await refresh();
+  if (!data || !document.hidden || notifying()) await refresh();
   setTimeout(poll, 2000);
 })();
 </script>

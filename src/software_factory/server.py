@@ -30,6 +30,8 @@ ACTIONS = {
     "feedback": ("feedback", {"job_id": str, "text": str}),
     "follow-up": ("follow_up", {"job_id": str, "text": str}),
     "tell": ("tell", {"job_id": str, "text": str, "now": bool}),
+    "allow-credits": ("allow_credits", {"job_id": str, "credits": int}),
+    "allow-today": ("allow_today", {"credits": int}),
     "answer": ("answer", {"job_id": str, "text": str}),
     "retry": ("retry", {"job_id": str}),
     "stop": ("stop", {"job_id": str}),

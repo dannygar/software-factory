@@ -142,10 +142,46 @@ A merge on GitHub counts at any stage. It deploys by itself only when the merged
   `factory/agents/intake.md` when to flag its surface.
 - `agent_timeout_minutes` and `agent_max_credits` cap each run, by role or `default`.
 - `stall_minutes` (10) is how long a running agent may write nothing before the dashboard calls it quiet. Nothing is
-  stopped because of it. Remove this setting before you go back to a version older than 0.2.3, which doesn't know it.
+  stopped because of it.
 - `blocked_commands` and `hidden_env` add to what agents may not run and which environment variables they and the checks
   can't see. The defaults cover pushing, `gh`, cloud tools, and names such as `AWS_*` and `*_TOKEN`. To lift one, name it
   in `allowed_commands` or `visible_env`; for example, `"visible_env": ["NPM_TOKEN"]` for a private registry.
+
+## Limits
+
+```json
+"limits": { "job_credits": 2000, "day_credits": 6000 }
+```
+
+- `0` means no limit, and that's what a project has until it sets one. `factory init` writes the numbers above. The lowest
+  limit is 30, because Copilot starts no agent with less.
+- A day is a calendar day on your computer, and covers this project only.
+- `agent_max_credits` still caps each run. The lowest of the three wins.
+- What a running agent may still use is set aside, so agents that run side by side can't pass the limit together. When
+  too little is left for every reviewer, they take turns.
+
+## Notifications
+
+```json
+"notify": { "command": ["python", "tools/tell-me.py"], "on": ["question", "decision", "stopped", "limit"] }
+```
+
+- `command` runs on your computer, in the repository, with your own environment variables. Its last argument is the path of
+  a JSON file with `event`, `job`, `issue`, `title`, `reason` and `link`. The file is gone when the command ends.
+- `title` and `reason` can hold text that other people wrote. Send it as text, and never run it.
+- `on` lists the events, for the command and for **Notify me**: `question`, `decision`, `stopped`, `quiet`, `limit`,
+  `deploy`, `deploy-failed` and `finished`. All but `finished` are on by default.
+- Each event is sent once. A command that fails or takes over a minute holds up nothing, and the dashboard says so.
+
+A command that posts to a webhook, whose address is in an environment variable:
+
+```python
+import json, os, sys, urllib.request
+event = json.load(open(sys.argv[1], encoding="utf-8"))
+text = f"#{event['issue']} {event['title']}: {event['event']}. {event['link']}"
+request = urllib.request.Request(os.environ["MY_WEBHOOK"], json.dumps({"text": text}).encode(), {"Content-Type": "application/json"})
+urllib.request.urlopen(request, timeout=30)
+```
 
 ## HVE Core RPI
 
@@ -180,3 +216,6 @@ A merge on GitHub counts at any stage. It deploys by itself only when the merged
 `name` and `repo` (read from the origin remote).
 
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
+
+An older version refuses settings it doesn't know. Before you go back to one, remove those that came later: `limits` and
+`notify` came with 0.2.4, and `stall_minutes` with 0.2.3.
