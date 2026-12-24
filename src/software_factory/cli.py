@@ -14,8 +14,9 @@ import time
 import webbrowser
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
-from . import __version__, client, evidence, hve, lessons, sandbox, specs, stats
+from . import __version__, client, evidence, hve, lessons, sandbox, specs, stats, workers
 from .core import FINISHED, PROFILES, SECOND_OPINION, FactoryError, InstanceLock, Models, Store, matches
 from .demo import DEMO, TOUR, DemoWorld, demo_skills, tour
 from .deploy import Deployer
@@ -26,6 +27,7 @@ from .reports import ASKED
 from .server import Server
 from .setup import NEW_LIMITS
 from .setup import init as init_project
+from .workers import Worker
 from .tools import (Agents, Checks, Git, GitHub, Notifier, Processes, copilot_command, die_with_us, list_models,
                     program, show, venv_python)
 
@@ -72,17 +74,20 @@ def build(found: Project) -> Engine:
         deployer=Deployer(processes, config, git, found.worktrees, found.root, found.main),
         worktree_root=found.worktrees, skills=hve.load(config, found.root), hve=hve.describe(config, found.root),
         notifier=Notifier(processes, config, found.root),
-        preview=Preview(processes, config, agents.sealed_env, found.main))
+        preview=Preview(processes, config, agents.sealed_env, found.main),
+        workers=[Worker(given, config, git, found.state) for given in config["workers"]])
 
 
 def build_demo() -> tuple[Engine, Path]:
     root = Path(tempfile.mkdtemp(prefix="software-factory-demo-"))
-    config = {**DEMO, **TOUR}
+    config = {**DEMO, **TOUR, "concurrency": 1}
     world = DemoWorld(config, delay=2.5)
+    other = SimpleNamespace(agents=world, checks=world, preview=world, processes=world.processes)
     tour(world)
     engine = Engine(config, Store(root), briefs=load_briefs(None), processes=world.processes, git=world, github=world,
                     agents=world, checks=world, deployer=world, worktree_root=root / "worktrees",
-                    skills=demo_skills(), hve="demo stand-in", preview=world, demo=True)
+                    skills=demo_skills(), hve="demo stand-in", preview=world, demo=True,
+                    workers=[workers.Here(other, lambda: 1, "build-1")])
     engine.poll_seconds = 3.0
     return engine, root
 
@@ -363,7 +368,23 @@ def guide(_args) -> int:
     return 0
 
 
-def check(_args) -> int:
+def worker(args) -> int:
+    """The other end of a connection from another machine's factory. No person types this."""
+    if args.go:
+        workers.go(args.go)
+        return 0
+    sys.stdout.buffer.write(workers.answer(sys.stdin.buffer.read()))
+    return 0
+
+
+def _worker(found: Project, name: str, git: Git) -> Worker:
+    given = next((given for given in found.config["workers"] if given["name"] == name), None)
+    if not given:
+        raise FactoryError(f"There is no worker {name} in factory/config.json.")
+    return Worker(given, found.config, git, found.state)
+
+
+def check(args) -> int:
     """Prove that a fresh checkout of the base branch passes, before any agent is judged by it."""
     found = project()
     processes = Processes()
@@ -375,12 +396,16 @@ def check(_args) -> int:
     git("worktree", "prune")
     folder.parent.mkdir(parents=True, exist_ok=True)
     git("worktree", "add", "--detach", str(folder), commit)
-    print(f"Checking {git.upstream} at {commit[:8]} in a fresh checkout. Output: {log}", flush=True)
+    print(f"Checking {git.upstream} at {commit[:8]} in a fresh checkout"
+          f"{f' on {args.worker}' if args.worker else ''}. Output: {log}", flush=True)
     log.unlink(missing_ok=True)
     try:
-        checks.setup(job_id="check", worktree=folder, log=log)
         files = [name for name in git("ls-files", "-z", cwd=folder).split("\0") if name]
-        results = checks.run(job_id="check", worktree=folder, files=files, log=log)
+        if args.worker:
+            results = workers.check(_worker(found, args.worker, git), folder, log, files)
+        else:
+            checks.setup(job_id="check", worktree=folder, log=log)
+            results = checks.run(job_id="check", worktree=folder, files=files, log=log)
         dirty = git.dirty(folder)
     finally:
         git("worktree", "remove", "--force", str(folder), check=False)
@@ -403,9 +428,22 @@ def doctor_sandbox() -> int:
     print("A small agent now tries what a builder may and may not do here. That takes about a minute and less than two "
           "credits.", flush=True)
     failed = 0
-    for name, trouble in sandbox.probe(config, found.root, found.main, found.worktrees, agents, git):
-        print(f"{'FAIL' if trouble else 'ok  '}  {name}{f': {trouble}' if trouble else ''}")
-        failed += bool(trouble)
+
+    def show(points, where=""):
+        wrong = 0
+        for name, trouble in points:
+            print(f"{'FAIL' if trouble else 'ok  '}  {where}{name}{f': {trouble}' if trouble else ''}", flush=True)
+            wrong += bool(trouble)
+        return wrong
+    if config["concurrency"]:
+        failed += show(sandbox.probe(config, found.root, found.main, found.worktrees, agents, git))
+    upstream = git.fetch() if config["workers"] else ""
+    for given in config["workers"]:
+        machine = Worker(given, config, git, found.state)
+        wrong = show(machine.probe(upstream), f"{given['name']}: ")
+        if not wrong:
+            sandbox.remember(found.state / "workers" / given["name"], machine.hello(deep=True).get("copilot_version"))
+        failed += wrong
     if failed:
         print("\nThe sandbox doesn't hold here, or a builder couldn't work in it. `factory guide` says what it needs. "
               "To go without it, set sandbox.builder to false.")
@@ -516,6 +554,27 @@ def doctor(args) -> int:
             name = f"Python in {python}" if first == "{python}" else first
             programs[name] = lambda first=first, cwd=cwd, python=python: locate(first, cwd, python)
     settings += programs.items()
+
+    def there(given):
+        machine = Worker(given, config, git, found.state)
+        said = machine.hello(deep=True)
+        if machine.trouble:
+            raise FactoryError(f"{machine.trouble}.")
+        missing = {setting["model"] for setting in Models(config, found.state / "models.json").settings()} - set(
+            said.get("models", ()))
+        if missing:
+            raise FactoryError(f"Copilot doesn't offer {', '.join(sorted(missing))} to the account there.")
+        going = {job["id"] for job in Store(found.state).jobs() if job["machine"] == given["name"]
+                 and job["stage"] not in FINISHED and not job["deploy"]["merge_commit"]}
+        left = ", ".join(sorted(set(said["jobs"]) - going))
+        kept = sandbox.remembered(found.state / "workers" / given["name"])
+        fresh = kept and kept["copilot"] == said.get("copilot_version")
+        proven = "" if fresh or not config["sandbox"]["builder"] else (
+            ". Its sandbox wasn't tested with this Copilot, so run `factory doctor --sandbox`")
+        return (f"{said.get('copilot_version')}, {given['slots']} at once{proven}"
+                f"{f'. Left there: {left}. A running factory removes that' if left else ''}")
+    git = Git(Processes(), config["base_branch"], found.root)
+    settings += [(f"Worker {given['name']}", lambda given=given: there(given)) for given in config["workers"]]
     settings += [(f"Linked folder {link}", lambda link=link: folder(found.main / link))
                  for link in config["deploy"]["links"]]
     failed += _report(settings)
@@ -657,8 +716,14 @@ def main() -> int:
     checker = commands.add_parser("doctor", help="check this machine")
     checker.add_argument("--sandbox", action="store_true", help="try the builder's sandbox with a real, small agent")
     checker.set_defaults(run=doctor)
+    prover = commands.add_parser("check", help="run every check on a fresh checkout")
+    prover.add_argument("--worker", metavar="NAME", help="run them on this worker")
+    prover.set_defaults(run=check)
+    # What a factory on another machine calls here over SSH. Not in the help: no person types it.
+    remote = commands.add_parser("worker")
+    remote.add_argument("--go", type=Path, help=argparse.SUPPRESS)
+    remote.set_defaults(run=worker)
     for name, run, text in (("init", init, "set up this project"),
-                            ("check", check, "run every check on a fresh checkout"),
                             ("status", status, "list the jobs"),
                             ("open", open_dashboard, "open the dashboard in a browser that can approve"),
                             ("stop", stop, "stop a background factory"), ("guide", guide, "print the setup guide")):

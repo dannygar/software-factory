@@ -65,6 +65,7 @@ PROFILES = ("express", "standard", "thorough", "critical")  # how deep a job is 
 # own limits, when stricter than the project's. plan_only: it stops at its plan until someone has it built.
 # planned_on: the commit that the plan was written for.
 # lessons: which ones each agent got. learned: whether it was looked back at, or none for a job from before that.
+# machine: where its agents and checks run, or none until it starts. remote: what runs on a worker now, by step.
 # failures: why each round failed, and where the job went. failing: names how the checks failed last. replans: how
 # often a failure led to a new plan since a person last asked for a round. tries: how often it tried again by itself.
 ADDED = {"kind": "change", "spec": None, "part": None, "needs": [], "touches": [], "parts": [], "steps": {},
@@ -76,7 +77,7 @@ ADDED = {"kind": "change", "spec": None, "part": None, "needs": [], "touches": [
          "asked_profile": None, "plan": None, "plan_approved": None, "replan": None, "idle_round": 0,
          "more_minutes": 0, "worked": 0, "failures": [], "failing": "", "replans": 0, "tries": None,
          "conditions": [], "max_credits": 0, "max_minutes": 0, "plan_only": False, "planned_on": None,
-         "conditions_broken": False, "lessons": {}, "learned": None}
+         "conditions_broken": False, "lessons": {}, "learned": None, "machine": "here", "remote": {}}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
@@ -342,7 +343,8 @@ class Store:
                 "build_reason": "", "builder_session": None, "agents": [],
                 "deploy": {"choice": deploy, "merge_commit": None, "files": [], "results": {}},
                 "history": [{"stage": "intake", "at": stamp, "note": ""}],
-                "created": stamp, "updated": stamp, **copy.deepcopy(ADDED), "notified": [], "learned": False, **fields,
+                "created": stamp, "updated": stamp, **copy.deepcopy(ADDED), "notified": [], "learned": False,
+                "machine": None, **fields,
             }
             self._write(job)
             return job

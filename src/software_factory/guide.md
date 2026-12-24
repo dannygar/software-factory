@@ -439,6 +439,43 @@ account doesn't have that model, jobs go on without a second opinion and say so.
   code reviewer checks it. `factory init` turns this on; other projects only read until they set it.
 - A person always merges changes to that folder, because they steer every later agent.
 
+## Work on another machine
+
+```json
+"workers": [{ "name": "build-1", "ssh": "factory@build-1", "root": "factory-worker", "slots": 2 }]
+```
+
+Agents and checks then also run on `build-1`, up to `slots` jobs at once beside the `concurrency` of this machine. `0` for
+`concurrency` sends every job to workers. Your machine keeps the rest: the decisions, git, GitHub, merging and deploying.
+
+A worker needs:
+
+- Linux, an SSH server, and an account of its own for the factory. Your machine has to get in without a password:
+  `ssh -o BatchMode=yes factory@build-1 true`. A port or a key belongs in your SSH settings.
+- git, what your checks need, and **the same version of the factory**: `uv tool install
+  git+https://github.com/dannygar/software-factory@v<version>`.
+- For the builder's sandbox: `apt install bubblewrap slirp4netns iptables`, or what `copilot help sandbox` says for your system.
+- Copilot CLI, with `copilot login` done once. **No other sign-in.** A worker that is signed in to GitHub or a cloud gets no work.
+
+Then run `factory doctor`, `factory doctor --sandbox` and `factory check --worker build-1`. They try the worker too.
+
+What to know:
+
+- Nothing listens there but SSH. The factory sends a commit and the job's files, and brings back commits, reports and logs. None of
+  your variables, sign-ins or `.env` files go there, and `{main}` has only what's in git, so `setup` has to do everything.
+- A run goes on when the connection drops, or when your factory stops. It's picked up when both are back.
+- A job stays on its machine, because its agents' sessions are there. **Where it runs** in its details moves it. Its agents
+  then start afresh with the work that came home so far.
+- A worker that hasn't answered for ten minutes gets no new work. Its jobs wait, or you move them. What it did after that is
+  thrown away, but its credits count.
+- When a job ends, everything about it is removed from the worker, or as soon as the worker can be reached.
+  A copy of the base branch stays, for the next job.
+- Questions, such as `/factory research`, run on this machine.
+
+**Or run the whole factory there.** On a machine that stays on, clone the project, sign in, and start `factory serve
+--no-browser` where it keeps running, such as in tmux. The dashboard listens only on that machine, so bring it to yours
+with `ssh -L 8765:localhost:8765 build-1`, with the port from `factory serve`. The address it prints lets your browser approve.
+
 ## Issues that wait for others
 
 The factory respects GitHub's **blocked by** links between issues. The queue skips a blocked issue until every blocker is
@@ -468,6 +505,8 @@ systems and, for Linux, the packages.
   `api/local.settings.json` in `deny`. Copilot's own file edits follow the same rules, but the OS doesn't enforce them.
 - `read`, `write` and `deny` add paths: absolute, from `~`, or from the main checkout.
 - Nothing falls back to running without it. When the machine can't run a sandbox, every command of the builder fails.
+- Where there's no keychain, such as on a Linux server, Copilot keeps its sign-in in a file. The builder's commands can't read it,
+  but your checks can, because they run outside the sandbox.
 - Each job's builder has its own Copilot home folder beside its checkout. Your Copilot settings, skills and plugins
   don't reach it.
 - `factory doctor --sandbox` lets a real agent try all of this in a temporary checkout, and looks at what happened on disk.
@@ -564,20 +603,20 @@ to `factory/config.json`:
 "decisions": { "write": true }
 ```
 
-Run `factory doctor --sandbox` before the first job with the sandbox. `preview`, `copilot_review` and `notify` need a choice
-of yours, so they're off everywhere until you set them up.
+Run `factory doctor --sandbox` before the first job with the sandbox. `preview`, `copilot_review`, `notify` and `workers` need a
+choice of yours, so they're off everywhere until you set them up.
 
 After a few weeks, `factory stats` shows what each reviewer finds and what it costs.
 
 ## The rest
 
-`concurrency` (2 jobs at once), `max_rounds` (3 builds before a person is asked), `base_branch`, `labels`, `ci`
+`concurrency` (2 jobs at once on this machine), `max_rounds` (3 builds before a person is asked), `base_branch`, `labels`, `ci`
 (timeouts for GitHub checks), `worktree_root` (job checkouts, `../<folder>-factory`), `port` (each project gets its own),
 `name` and `repo` (read from the origin remote).
 
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
 An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
-`knowledge` came with 0.4.0, `deploy.irreversible_paths` and `verify`, `steps` and `rollback` in a target with 0.3.3, `limits.report_credits` with 0.3.1, `recovery` and `retries` with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
+`workers` came with 0.4.1, `knowledge` with 0.4.0, `deploy.irreversible_paths` and `verify`, `steps` and `rollback` in a target with 0.3.3, `limits.report_credits` with 0.3.1, `recovery` and `retries` with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
 `decisions` came with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits`
 and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

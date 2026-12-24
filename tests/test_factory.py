@@ -16,10 +16,11 @@ import time
 import urllib.request
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from software_factory import cli, client, evidence, hve, lessons, profiles, recovery, sandbox, specs, stats
+from software_factory import cli, client, evidence, hve, lessons, profiles, recovery, sandbox, specs, stats, workers
 from software_factory import deploy as deploying
 from software_factory.core import FactoryError, Passing, InstanceLock, Models, Stopped, Store, human_reasons, overlap
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
@@ -2269,6 +2270,21 @@ class TestSandbox:
         policy = json.loads(written.read_text())["sandbox"] if written.is_file() else None
         return calls[0][0], calls[0][1], policy, main
 
+    def test_a_builder_can_sign_in_where_there_is_no_keychain_and_no_file_holds_that(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("COPILOT_HOME", str(home))
+        monkeypatch.delenv("COPILOT_GITHUB_TOKEN", raising=False)
+        (home / "config.json").write_text("// Written by Copilot\n" + json.dumps({
+            "lastLoggedInUser": {"host": "https://github.com", "login": "sam"},
+            "authTokens": {"https://github.com:sam": {"token": "secret-1"}}}), encoding="utf-8")
+        args, env, _, _ = self.ran(tmp_path, monkeypatch, "builder", builder=True)
+        assert env["COPILOT_GITHUB_TOKEN"] == "secret-1" and "--secret-env-vars=COPILOT_GITHUB_TOKEN" in args
+        assert not [path for path in (tmp_path / "wt" / "_copilot").rglob("*")
+                    if path.is_file() and "secret-1" in path.read_text(encoding="utf-8")]
+        (home / "config.json").write_text("{}", encoding="utf-8")
+        assert sandbox.sign_in() == {}
+
     def test_the_builder_gets_a_policy_that_it_cannot_leave(self, tmp_path, monkeypatch):
         args, env, policy, main = self.ran(tmp_path, monkeypatch, "builder", builder=True, read=["../shared"],
                                            write=["cache"], deny=["api/local.json"])
@@ -2278,7 +2294,9 @@ class TestSandbox:
         assert files["readonlyPaths"] == [str(tmp_path / "job"), str(main), str(tmp_path / "python"),
                                           str((tmp_path / "shared").resolve())]
         assert files["readwritePaths"] == [str((main / "cache").resolve())]
-        assert files["deniedPaths"] == [str(main / "api" / ".env.local"), str((main / "api" / "local.json").resolve())]
+        assert files["deniedPaths"] == [
+            str(sandbox.copilot_config()), str(main / "api" / ".env.local"),
+            str((main / "api" / "local.json").resolve())]
 
     @pytest.mark.parametrize("role, settings", [("builder", {}), ("spec", {"builder": True})])
     def test_without_the_setting_and_for_other_roles_nothing_changes(self, tmp_path, monkeypatch, role, settings):
@@ -3598,6 +3616,229 @@ No evidence for this one.
         assert lessons.stale(known, ["web/src/app.js"], date(2026, 12, 23)) == (["api.md"], [])
         assert lessons.stale(known, ["web/src/app.js", "api/src/a.py"], date(2027, 6, 1)) == (
             [], ["pictures.md", "api.md"])
+
+
+PRETEND_SSH = """
+import json, os, pathlib, shlex, subprocess, sys
+home, down = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[1]).with_name("down")
+if down.exists():
+    print("ssh: connect to host build-1 port 22: Connection timed out", file=sys.stderr)
+    sys.exit(255)
+command = sys.argv[-1]
+env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+env["PATH"] = str(home / "bin") + os.pathsep + os.environ["PATH"]
+if "factory worker" in command:
+    done = subprocess.run([sys.executable, "-m", "software_factory", "worker"], input=sys.stdin.buffer.read(),
+                          capture_output=True, env=env, cwd=home)
+    sys.stderr.buffer.write(done.stderr)
+    said = done.stdout.replace(b'"system": "Windows"', b'"system": "Linux"').replace(
+        b'"system": "Darwin"', b'"system": "Linux"')
+    lie = home.with_name("lie.json")
+    if lie.exists():
+        old, new = json.loads(lie.read_text())
+        said = said.replace(old.encode(), new.encode())
+    sys.stdout.buffer.write(b"Welcome to build-1" + bytes([10]) + said)
+    sys.exit(done.returncode)
+verb, path = shlex.split(command)
+sys.exit(subprocess.run(["git", verb.removeprefix("git-"), str(home / path)], env=env).returncode)
+"""
+
+# A Copilot that commits what its prompt asks for. It says where it worked, and can take its time.
+PRETEND_COPILOT = """
+import json, pathlib, re, subprocess, sys, time
+args = sys.argv[1:]
+if "--version" in args:
+    print("pretend 1.0")
+    sys.exit()
+def value(name): return args[args.index(name) + 1]
+text = pathlib.Path(re.search(r"Read the file (.+) in full", value("-p"))[1]).read_text(encoding="utf-8")
+folder = pathlib.Path(re.search(r"FOLDER=(.+)", text)[1])
+work = pathlib.Path.cwd()
+while "WAIT" in text and not (pathlib.Path.home() / "go-on").exists():
+    time.sleep(0.05)
+if "BUILD" in text:
+    (work / "new.py").write_text("made = 1\\n")
+    subprocess.run(["git", "add", "-A"], check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "Made it"], check=True)
+    (work / "half.txt").write_text("not committed")
+pathlib.Path(value("--usage-output-file")).write_text(json.dumps({"totalNanoAiu": 7e9}))
+print("<<<REPORT\\nSTATUS: READY\\n" + (folder / "issue.md").read_text().strip() + "\\n" + str(work) + "\\nREPORT>>>")
+"""
+
+
+class TestWorkers:
+    """A worker that is another folder of this machine, with real git and a process that outlives its connection."""
+
+    @pytest.fixture
+    def there(self, tmp_path, monkeypatch, world):
+        origin, repo = tmp_path / "origin.git", tmp_path / "repo"
+        git("init", "-q", "--bare", "-b", "main", str(origin), cwd=tmp_path)
+        git("clone", "-q", str(origin), str(repo), cwd=tmp_path)
+        for key, value in (("user.name", "Me"), ("user.email", "me@example.com"), ("core.autocrlf", "false")):
+            git("config", key, value, cwd=repo)
+        (repo / "app.py").write_text("print('as it was')\n", encoding="utf-8")
+        git("add", "-A", cwd=repo)
+        git("commit", "-q", "-m", "Start", cwd=repo)
+        git("push", "-q", "origin", "HEAD:main", cwd=repo)
+        git("fetch", "-q", cwd=repo)
+        home = tmp_path / "there"
+        (home / "bin").mkdir(parents=True)
+        (home / "copilot.py").write_text(PRETEND_COPILOT, encoding="utf-8")
+        ssh = tmp_path / "ssh.py"
+        ssh.write_text(PRETEND_SSH, encoding="utf-8")
+        start = home / "bin" / ("copilot.cmd" if os.name == "nt" else "copilot")
+        start.write_text(f'@"{sys.executable}" "{home / "copilot.py"}" %*\n' if os.name == "nt" else
+                         f'#!/bin/sh\nexec "{sys.executable}" "{home / "copilot.py"}" "$@"\n', encoding="utf-8")
+        start.chmod(0o755)
+        monkeypatch.setattr(workers, "SSH", [sys.executable, str(ssh), str(home)])
+        monkeypatch.setattr(workers, "AGAIN", 0.3)
+        monkeypatch.setattr(workers, "LONG", 1)
+        engine = make_engine(world, tmp_path, workers=[{"name": "build-1", "ssh": "factory@build-1", "slots": 2}])
+        engine.config["checks"] = [{"name": "py", "paths": ["*"], "cwd": ".", "python": ".venv", "timeout_minutes": 1,
+                                    "run": [[sys.executable, "-c", "print(open('app.py').read())"]]}]
+        ours = engine.git = Git(Processes(), "main", repo)
+        engine.processes = ours.processes
+        machine = workers.Worker({**engine.config["workers"][0], "root": "work"}, engine.config, ours, tmp_path)
+        engine.crew = workers.Crew(engine, [machine])
+        job = engine.store.create({"number": 9, "title": "Far away", "url": "u"}, "none", tmp_path / "trees",
+                                  machine="build-1")
+        ours.add_worktree(job)
+        engine.store.write(job["id"], "issue.md", "What the issue says")
+        return SimpleNamespace(engine=engine, machine=machine, job=job, home=home, down=tmp_path / "down", git=ours,
+                               lie=tmp_path / "lie.json", tree=Path(job["worktree"]))
+
+    def agent(self, there, text="BUILD", crew=None):
+        folder = there.engine.store.folder(there.job["id"])
+        there.engine.store.write(there.job["id"], "prompts/b.md", f"{text}\nFOLDER={folder}\n")
+        return (crew or there.engine.crew).do(
+            there.job["id"], "agent", there.tree, log=folder / "logs" / "b.log", key="1 builder", changes="commits",
+            prompt="prompts/b.md", role="builder", model="m", writes=True, session="s-1", judge=False, credits=30,
+            minutes=5, pictures=[])
+
+    def later(self, call):
+        """Do something in the background, and give what came of it once it's over."""
+        found = {}
+
+        def work():
+            try:
+                found["value"] = call()
+            except Exception as error:  # noqa: BLE001 - the test looks at it
+                found["error"] = error
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+
+        def result():
+            thread.join(60)
+            assert not thread.is_alive()
+            return found.get("error") or found["value"]
+        return result
+
+    def until(self, true):
+        end = time.monotonic() + 60
+        while not true():
+            assert time.monotonic() < end
+            time.sleep(0.05)
+
+    def running(self, there):
+        return list(there.home.glob("work/*/jobs/*/runs/*/started"))
+
+    def test_a_run_goes_there_and_everything_comes_home(self, there):
+        before = there.git.head(there.tree)
+        run = self.agent(there)
+        assert "What the issue says" in run.text and str(there.home) in run.text and run.credits == 7
+        assert (there.tree / "new.py").is_file() and there.git.dirty(there.tree).split() == ["??", "half.txt"]
+        assert there.git.contains(before, "HEAD", cwd=there.tree) and there.git.head(there.tree) != before
+        (there.tree / "app.py").write_text("print('changed')\n", encoding="utf-8")
+        folder = there.engine.store.folder(there.job["id"])
+        found = there.engine.crew.do(there.job["id"], "checks", there.tree, log=folder / "round-1" / "checks.log",
+                                     files=["app.py"], profile=None)
+        assert found[0]["ok"] and "changed" in found[0]["tail"]
+        assert "changed" in (folder / "round-1" / "checks.log").read_text(encoding="utf-8")
+        assert not there.engine.store.get(there.job["id"])["remote"]
+        there.machine.drop(there.job["id"])
+        assert not list(there.home.glob("work/*/jobs/*"))
+
+    def test_a_dropped_connection_loses_nothing(self, there):
+        result = self.later(lambda: self.agent(there, "BUILD WAIT"))
+        self.until(lambda: self.running(there))
+        there.down.touch()
+        self.until(lambda: "worker" in there.engine.store.get(there.job["id"])["notices"])
+        (there.home / "go-on").touch()
+        there.down.unlink()
+        assert "READY" in result().text and (there.tree / "new.py").is_file()
+        assert len(self.running(there)) == 1 and not there.engine.store.get(there.job["id"])["notices"]
+
+    def test_a_new_factory_picks_a_run_up_and_starts_none_twice(self, there):
+        result = self.later(lambda: self.agent(there, "BUILD WAIT"))
+        self.until(lambda: self.running(there))
+        there.engine.closing = True
+        assert isinstance(result(), workers.Left)
+        there.engine.closing = False
+        (there.home / "go-on").touch()
+        again = workers.Crew(there.engine, [there.machine])
+        assert "READY" in self.agent(there, "BUILD WAIT", again).text
+        assert len(self.running(there)) == 1 and (there.tree / "new.py").is_file()
+
+    def test_a_stop_reaches_it_also_later_and_its_result_is_thrown_away(self, there):
+        store, name = there.engine.store, there.job["id"]
+        store.update(name, lambda job: job["agents"].append(
+            {"session": "s-1", "role": "builder", "outcome": None, "credits": 0.0, "cost_unknown": False, "cap": 30}))
+        result = self.later(lambda: self.agent(there, "BUILD WAIT"))
+        self.until(lambda: self.running(there))
+        there.down.touch()
+        there.engine.processes.stop(name)
+        assert isinstance(result(), Stopped) and "may go on there" in str(result())
+        assert store.get(name)["agents"][0]["cost_unknown"] and not store.get(name)["remote"]
+        (there.home / "go-on").touch()
+        self.until(lambda: list(there.home.glob("work/*/jobs/*/runs/*/result.json")))
+        there.down.unlink()
+        there.engine.crew._tidy()
+        assert not (there.tree / "new.py").exists() and not there.engine.crew._books()["left"]
+        assert store.get(name)["agents"][0]["credits"] == 7
+
+    @pytest.mark.parametrize(("lie", "said"), [
+        (["logs/b.log", "../../b.lo"], "may not write"), (['"head": "', '"head": "0'], "other commits"),
+        ([f'"version": "{cli.__version__}"', '"version": "0.0.1"'], "Install the same one"),
+        (['"signed_in": []', '"signed_in": ["AWS"]'], "signed in to AWS")])
+    def test_what_it_says_is_not_trusted(self, there, lie, said):
+        there.lie.write_text(json.dumps(lie), encoding="utf-8")
+        with pytest.raises(FactoryError, match=said):
+            self.agent(there)
+        assert not (there.tree / "new.py").exists()
+
+    def test_a_commit_on_another_base_is_refused(self, there):
+        self.agent(there)
+        run = {"id": "x", "commit": "f" * 40, "state": "f" * 40, "changes": "commits"}
+        other = there.git("commit-tree", "HEAD^{tree}", "-m", "Alone")
+        there.git("push", "--quiet", str(next(there.home.glob("work/*/main/.git"))), f"{other}:refs/factory/out/x")
+        run["commit"] = there.git.head(there.tree)
+        with pytest.raises(FactoryError, match="isn't based on"):
+            there.machine._bring(run, {"head": other, "state": other}, there.tree)
+
+    def test_slots_add_up_and_a_silent_worker_gets_nothing_new(self, there):
+        crew = there.engine.crew
+        there.engine.config["concurrency"] = 0
+        assert crew.free_slots() == 0  # nobody has reached it yet
+        crew._tidy()
+        assert there.machine.trouble == "" and crew.free_slots() == 2
+        new = there.engine.store.create({"number": 10, "title": "New", "url": "u"}, "none", there.tree.parent)
+        crew.settle(new["id"])
+        assert there.engine.store.get(new["id"])["machine"] == "build-1"
+        there.machine.silent = time.time() - workers.SILENT - 1
+        assert crew.free_slots() == 0 and not crew.can_take(there.engine.store.get(new["id"]))
+
+    def test_a_moved_job_is_removed_there(self, there):
+        self.agent(there)
+        there.engine.move(there.job["id"], "here")
+        self.until(lambda: not list(there.home.glob("work/*/jobs/*")))
+        assert there.engine.store.get(there.job["id"])["machine"] == "here" and (there.tree / "new.py").is_file()
+
+    def test_only_a_plain_host_and_folder_are_taken(self):
+        for wrong in ({"ssh": "-oProxyCommand=x"}, {"ssh": "a b"}, {"root": "../x"}, {"name": "here"}, {"slots": 0}):
+            with pytest.raises(FactoryError, match="workers"):
+                complete({"workers": [{"name": "a", "ssh": "b", **wrong}]})
+        with pytest.raises(FactoryError, match="With workers"):
+            complete({"concurrency": 0})
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")

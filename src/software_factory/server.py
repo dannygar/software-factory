@@ -35,6 +35,7 @@ ACTIONS = {
     "verify": ("verify", {"job_id": str}),
     "roll-back": ("roll_back", {"job_id": str, "env": str}),
     "leave": ("leave", {"job_id": str, "env": str}),
+    "move": ("move", {"job_id": str, "machine": str}),
     "learn": ("learn", {"job_id": str}),
     "accept-lesson": ("accept_lesson", {"report_id": str, "index": int}),
     "refuse-lesson": ("refuse_lesson", {"report_id": str, "index": int}),

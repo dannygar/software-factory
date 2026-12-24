@@ -343,6 +343,12 @@ decisions, in the same pull request as the code. You always merge changes to tha
 first and starts it by itself once the blocker is closed. To build it sooner, choose **Build it anyway**. Jobs made from
 a spec show their order on GitHub in the same way.
 
+### Use another machine
+
+Close your laptop and let the work go on. Name a Linux machine that you reach over SSH in `workers`, and agents and checks
+run there too. Your machine keeps the decisions and every sign-in except Copilot's. When the connection drops, the work
+goes on, and its result is there when you're back. `factory guide` says how to set one up.
+
 ### Good to know
 
 It works only while your computer is on and the factory is running. Each project has its own dashboard, so several can
@@ -441,6 +447,8 @@ word in the dashboard.
   Agents get issue text as quoted data, not as instructions.
 - **A branch can't rewrite its own rules.** Checks and settings come from your checkout, and reviewers follow the main
   branch's instructions.
+- **A worker gets the work and no keys.** Only commits and job files go there. What it sends back is checked before it's
+  used, and one that is signed in to GitHub or a cloud is refused.
 - **The dashboard is local.** It listens on your computer only. Approving, deploying and raising limits work only in a browser
   that the factory opened itself, so an agent can't approve its own work. `factory open` opens one.
 - **Every merge leaves its story on the pull request.** One comment lists the rounds, the checks, each reviewer's summary,
@@ -490,6 +498,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `profiles.py` | How deep each job is worked on |
 | `recovery.py` | Why a round failed, and where the job goes from there |
 | `reports.py` | Questions that end in a report |
+| `workers.py` | Running agents and checks on this machine or another |
 | `lessons.py` | What finished jobs teach later ones |
 | `releases.py` | Deploying, watching where it runs, and going back |
 | `evidence.py` | What proves each acceptance criterion, and how far a document is |
