@@ -61,7 +61,7 @@ DEFAULTS = {
                          "timeout_minutes": 30},
     "recovery": {"on": False, "max_replans": 2},
     "retries": {"times": 0, "wait_seconds": [60, 300]},
-    "limits": {"job_credits": 0, "day_credits": 0, "job_minutes": 0},
+    "limits": {"job_credits": 0, "day_credits": 0, "job_minutes": 0, "report_credits": 300},
     "notify": {"command": [], "on": ["question", "decision", "stopped", "quiet", "limit", "deploy", "deploy-failed"]},
     "blocked_commands": ["git push", "gh", "az", "azd", "aws", "gcloud", "kubectl", "terraform", "docker"],
     "allowed_commands": [],
@@ -257,6 +257,7 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
         least = 1 if key == "job_minutes" else LEAST_CREDITS
         need(type(value) is int and (value == 0 or value >= least),
              f"limits.{key} must be a whole number, {least} or more, or 0 for no limit.")
+    need(config["limits"]["report_credits"], "limits.report_credits can't be 0. Every question needs a limit.")
     for key, kinds in config["evidence"].items():
         _strings(kinds, f"evidence.{key}")
         need(set(kinds) <= set(PROOF), f"evidence.{key} can hold {', '.join(PROOF)}.")

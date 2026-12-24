@@ -272,6 +272,39 @@ taking a slot, and the agent goes on in its session. **Try now** ends the wait. 
 each try. A push, a merge, a deploy and anything that creates something on GitHub are never tried again by themselves,
 and neither are a refused sign-in or a limit of yours.
 
+## Conditions, plans and questions
+
+`factory add` takes what one job should hold to:
+
+| Option | What it does |
+|--------|--------------|
+| `--profile thorough` | Works on it at least that deeply. Needs `execution` |
+| `--max-credits 200`, `--max-minutes 60` | Stops it there, when that's less than `limits` allows |
+| `--ask-before "changing the database"` | Its plan waits for you and says how it keeps this. The code reviewer checks the change, and a broken one comes to you even when merging is automatic. Can be repeated |
+
+They can only make your project's rules stricter. When a rule holds anyway, the command and the job say so.
+
+**A plan without a build:** `factory plan` takes the same as `factory add`. The job is worked on as `thorough` at least, stops at
+its plan and waits. Approve it in the dashboard, then choose **Build now** or run `factory build <job>`, today or next month. When
+code that the plan names has changed by then, the plan is checked again first. `factory resume <job>` does what **Try again** does.
+
+**A question:** `factory ask` runs one agent that can only read. Nothing is built.
+
+| Command | What you get |
+|---------|--------------|
+| `factory ask research "how do refunds work?"` | An answer from the code. No web access |
+| `factory ask challenge 53`, or a file | Doubts about an issue or a document |
+| `factory ask estimate 53`, or a file | Size, risk, parts, and what such jobs have cost here |
+| `factory ask review 88` | A code review of any pull request, also one from a fork. `--as security` asks another reviewer |
+| `factory ask refine 88` | What could go from a pull request |
+
+The report is printed and kept under **Questions** in the dashboard. It goes on GitHub only with `--post`. Each answer may cost
+`limits.report_credits`, 300 by default, and counts toward the day. A range of credits comes from your merged jobs. With fewer than
+five it's a guess, and it says so.
+
+In Copilot chat, `/factory` understands all of this in your own words: "/factory plan #53 thoroughly, below 200 credits, and ask me
+before you change the database". `factory doctor` says when the skill in a project is older than the factory.
+
 ## Who can approve
 
 Approving a plan or a merge, deploying, accepting a breakdown, choosing models and raising limits work only in a browser that
@@ -471,6 +504,6 @@ After a few weeks, `factory stats` shows what each reviewer finds and what it co
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
 An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
-`recovery` and `retries` came with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
+`limits.report_credits` came with 0.3.1, `recovery` and `retries` with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
 `decisions` came with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits`
 and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

@@ -99,7 +99,7 @@ TOUR = {
                          "run": ["npm", "test", "--", "{test}"]},
     "recovery": {"on": True, "max_replans": 2},
     "retries": {"times": 2, "wait_seconds": [5, 15]},
-    "limits": {"job_credits": 220, "day_credits": 6000, "job_minutes": 480},
+    "limits": {**DEMO["limits"], "job_credits": 220, "day_credits": 6000, "job_minutes": 480},
     "second_opinion": {"risks": ["medium", "high"]},
     "preview": {**DEMO["preview"], "run": ["demo"]},
     "copilot_review": {**DEMO["copilot_review"], "on": True},
@@ -449,6 +449,8 @@ class DemoWorld:
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(f"[demo] {role} on {model}\nReading the code...\n", encoding="utf-8")
         self._pause(job_id, 2.0 if role == "builder" else 1.0)
+        if job_id.split("-")[0] in ("research", "challenge", "review", "refine", "estimate"):
+            return AgentRun(self._answer(job_id.split("-")[0]), 4.2, session)
         number = self._number(job_id)
         prompt = Path(prompt_file).read_text(encoding="utf-8")
         turn = int(prompt.split("- Round: ")[1].split("\n")[0])
@@ -468,6 +470,27 @@ class DemoWorld:
         session = session or str(uuid.uuid4())
         self.spent[session] = self.spent.get(session, 0) + credits
         return AgentRun(extract_report(log.read_text(encoding="utf-8"), role), self.spent[session], session)
+
+    @staticmethod
+    def _answer(kind):
+        return {
+            "research": "RESEARCH: READY\n\n## Summary\n- The list refreshes every minute, in `web/src/orders.js`.\n\n"
+                        "## Recommendation\nShow that time beside the title.",
+            "estimate": "SIZE: wide\nRISK: medium\n\n## Summary\n- Two parts, the first one useful.\n\n## Parts\n"
+                        "1. Buy a gift card: `api/shop`, `web/src`. Needs: nothing.\n2. Pay with one: "
+                        "`web/src/checkout.js`. Needs: part 1.\n\n## Unknowns\nWhether a card can be used twice.",
+        }.get(kind, "VERDICT: PASS\n\n## Summary\n- Nothing that a person has to decide first.")
+
+    def pull_text(self, number):
+        if number not in self.prs:
+            raise FactoryError(f"No pull request #{number}.")
+        return {"title": "A pull request", "body": self.prs[number].get("body", ""), "author": "sam", "url": ""}
+
+    def pull_head(self, number):
+        return self.prs[number]["head"]
+
+    def diff_of(self, commit):
+        return "diff --git a/web/src/app.js b/web/src/app.js"
 
     sandbox = None
 
@@ -519,6 +542,7 @@ class DemoWorld:
             return "VERDICT: PASS\n\n## Summary\n- A builder can start from this."
         if role == "spec":
             return (f"SPEC: READY\n\n## Summary\n- {title}.\n- Three acceptance criteria, each with a test.\n\n"
+                    "## Conditions\n- C1: Nothing in this plan does that.\n\n"
                     f"## Acceptance criteria\n- AC-01{self._sources(number)}: The change is visible where the issue "
                     "asks.\n"
                     "- AC-02: Existing behavior stays the same.\n- AC-03: New behavior has a test.")

@@ -59,6 +59,9 @@ PROFILES = ("express", "standard", "thorough", "critical")  # how deep a job is 
 # profile: how deep it's worked on, or none when the project doesn't use profiles, profile_why the reason, and
 # asked_profile what a person wants at least. plan: names the plan that waits for a person, and plan_approved the one
 # that got a yes. replan: why the plan is written again. idle_round: a round in which the builder may commit nothing.
+# conditions: what the person who added it wants to be asked about, in their words. max_credits and max_minutes: their
+# own limits, when stricter than the project's. plan_only: it stops at its plan until someone has it built.
+# planned_on: the commit that the plan was written for.
 # failures: why each round failed, and where the job went. failing: names how the checks failed last. replans: how
 # often a failure led to a new plan since a person last asked for a round. tries: how often it tried again by itself.
 ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
@@ -68,7 +71,9 @@ ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [
          "talk": {"requests": 0, "rounds": 0, "reviewed": None, "asked": [], "answers": {}, "old": []},
          "open_comments": 0, "blocked_by": [], "anyway": False, "profile": None, "profile_why": "",
          "asked_profile": None, "plan": None, "plan_approved": None, "replan": None, "idle_round": 0,
-         "more_minutes": 0, "worked": 0, "failures": [], "failing": "", "replans": 0, "tries": None}
+         "more_minutes": 0, "worked": 0, "failures": [], "failing": "", "replans": 0, "tries": None,
+         "conditions": [], "max_credits": 0, "max_minutes": 0, "plan_only": False, "planned_on": None,
+         "conditions_broken": False}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
@@ -359,11 +364,16 @@ class Store:
     def write(self, job_id: str, name: str, text: str) -> Path:
         path = self.folder(job_id) / name
         with self._lock:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temp = path.with_name(path.name + ".tmp")
-            temp.write_text(text, encoding="utf-8", newline="\n")
-            _replace(temp, path)
+            self.put(path, text)
         return path
+
+    @staticmethod
+    def put(path: Path, text: str) -> None:
+        """Write a file as a whole, so nobody reads half of it."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(text, encoding="utf-8", newline="\n")
+        _replace(temp, path)
 
     def files(self, job_id: str) -> list[dict]:
         folder = self.folder(job_id)

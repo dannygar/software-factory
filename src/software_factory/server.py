@@ -29,6 +29,9 @@ ACTIONS = {
     "pause": ("pause_queue", {}),
     "refresh": ("poke", {}),
     "run-issue": ("run_issue", {"number": int, "deploy": str}),
+    "ask": ("ask", {"kind": str, "subject": str, "reviewers": list, "post": bool}),
+    "build-plan": ("build_plan", {"job_id": str}),
+    "remove-report": ("remove_report", {"report_id": str}),
     "run-anyway": ("run_anyway", {"number": int, "deploy": str}),
     "build-anyway": ("build_anyway", {"job_id": str}),
     "new-feature": ("new_feature", {"title": str, "body": str, "deploy": str}),
@@ -55,6 +58,9 @@ ACTIONS = {
     "finish": ("finish", {"job_id": str}),
     "create-next-step": ("create_next_step", {"job_id": str, "index": int, "build": bool}),
 }
+
+# What a request may leave out.
+OPTIONAL = {"run-issue": {"terms": dict}, "new-feature": {"terms": dict}, "add-spec": {"terms": dict}}
 
 # What lets work through or lets it cost more. An agent that got at the token must not do these.
 DECISIONS = {"approve", "approve-plan", "accept-breakdown", "deploy", "set-deploy", "set-models", "allow-credits",
@@ -155,6 +161,8 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(engine.available_models)
         elif url.path == "/api/specs":
             self._reply(engine.suggest_specs)
+        elif url.path == "/api/report":
+            self._reply(lambda: engine.reports.get(query.get("id", "")))
         elif url.path == "/api/trace":
             self._reply(lambda: engine.trace(query.get("spec", "")))
         elif url.path == "/api/stats":
@@ -207,7 +215,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data = json.loads(body or b"{}")
             # bool is an int in Python, so compare types exactly.
-            if not isinstance(data, dict) or any(type(data.get(name)) is not kind for name, kind in fields.items()):
+            if isinstance(data, dict):
+                fields = {**fields, **{key: kind for key, kind in OPTIONAL.get(name, {}).items() if key in data}}
+            if not isinstance(data, dict) or any(type(data.get(key)) is not kind for key, kind in fields.items()):
                 raise ValueError
         except ValueError:
             self._json(400, {"error": "The request is missing something."})
