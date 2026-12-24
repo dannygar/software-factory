@@ -403,6 +403,8 @@ def doctor(args) -> int:
                 *([("Browser for pictures", browser)] if config["preview"]["run"] and not config["preview"]["capture"]
                   else [])]
     steps = [(step["run"], step["cwd"], step["python"]) for step in config["setup"] + config["checks"]]
+    apart = config["acceptance_tests"]
+    steps += [([apart["run"]], apart["cwd"], apart["python"])] if apart["run"] else []
     steps += [([target[key] for key in ("before", "run", "after") if key in target], ".", target["python"])
               for target in config["deploy"]["targets"]]
     programs = {}
@@ -432,6 +434,9 @@ def doctor(args) -> int:
               "for them.")
     if not config["checks"]:
         print("todo  There are no checks. Add your lint and test commands.")
+    if not apart["run"]:
+        print("note  Independent tests are off, so the builder writes the tests that judge its own work. "
+              "`acceptance_tests` in the settings turns them on.")
     tested = sandbox.remembered(found.state)
     if not config["sandbox"]["builder"]:
         print("note  The builder's commands run without a sandbox. `factory doctor --sandbox` checks whether this "

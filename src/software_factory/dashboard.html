@@ -499,7 +499,7 @@ function roundText(job, steps, next) {
   return `${stageText(job).replace(/\.$/, '')}.`;
 }
 // What ran at a stop of a round. Agents and files carry the round they belong to; Intake and Spec are part of the first.
-const RUNS_AT = {intake:/^intake$/, spec:/^(challenger|researcher|spec|critic)$/, build:/^builder$/, review:/^(reviewer-|refiner$|copilot-review)/, decision:/^approver$/};
+const RUNS_AT = {intake:/^intake$/, spec:/^(challenger|researcher|spec|critic)$/, build:/^(tester|builder)$/, review:/^(reviewer-|refiner$|copilot-review)/, decision:/^approver$/};
 function filesAt(job, node, number, steps) {
   const names = job.files.map(file => file.name), round = `round-${number}/`;
   const has = pattern => names.filter(name => pattern.test(name));
@@ -515,7 +515,7 @@ function filesAt(job, node, number, steps) {
     issue:() => only('issue.md'),
     intake:() => [...only('intake.md'), ...only(...told), ...agent('intake')],
     spec:() => [...only('spec.md', 'challenge.md', 'research.md', 'critique.md'), ...has(/^earlier\//), ...only(...told), ...agent('challenger|researcher|spec|critic')],
-    build:() => [...only(round + 'build.md'), ...only(...told), ...agent('builder'), ...only('logs/setup.log')],
+    build:() => [...only(round + 'build.md'), ...only(...told), ...only(round + 'tests.md', round + 'tests-before.md', round + 'tests-before.log'), ...agent('tester|builder'), ...only('logs/setup.log')],
     tests:() => only(round + 'checks.md', round + 'checks.log'),
     review:() => [...has(new RegExp(`^${round}review-.*\\.md$`)), ...only(round + 'refine.md'), ...only(...told), ...agent('reviewer-[a-z0-9-]+?|refiner')],
     decision:() => [...(said.length || !judged ? said : only('decision.md')), ...only(...told), ...agent('approver')],
@@ -798,16 +798,16 @@ function gapPanel(job, gaps) {
   return h('section', {class:'gaps', 'aria-label':'Criteria without proof'}, h('p', {}, 'You can approve once every criterion has its proof, or you let it go without. Your reason stays in the job’s record until its files change.'),
     gaps.map(item => {
       const id = `gap-${item.id}`, reason = h('input', {id, type:'text', maxlength:'1000'});
-      return h('div', {}, h('p', {}, h('b', {}, item.id), ` ${item.text} `, h('span', {class:'fail'}, `${capital(inWords(item.lacks.map(kind => LACKS[kind])))}.`)),
+      return h('div', {}, h('p', {}, h('b', {}, item.id), ` ${item.text} `, h('span', {class:'fail'}, `${capital(inWords(item.lacks.map(kind => LACKS[kind])))}.`), item.untested && item.lacks.includes('tested') ? ` The tester says: ${item.untested}` : ''),
         h('div', {class:'row'}, h('label', {}, `Why ${item.id} can merge without that`, reason), button(`Accept ${item.id} without it`, async () => { if (await act('accept-gap', {job_id:job.id, criterion:item.id, reason:reason.value}, 'Accepted.')) drafts.delete(`${job.id} ${id}`); })));
     }));
 }
-// What proves each criterion. The names come from the builder, and a script has checked them.
+// What proves each criterion. The names come from agents, and a script has checked them.
 function proofTable(job) {
   if (!job.proof || !job.round) return null;
   const list = names => names.length ? h('ul', {}, names.map(name => h('li', {}, h('code', {}, name)))) : 'none';
   return h('section', {}, h('h3', {}, 'What proves each criterion'), h('div', {class:'wide', tabindex:'0', role:'region', 'aria-label':'What proves each criterion'}, h('table', {class:'proof'}, h('thead', {}, h('tr', {}, ['Criterion','Files','Tests','Proof'].map(text => h('th', {scope:'col'}, text)))),
-    h('tbody', {}, job.proof.map(item => h('tr', {}, h('td', {}, h('b', {}, item.id), item.covers.length ? ` (${item.covers.join(', ')})` : '', ` ${item.text}`), h('td', {}, list(item.files)), h('td', {}, list(item.tests.map(test => test.name))),
+    h('tbody', {}, job.proof.map(item => h('tr', {}, h('td', {}, h('b', {}, item.id), item.covers.length ? ` (${item.covers.join(', ')})` : '', ` ${item.text}`), h('td', {}, list(item.files)), h('td', {}, item.tests.length || !item.untested ? list(item.tests.map(test => test.name + (test.failed_before === false ? ' (passed without the change too)' : ''))) : `none: ${item.untested}`),
       h('td', {}, item.has.length ? `${capital(inWords(item.has.map(kind => PROOF[kind])))}. ` : 'Nothing yet. ', item.lacks.length && !job.live ? h('span', {class:'fail'}, `Still needed: ${inWords(item.lacks.map(kind => PROOF[kind]))}. `) : '', item.exception ? `You let it go: ${item.exception.reason}` : '')))))));
 }
 
@@ -926,7 +926,7 @@ function sections(text) {
 const VERDICTS = {PASS:['Passed','good'], FAIL:['Failed','bad'], CHANGES:['Wants changes','bad'], REVISE:['Wants changes','bad'], BLOCKED:['Blocked','bad'], ASK:['Asked a question',''], READY:['Ready','good'], ACCEPT:['Accepted','good'], 'NEEDS-INFO':['Asked a question',''], REJECT:['Turned down','bad'], APPROVE:['Approved','good'], ESCALATE:['Left to you',''], TAKEN:['Taken','good'], NONE:['None','']};
 // What a reader is after. The other parts of a report start folded.
 const OPEN_PARTS = ['Blocking','Blocked','Findings','Question','Questions','Reason','Left out','Open points'];
-const REPORT_TITLES = {'issue.md':'The request', 'intake.md':'Intake', 'challenge.md':'Doubts', 'research.md':'Research', 'refine.md':'What could go', 'breakdown.md':'Proposed parts', 'spec.md':'Plan', 'critique.md':'Critique', 'build.md':'Build', 'checks.md':'Checks', 'decision.md':'Decision', 'merge-checks.md':'Checks before the merge', 'pictures.md':'Pictures', 'comments.md':'Comments on the pull request'};
+const REPORT_TITLES = {'issue.md':'The request', 'intake.md':'Intake', 'challenge.md':'Doubts', 'research.md':'Research', 'refine.md':'What could go', 'breakdown.md':'Proposed parts', 'spec.md':'Plan', 'critique.md':'Critique', 'tests.md':'Acceptance tests', 'tests-before.md':'Those tests without the change', 'build.md':'Build', 'checks.md':'Checks', 'decision.md':'Decision', 'merge-checks.md':'Checks before the merge', 'pictures.md':'Pictures', 'comments.md':'Comments on the pull request'};
 function reportTitle(name) {
   const short = name.replace(/^round-\d+\//, ''), reviewer = short.match(/^review-(.+)\.md$/)?.[1];
   return reviewer ? stageName(`reviewer-${reviewer}`) : REPORT_TITLES[short] || fileName(short).replace('feedback-', 'Your feedback ');
@@ -941,7 +941,7 @@ function reportView(job, name) {
   const verdict = h('span'), body = h('div', {class:'doc'});
   reportText(job, name).then(text => {
     const [head, ...rest] = sections(text), key = `${job.id} ${name}`;
-    const said = VERDICTS[head.text.match(/^(?:DECISION|VERDICT|STATUS|GATE|SPEC|RESEARCH|PICTURES):\s*([A-Z-]+)/)?.[1]];
+    const said = VERDICTS[head.text.match(/^(?:DECISION|VERDICT|STATUS|GATE|SPEC|RESEARCH|PICTURES|TESTS):\s*([A-Z-]+)/)?.[1]];
     if (said) { verdict.textContent = said[0]; if (said[1]) verdict.className = said[1]; }
     const lead = rest.find(part => part.title === 'Summary') || rest.find(part => part.title === 'Results');
     if (!lead) body.append(name.startsWith('feedback-') ? h('div', {}, markdown(text)) : fold(key, 'Read it', false, markdown(text)));
@@ -1074,7 +1074,7 @@ $('open-compose').addEventListener('click', () => { if (!data) return;
 $('compose-close').addEventListener('click', () => $('compose').close());
 $('toggle').addEventListener('click', async () => { $('toggle').disabled = true; await act(data.running ? 'pause' : 'start'); $('toggle').disabled = false; });
 
-const STAGES = {intake:'Intake', breakdown:'Breakdown', challenger:'Doubts about the request', refiner:'What could go', researcher:'Research', spec:'Spec', critic:'Plan critique', builder:'Build', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', 'reviewer-rubber-duck':'Second opinion', approver:'Decision', tests:'Tests', setup:'Setup', merge:'Merge', 'copilot-review':'GitHub Copilot’s review', pictures:'Pictures'};
+const STAGES = {intake:'Intake', breakdown:'Breakdown', challenger:'Doubts about the request', refiner:'What could go', researcher:'Research', spec:'Spec', critic:'Plan critique', tester:'Acceptance tests', builder:'Build', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', 'reviewer-rubber-duck':'Second opinion', approver:'Decision', tests:'Tests', setup:'Setup', merge:'Merge', 'copilot-review':'GitHub Copilot’s review', pictures:'Pictures'};
 const stageName = key => { const [role, risk] = key.split('.'); return (STAGES[role] || role) + (risk ? `, ${risk} risk` : ''); };
 const selects = () => [...$('models-list').querySelectorAll('select')];
 async function openModels() {

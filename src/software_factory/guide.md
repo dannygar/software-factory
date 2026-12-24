@@ -28,7 +28,7 @@ the steps in order, change only the files named here, and ask before committing.
 
 Roles: `intake`, `breakdown` (cuts up a BRD or PRD), `spec`, `builder`, `reviewer-code`, `reviewer-ux`, `reviewer-ui`,
 `reviewer-security`, `approver`. With `hve.rpi` or `execution` on, also `researcher` and
-`critic`; with `execution`, also `challenger` and `refiner`. With `second_opinion`, also
+`critic`; with `execution`, also `challenger` and `refiner`; with `acceptance_tests`, `tester`. With `second_opinion`, also
 `reviewer-rubber-duck`.
 
 ## Path patterns
@@ -200,6 +200,45 @@ do this, and it isn't posted on GitHub. The pull request gets the record itself:
 `factory trace <file>` shows how far each `FR-`, `NFR-`, `AC-` or task number of a document is, over all its jobs. A job's
 name works too, and `--json` prints it for a script. In the dashboard, open a job from that document and choose
 **Progress of**.
+
+## Tests by someone other than the builder
+
+With this on, a test engineer reads the plan and commits acceptance tests before the builder starts:
+
+```json
+"acceptance_tests": {
+  "paths": ["tests/*"],
+  "run": "uv run pytest -q {test}",
+  "passed": "[1-9][0-9]* passed",
+  "config": ["*conftest.py", "*pyproject.toml"]
+}
+```
+
+| Setting | Means |
+|---------|-------|
+| `paths` | Where new test files may go. The tester can't change a file that exists |
+| `run` | Runs one test. `{test}` is its name, starting with its file. `{python}` and `{main}` work as in `checks` |
+| `passed` | A regular expression for what your tool prints when a test ran and passed. A skipped test isn't a pass |
+| `config` | Files that decide how tests run. When the builder changes one, you decide about the merge |
+| `cwd`, `python`, `timeout_minutes` | As in `checks`. The time limit is for each test, 30 minutes by default |
+
+- **They fail first.** The factory runs each test on the code without the change, in a checkout of its own that it sets up
+  with `setup`. A test that passes there goes back to the tester once. After that it counts as no proof.
+- **They pass later.** After each build and before the merge, each one runs again, by itself, next to your checks.
+- **The builder can't bend them.** A changed test fails the round. A builder that finds one wrong says so, and the tester
+  looks at it again, twice at most for each job. Then you decide.
+- **Not everything can be tested.** The tester says so with a reason. Where `evidence` asks for `tested`, that comes to you.
+- The tester works in the builder's sandbox, with the same commands blocked. Express work has no tester.
+
+`factory init` sets this up for pytest. For anything else, take the command that runs a single test:
+
+| Tool | `run` | `passed` |
+|------|-------|----------|
+| Vitest | `npx vitest run {test}` with one test per file | `Tests +[1-9][0-9]* passed` |
+| Jest | `npx jest --runTestsByPath {test}` with one test per file | `Tests: .*[1-9][0-9]* passed` |
+
+Most tools name a single test in their own way. When yours can't take a file and a test in one argument, tell the tester in
+`factory/agents/tester.md` to name only files, with one criterion in each.
 
 ## Who can approve
 
@@ -378,6 +417,7 @@ to `factory/config.json`:
 "limits": { "job_credits": 2000, "day_credits": 6000, "job_minutes": 480 },
 "execution": { "profile": "auto" },
 "evidence": { "require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"] },
+"acceptance_tests": { "paths": ["tests/*"], "run": "uv run pytest -q {test}", "passed": "[1-9][0-9]* passed", "config": ["*conftest.py", "*pyproject.toml"] },
 "sandbox": { "builder": true },
 "second_opinion": { "risks": ["medium", "high"] },
 "decisions": { "write": true }
@@ -397,6 +437,6 @@ After a few weeks, `factory stats` shows what each reviewer finds and what it co
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
 An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
-`evidence` came with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
+`acceptance_tests` came with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
 `decisions` came with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits`
 and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

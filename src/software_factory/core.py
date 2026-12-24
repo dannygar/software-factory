@@ -36,6 +36,7 @@ TRANSITIONS = {
 }
 
 RISKS = ("low", "medium", "high")
+WRITERS = ("builder", "tester")  # the agents that change files, in the sandbox when that's on
 PROOF = ("built", "tested", "reviewed")  # what a criterion can need before a merge
 PROFILES = ("express", "standard", "thorough", "critical")  # how deep a job is worked on, least first
 
@@ -190,7 +191,8 @@ class Models:
         # These run before intake has rated the risk, so they can't have a model for each.
         unrated = ["intake", "breakdown"]
         roles = [*unrated, *(["challenger"] if deep else []), *(["researcher"] if planners else []), "spec",
-                 *(["critic"] if planners else []), "builder",
+                 *(["critic"] if planners else []), *(["tester"] if config["acceptance_tests"]["run"] else []),
+                 "builder",
                  *(f"reviewer-{name}" for name in route(config, list(config["surface_reviewers"]),
                                                         next(iter(config["second_opinion"]["risks"]), ""))),
                  *(["refiner"] if deep else []), "approver"]

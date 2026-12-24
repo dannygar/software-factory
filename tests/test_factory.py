@@ -2767,7 +2767,7 @@ class TestEvidence:
         assert record["criteria"][0]["text"] == "It works on phones."
         report = "## Acceptance criteria\n- **AC-01**: met; files: `a.py`; tests: tests/a.py::b\n- AC-02: not met"
         evidence.built(record, report, "c1", ["a.py"], lambda name: name == "tests/a.py", lambda commit: [])
-        evidence.tested(record, "c1", [{"name": "py", "paths": ["*.py"]}], [{"name": "py", "ok": True}])
+        evidence.tested(record, "c1", [{"name": "py", "paths": ["*.py"]}], [{"name": "py", "ok": True}], {})
         evidence.reviewed(record, "## Acceptance criteria\n- AC-01: accepted\n- AC-02: rejected: too slow")
         assert evidence.gaps(record, evidence.KINDS)[0]["id"] == "AC-02"
         evidence.built(record, report, "c2", ["a.py"], lambda name: True, lambda commit: [])
@@ -2804,6 +2804,127 @@ class TestEvidence:
         assert "FR-009    no job" in evidence.report(changed)
         with pytest.raises(FactoryError, match="isn't on the base branch"):
             engine.trace("docs/none.md")
+
+
+class TestAcceptance:
+    """Tests by someone other than the builder. The demo's issue 101 has three criteria with a test each."""
+
+    FILE = "web/tests/orders.test.js"
+    SETTINGS = {**DEMO["acceptance_tests"], "paths": ["*/tests/*"], "run": ["npm", "test", "{test}"],
+                "passed": "passed", "config": ["*package.json"]}
+
+    def make(self, world, tmp_path, says=None):
+        engine = TestEvidence().make(world, tmp_path, says, acceptance_tests=self.SETTINGS)
+        engine.config["evidence"] = {"require": ["built", "tested", "reviewed"], "critical": []}
+        return engine
+
+    def ran(self, world):
+        return [call[2] for call in names(world, "agent") if call[2] in ("tester", "builder")]
+
+    def test_the_tests_come_first_fail_without_the_change_and_pass_with_it(self, world, tmp_path):
+        engine = self.make(world, tmp_path)
+        job = finish(engine, engine.run_issue(101, "ask"))
+        assert self.ran(world) == ["tester", "builder"]
+        record = evidence.load(engine.store, job["id"])
+        assert [test["failed_before"] for item in record["criteria"] for test in item["tests"]] == [True, None] * 3
+        assert record["criteria"][0]["tests"][0] == {"name": f"{self.FILE} > AC-01", "failed_before": True,
+                                                     "passed_at": record["commit"]}
+        assert "failed, as it should" in engine.store.read_file(job["id"], "round-1/tests-before.md")
+        assert f"{self.FILE} > AC-01: passed" in engine.store.read_file(job["id"], "round-1/checks.md")
+
+    def test_a_tester_that_touches_other_files_is_refused(self, world, tmp_path):
+        engine, restored = self.make(world, tmp_path), []
+        world.kinds = lambda *_: {self.FILE: "A", "web/src/orders.js": "M", "docs/new.md": "A"}
+        world.restore = lambda worktree, head, ignored: restored.append(head) or ""
+        job = run(engine, 101)
+        assert "you changed web/src/orders.js, docs/new.md" in job["error"] and self.ran(world) == ["tester"] * 2
+        assert restored == ["0" * 40]
+
+    def test_what_no_program_can_test_shows_as_a_gap(self, world, tmp_path):
+        def nothing(role, turn, report):
+            return "TESTS: NONE\n\n## Reason\nIt's only words." if role == "tester" else report
+        engine = self.make(world, tmp_path, nothing)
+        job = run(engine, 101)
+        assert job["stage"] == "needs-human" and "AC-01 has no proof yet: no test proves it." in job["waiting"]
+        shown = next(found for found in engine.snapshot()["jobs"] if found["id"] == job["id"])["proof"][0]
+        assert shown["untested"] == "It's only words." and shown["lacks"] == ["tested"]
+        assert "only words" not in str(names(world, "comment"))
+
+    def test_the_testers_commit_does_not_pass_for_the_builders_work(self, world, tmp_path):
+        engine, head = self.make(world, tmp_path), world.head
+        agent = world._agent
+
+        def idle(**call):
+            before = dict(world.heads)
+            done = agent(**call)
+            if call["role"] == "builder":
+                world.heads.update(before)
+            return done
+        world._agent = idle
+        job = run(engine, 101)
+        assert "nothing was committed" in job["error"] and head(job["worktree"]) == job["head"]
+
+    def test_a_test_that_passes_too_early_goes_back_once_and_proves_nothing(self, world, tmp_path):
+        engine = self.make(world, tmp_path)
+        world.passes = lambda name, without: not without or name.endswith("AC-02")
+        job = run(engine, 101)
+        assert self.ran(world) == ["tester", "tester", "builder"]
+        assert "AC-02 has no proof yet: no test proves it." in job["waiting"] and "AC-01" not in job["waiting"]
+
+    def test_a_changed_test_fails_the_round_and_changed_settings_come_to_a_person(self, world, tmp_path):
+        engine, agent = self.make(world, tmp_path), world._agent
+
+        def bend(**call):
+            if call["role"] == "builder":
+                world.contents = {} if self.ran(world).count("builder") else {self.FILE: "easier"}
+            return agent(**call)
+        world._agent = bend
+        files = world.changed
+        world.changed = lambda worktree: ([*files(worktree)[0], "web/package.json"], 42)
+        job = run(engine, 101)
+        assert self.ran(world) == ["tester", "builder", "builder"]
+        assert "The builder changed the acceptance tests" in [step["note"] for step in job["history"]]
+        assert job["waiting"] == "The builder changed how tests run: web/package.json."
+
+    def test_a_dispute_goes_to_the_tester_twice_and_then_to_a_person(self, world, tmp_path):
+        def dispute(role, turn, report):
+            return f"{report}\n\n## Disputed tests\nAC-01 asks for the wrong thing." if role == "builder" else report
+        engine = self.make(world, tmp_path, dispute)
+        world.passes = lambda name, without: False
+        job = run(engine, 101)
+        assert self.ran(world) == ["tester", "builder", "tester", "builder", "tester", "builder"]
+        assert job["stage"] == "needs-human" and "looked at that twice" in job["waiting"]
+
+    def test_one_test_runs_by_itself_on_the_code_without_the_change(self, tmp_path):
+        repo, folder = tmp_path / "repo", tmp_path / "place"
+        repo.mkdir()
+        git("init", "-q", "-b", "main", cwd=repo)
+        (repo / "shop.py").write_text("NAME = 'shop'\n", encoding="utf-8")
+        git("add", ".", cwd=repo)
+        git("commit", "-qm", "base", cwd=repo)
+        base = git("rev-parse", "HEAD", cwd=repo)
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_new.py").write_text(
+            "import pytest, shop\n\ndef test_total():\n    assert shop.TOTAL == 1\n\ndef test_name():\n"
+            "    assert shop.NAME\n\n@pytest.mark.skip\ndef test_later():\n    pass\n", encoding="utf-8")
+        (repo / "shop.py").write_text("NAME = 'shop'\nTOTAL = 1\n", encoding="utf-8")
+        git("add", ".", cwd=repo)
+        git("commit", "-qm", "change", cwd=repo)
+        ours, processes = Git(Processes(), "main", repo), Processes()
+        assert ours.kinds(repo, base) == {"shop.py": "M", "tests/test_new.py": "A"}
+        assert list(ours.blobs(repo, ["tests/test_new.py", "gone.py"])) == ["tests/test_new.py"]
+        config = complete({"acceptance_tests": {"paths": ["tests/*"], "passed": "[1-9][0-9]* passed", "run": [
+            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "{test}"]}})
+        checks = Checks(processes, config, lambda: {**os.environ, "PYTHONPATH": "."}, repo, repo)
+
+        def passes(place, name):
+            test = f"tests/test_new.py::{name}"
+            return checks.test(job_id="1", worktree=place, name=test, log=tmp_path / "log")["ok"]
+        ours.lay_out(folder, base, "main", ["tests/test_new.py"])
+        assert [passes(folder, name) for name in ("test_total", "test_name", "test_later")] == [False, True, False]
+        assert [passes(repo, name) for name in ("test_total", "test_later", "test_gone")] == [True, False, False]
+        ours.drop(folder)
+        assert not folder.exists() and "place" not in git("worktree", "list", cwd=repo)
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")

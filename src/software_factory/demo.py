@@ -13,7 +13,7 @@ import uuid
 import zlib
 from pathlib import Path
 
-from .core import FactoryError, Stopped, matches
+from .core import WRITERS, FactoryError, Stopped, matches
 from .evidence import SOURCE
 from .hve import ROLES, Skill, notes
 from .project import complete
@@ -95,6 +95,8 @@ TOUR = {
     "hve": {"rpi": True, "folder": ""},
     "execution": {**DEMO["execution"], "profile": "auto"},
     "evidence": {"require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"]},
+    "acceptance_tests": {**DEMO["acceptance_tests"], "paths": ["*/tests/*"], "passed": "passed",
+                         "run": ["npm", "test", "--", "{test}"]},
     "limits": {"job_credits": 220, "day_credits": 6000, "job_minutes": 480},
     "second_opinion": {"risks": ["medium", "high"]},
     "preview": {**DEMO["preview"], "run": ["demo"]},
@@ -201,6 +203,8 @@ class DemoWorld:
         self.answers = False  # whether the builder answers comments by itself
         self.spent: dict[str, float] = {}
         self.sizes: dict[int, int] = {}  # how many lines a job changes
+        self.contents: dict[str, str] = {}  # what someone changed in an acceptance test, by its file
+        self.passes = lambda name, without: not without  # whether an acceptance test passes, also without the change
 
     def _pause(self, job_id: str, factor: float = 1.0) -> None:
         end = time.monotonic() + self.delay * factor
@@ -371,6 +375,18 @@ class DemoWorld:
     def has(self, worktree, name):
         return True
 
+    def kinds(self, worktree, commit):
+        return {self._test_file(self._number(str(worktree))): "A"}
+
+    def blobs(self, worktree, names):
+        return {name: self.contents.get(name, "as written") for name in names}
+
+    def lay_out(self, folder, commit, source, names):
+        self.calls.append(("lay out", folder.name, tuple(names)))
+
+    def drop(self, folder):
+        pass
+
     def touched(self, worktree, commit):
         return self.changed(worktree)[0]
 
@@ -433,7 +449,7 @@ class DemoWorld:
         number = self._number(job_id)
         prompt = Path(prompt_file).read_text(encoding="utf-8")
         turn = int(prompt.split("- Round: ")[1].split("\n")[0])
-        if role == "builder":
+        if role in WRITERS:
             worktree = str(cwd)
             with self.lock:
                 self.heads[worktree] = f"{int(self.heads.get(worktree, '0'), 16) + number * 1000 + 1:040x}"
@@ -498,6 +514,11 @@ class DemoWorld:
                     f"## Acceptance criteria\n- AC-01{self._sources(number)}: The change is visible where the issue "
                     "asks.\n"
                     "- AC-02: Existing behavior stays the same.\n- AC-03: New behavior has a test.")
+        if role == "tester":
+            # The riskiest job has one criterion that no program can test, for a person to decide about.
+            return ("TESTS: READY\n\n## Summary\n- One test for each thing that the plan promises.\n\n## Tests\n"
+                    + "\n".join(f"- {name}: none: It needs a real mailbox." if (number, name) == (103, "AC-02") else
+                                f"- {name}: {self._test_file(number)} > {name}" for name in self._criteria(number)))
         if role == "builder":
             return (f"STATUS: READY\n\n## Summary\n- Round {turn}: {title}.\n- Added a test.\n\n"
                     f"## Acceptance criteria\n{self._claims(number)}\n\n"
@@ -519,10 +540,12 @@ class DemoWorld:
         found = list(dict.fromkeys(SOURCE.findall(self.issues[number]["body"])))
         return f" ({', '.join(found)})" if found else ""
 
-    def _claims(self, number):
+    def _test_file(self, number):
         file = self._files(number)[0]
-        test = f"{file.split('/')[0]}/tests/{Path(file).stem}.test.js > shows it"
-        # The riskiest job has one criterion without a test, for a person to decide about.
+        return f"{file.split('/')[0]}/tests/{Path(file).stem}.test.js"
+
+    def _claims(self, number):
+        file, test = self._files(number)[0], f"{self._test_file(number)} > shows it"
         return "\n".join(f"- {name}: met; files: {file}{'' if (number, name) == (103, 'AC-02') else f'; tests: {test}'}"
                          for name in self._criteria(number))
 
@@ -548,6 +571,16 @@ class DemoWorld:
         log.write_text(text + "\n", encoding="utf-8")
         ran = [check["name"] for check in self.config["checks"] if any(matches(name, check["paths"]) for name in files)]
         return [{"name": name, "ok": ok, "seconds": 3, "tail": text} for name in ran or ["web"]]
+
+    def setup(self, **_):
+        pass
+
+    def test(self, *, job_id, worktree, name, log):
+        ok = self.passes(name, worktree.name.endswith("-without"))
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(f"{name}: {'1 passed' if ok else 'failed'}\n")
+        return {"name": name, "ok": ok, "seconds": 1, "tail": "1 passed" if ok else "Expected it to be there."}
 
     # Deploys
 
