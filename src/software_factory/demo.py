@@ -5,9 +5,12 @@ Nothing here leaves the machine. Issue numbers pick the story each job tells.
 
 from __future__ import annotations
 
+import re
+import struct
 import threading
 import time
 import uuid
+import zlib
 from pathlib import Path
 
 from .core import FactoryError, Stopped
@@ -86,6 +89,58 @@ DOCUMENTS = {
 }
 
 
+# What `factory serve --demo` turns on, so that every step can be seen. The tests start from less.
+TOUR = {
+    "hve": {"rpi": True, "folder": ""},
+    "limits": {"job_credits": 220, "day_credits": 6000},
+    "second_opinion": {"risks": ["medium", "high"]},
+    "preview": {**DEMO["preview"], "run": ["demo"]},
+    "copilot_review": {**DEMO["copilot_review"], "on": True},
+}
+
+
+def tour(world: DemoWorld) -> None:
+    """Give the demo's jobs something for each step to deal with."""
+    world.answers = True
+    world.remarks = {301: [[{
+        "id": "T1", "thread": True, "path": "web/src/orders.js", "line": 42, "copilot": True, "answered": False,
+        "author": "copilot-pull-request-reviewer",
+        "text": "This shows the time in UTC. People will read it as their own time."}]]}
+    world.issues[107] = {
+        **world.issues[106], "number": 107, "title": "Share a photo from the gallery", "comments": [],
+        "body": "A link to the photo that is open.", "labels": list(world.issues[106]["labels"]),
+        "url": f"https://github.com/{world.config['repo']}/issues/107"}
+    world.blocked = {107: [102]}
+
+
+def drawing(width: int, height: int, seed: int) -> bytes:
+    """A page as simple as a picture can be, for the demo: a header, some cards and a button."""
+    page = min(width, 390) if width < 600 else width
+    paper, ink, card, accent = (250, 249, 245), (60, 58, 50), (232, 229, 220), (245, 193, 30)
+    columns = 1 if page < 600 else 3
+    gap = 16
+    side = (page - gap * (columns + 1)) // columns
+
+    def color(x: int, y: int) -> tuple[int, int, int]:
+        if x >= page:
+            return 255, 255, 255
+        if y < 56:
+            return ink
+        if 72 <= y < 84 and gap <= x < gap + 120 + seed % 5 * 20:
+            return ink
+        if y >= 100 and (y - 100) % 176 < 160 and (x - gap) % (side + gap) < side and x >= gap and y < 100 + 176 * 3:
+            return card
+        if 650 <= y < 690 and gap <= x < gap + 140:
+            return accent
+        return paper
+    rows = b"".join(b"\0" + bytes(part for x in range(width) for part in color(x, y)) for y in range(height))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
 def demo_skills() -> dict[str, Skill]:
     """Stand-ins, because the demo has to work without HVE Core."""
     return {role: Skill(name, {"SKILL.md": f"The demo's stand-in for {name}.\n"}, notes(role))
@@ -139,6 +194,8 @@ class DemoWorld:
         self.copilot_says: list[list[dict]] = []
         self.reviewed_heads: set[str] = set()
         self.no_copilot = ""
+        self.remarks: dict[int, list[list[dict]]] = {}  # the same as copilot_says, but for one PR
+        self.answers = False  # whether the builder answers comments by itself
         self.spent: dict[str, float] = {}
 
     def _pause(self, job_id: str, factor: float = 1.0) -> None:
@@ -228,7 +285,8 @@ class DemoWorld:
     def ask_copilot(self, number, effort):
         self.calls.append(("copilot", number, effort))
         self.reviewed_heads.add(self.prs[number]["head"])
-        self.talk.setdefault(number, []).extend(self.copilot_says.pop(0) if self.copilot_says else [])
+        says = self.remarks.get(number) or self.copilot_says
+        self.talk.setdefault(number, []).extend(says.pop(0) if says else [])
         return self.no_copilot, False
 
     def copilot_reviewed(self, number, head):
@@ -369,6 +427,11 @@ class DemoWorld:
             with self.lock:
                 self.heads[worktree] = f"{int(self.heads.get(worktree, '0'), 16) + number * 1000 + 1:040x}"
         body = self._story(role, number, turn, len(self.issues[number]["comments"]))
+        asked = extra_dir / f"round-{turn - 1}" / "comments.md"
+        if role == "builder" and self.answers and asked.is_file():
+            names = re.findall(r"^## (C\d+),", asked.read_text(encoding="utf-8"), re.M)
+            body += "\n\n## Pull request comments\n" + "\n".join(
+                f"- {name}: fixed. It uses the reader's own time zone now." for name in names)
         log.write_text(f"[demo] {role} on {model}\n<<<REPORT\n{body}\nREPORT>>>\n", encoding="utf-8")
         credits = {"builder": 41.5, "spec": 12.0, "researcher": 7.3, "critic": 5.8, "approver": 6.2,
                    "intake": 4.1}.get(role, 2.4)
@@ -427,6 +490,17 @@ class DemoWorld:
         return ("DECISION: APPROVE\n\n## Summary\n- Meets the spec.\n- Tests and reviews pass.\n\n"
                 "## Risk\nSmall and easy to revert.\n\n## Next steps\n"
                 "- Show the same hint on the wishlist page")
+
+    # The page
+
+    def take(self, *, job_id, worktree, folder, log):
+        self._pause(job_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        for width in (1280, 390):
+            shown = 520 if width == 390 else width  # as a real browser does it
+            (folder / f"start-{width}.png").write_bytes(drawing(shown, 720, self._number(job_id)))
+        log.write_text("[demo] Listening\n", encoding="utf-8")
+        return []
 
     # Checks
 

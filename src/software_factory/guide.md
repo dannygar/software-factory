@@ -304,6 +304,23 @@ urllib.request.urlopen(request, timeout=30)
   `## ` section with open tasks becomes a job.
 - Any other file goes to the `breakdown` agent, and a person accepts its proposal. It proposes at most 20 jobs.
 
+## Turn on what came later
+
+`factory init` gives new projects all of these. An older project keeps working as it did and gets each one when you add it
+to `factory/config.json`:
+
+```json
+"limits": { "job_credits": 2000, "day_credits": 6000 },
+"sandbox": { "builder": true },
+"second_opinion": { "risks": ["medium", "high"] },
+"decisions": { "write": true }
+```
+
+Run `factory doctor --sandbox` before the first job with the sandbox. `preview`, `copilot_review` and `notify` need a choice
+of yours, so they're off everywhere until you set them up.
+
+After a few weeks, `factory stats` shows what each reviewer finds and what it costs.
+
 ## The rest
 
 `concurrency` (2 jobs at once), `max_rounds` (3 builds before a person is asked), `base_branch`, `labels`, `ci`
@@ -312,5 +329,6 @@ urllib.request.urlopen(request, timeout=30)
 
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
-An older version refuses settings it doesn't know. Before you go back to one, remove those that came later: `decisions` came
-with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits` and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.
+An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
+`decisions` came with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits`
+and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

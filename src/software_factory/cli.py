@@ -12,9 +12,9 @@ import threading
 import webbrowser
 from pathlib import Path
 
-from . import __version__, client, hve, sandbox
+from . import __version__, client, hve, sandbox, stats
 from .core import FINISHED, SECOND_OPINION, FactoryError, InstanceLock, Models, Store, matches
-from .demo import DEMO, DemoWorld, demo_skills
+from .demo import DEMO, TOUR, DemoWorld, demo_skills, tour
 from .deploy import Deployer
 from .engine import Engine
 from .preview import Preview, browser
@@ -37,6 +37,7 @@ HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
   factory add --issue 53    build an issue, starting the factory if needed
   factory add --spec FILE   build a Spec Kit tasks.md, or break down a BRD or PRD
   factory status            list the jobs
+  factory stats             what jobs cost, where they fail, and what each reviewer finds
   factory tell JOB --text-file FILE
                             tell a stopped job what to do, and try again
   factory stop              stop a factory that runs in the background
@@ -64,11 +65,12 @@ def build(found: Project) -> Engine:
 
 def build_demo() -> tuple[Engine, Path]:
     root = Path(tempfile.mkdtemp(prefix="software-factory-demo-"))
-    config = {**DEMO, "hve": {"rpi": True, "folder": ""}}
+    config = {**DEMO, **TOUR}
     world = DemoWorld(config, delay=2.5)
+    tour(world)
     engine = Engine(config, Store(root), briefs=load_briefs(None), processes=world.processes, git=world, github=world,
                     agents=world, checks=world, deployer=world, worktree_root=root / "worktrees",
-                    skills=demo_skills(), hve="demo stand-in", demo=True)
+                    skills=demo_skills(), hve="demo stand-in", preview=world, demo=True)
     engine.poll_seconds = 3.0
     return engine, root
 
@@ -199,6 +201,14 @@ def status(_args) -> int:
         note = job["error"] or job["waiting"] or ("waits for today's credits" if job["hold"] else going)
         line = f"{job['id']:<46} {job['stage']:<14} round {job['round']}  {credits:7.1f} credits  {note}"
         print(line.splitlines()[0])
+    return 0
+
+
+def show_stats(args) -> int:
+    if args.days is not None and args.days < 1:
+        raise FactoryError("--days needs a whole number, 1 or more.")
+    found = stats.collect(Store(project().state), args.days)
+    print(json.dumps(found, indent=2) if args.json else stats.report(found))
     return 0
 
 
@@ -436,6 +446,10 @@ def main() -> int:
     adder.add_argument("--body-file", type=Path, help="UTF-8 file that describes the new issue")
     adder.add_argument("--deploy", help="ask, none, all, or environment names separated by commas")
     adder.set_defaults(run=lambda args: add_spec(args) if args.spec else add(args))
+    counter = commands.add_parser("stats", help="what jobs cost, and where they fail")
+    counter.add_argument("--days", type=int, help="only jobs that began in the last so many days")
+    counter.add_argument("--json", action="store_true", help="the numbers as JSON")
+    counter.set_defaults(run=show_stats)
     teller = commands.add_parser("tell", help="tell a job's agent what to do")
     teller.add_argument("job", help="the job's name, as `factory status` shows it")
     teller.add_argument("--text-file", type=Path, required=True, help="UTF-8 file with your instructions")

@@ -2,7 +2,7 @@
 
 Describe a change in a sentence. AI agents write the spec, build it, test it, review it and open the pull request. You decide what gets merged and deployed.
 
-![The dashboard: four jobs waiting for a person, each shown as a line of stops from intake to production](docs/dashboard.png)
+![The dashboard: five jobs that need a person, each shown as a line of stops from intake to production. One stopped at its credit limit, one has a question, and three are waiting for a decision](docs/dashboard.png)
 
 - [What it is](#what-it-is)
 - [Install](#install)
@@ -64,7 +64,9 @@ uv tool install git+https://github.com/dannygar/software-factory
 factory serve --demo
 ```
 
-The demo opens the real dashboard with pretend work, so you can try every button. It touches nothing.
+The demo opens the real dashboard with pretend work, so you can try every button. It touches nothing. Choose **Start the
+queue** and watch: one job gets comments on its pull request, one reaches its credit limit, one needs your decision, one
+has a question, and one waits for another.
 
 ## Start a new project
 
@@ -161,16 +163,17 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | Add something to a job that is already running | **Follow-ups** in the job's details |
 | Tell a stopped or stuck agent what to do | Open the job in the dashboard, or `factory tell <job> --text-file <file>`. See [Help a job that is stuck](#help-a-job-that-is-stuck) |
 | Choose AI models for each stop | **Models** in the dashboard |
+| See what jobs cost, and what each reviewer finds | **Stats** in the dashboard, or `factory stats` |
 | Hear when a job needs you | **Notify me** in the dashboard, or [a command of your own](#limits-and-notifications) |
 | Stop it | `factory stop`. Jobs keep their progress |
 | Upgrade it | `factory stop` in each project where it's running, then `uv tool upgrade software-factory` |
-| Go back to an earlier version | `factory stop`, then `uv tool install --force git+https://github.com/dannygar/software-factory@v0.1.0` with the [version](https://github.com/dannygar/software-factory/tags) you want. Leave out `@v0.1.0` to get the newest again |
+| Go back to an earlier version | Remove the settings it doesn't know, which `factory guide` lists at its end. Then `factory stop`, and `uv tool install --force git+https://github.com/dannygar/software-factory@v0.1.0` with the [version](https://github.com/dannygar/software-factory/tags) you want. Leave out `@v0.1.0` to get the newest again |
 
 ### Inside a job
 
 The dashboard shows one line for each job. Choose a job to open its details:
 
-![A job's details: the deploy choices, then a bar with its five phases, where Follow-up needs you. Review is open and shows what each reviewer and the approver said in round 3. The flow diagram of each round starts below](docs/job.png)
+![A job's details: the deploy choices, then a bar with its five phases, where Follow-up needs you. Review is open. It shows pictures of the page at desktop and phone width, then what each reviewer said in round 2](docs/job.png)
 
 - **What it needs from you:** answer a question, approve, send it back, try again or deploy. While a job is running, you
   can stop it here.
@@ -244,6 +247,17 @@ The last two are off until you set them up. `factory guide` explains all three.
 **Comments that people write on the pull request count too**, when they may write to the repository. The builder fixes or
 declines each one, and the factory replies with its answer. A comment by a person that it declined comes to you. While a
 job waits for you, **Address the comments** sends the open ones to the builder.
+
+### See what works
+
+**Stats** adds up every saved job: what merged jobs cost, how many pass the checks in round one, how often each reviewer
+asks for changes, and why jobs came to you. Look there before you change a model. A reviewer that never finds anything
+may not be worth its credits, and one on a cheaper model may find as much.
+
+![Stats in the dashboard: how many jobs merged, their credits, how many passed the checks in round one, and how often each reviewer asked for changes](docs/stats.png)
+
+`factory stats` prints the same, also while the factory is stopped. `--days 30` looks at the last month only, and `--json`
+gives you the numbers.
 
 ### Decisions and order
 
@@ -400,6 +414,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `tools.py` | git, GitHub, Copilot and the checks |
 | `specs.py` | Cuts a `tasks.md`, BRD or PRD into parts |
 | `hve.py` | Finds HVE Core's RPI skills and hands them to the agents |
+| `stats.py` | Adds up saved jobs |
 | `preview.py` | Runs a branch's app and takes pictures of it |
 | `sandbox.py` | What the builder's commands may reach, and the proof that it holds |
 | `deploy.py` | Deployment |
