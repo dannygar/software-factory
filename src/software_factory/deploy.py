@@ -5,9 +5,11 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import posixpath
+import re
 import shutil
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .core import FactoryError, matches
 from .project import fill, placeholders
@@ -16,6 +18,9 @@ from .tools import Git, Processes, program, venv_python
 
 # Beside each copied azd .env: how it was before the deploy.
 BEFORE = ".env.before"
+# Programs that are given a script to run, and how those scripts end.
+RUNNERS = re.compile(r"python[\d.]*|pwsh|powershell|node|bash|sh|zsh|ruby|perl", re.I)
+SCRIPTS = (".ps1", ".py", ".sh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl")
 
 
 def is_azd(name: str) -> bool:
@@ -77,6 +82,33 @@ def over_limits(target: str, limits: dict, found: dict | None, before: dict | No
             wrong.append(f"{name} of {target} went from {old:g} to {value:g}, up by more than "
                          f"{limit['max_increase']:g}")
     return wrong
+
+
+def scripts(config: dict) -> list[str]:
+    """The project's files that the deploy commands run, as far as the commands name them outright."""
+    found = set()
+    for target in config["deploy"]["targets"]:
+        verify, back = target.get("verify", {}), target.get("rollback", {})
+        for command in (*map(target.get, ("before", "run", "after")), verify.get("run"), verify.get("metrics"),
+                        back.get("run")):
+            name = _script(command) if command else ""
+            path = posixpath.normpath(name.replace("\\", "/"))
+            if name and "{" not in name and not path.startswith(("/", "~", "../")) and not PureWindowsPath(name).drive:
+                found.add(path)
+    return sorted(found)
+
+
+def _script(command: list[str]) -> str:
+    """The script that a command starts, or nothing when it runs a program or code of its own."""
+    first, *rest = command
+    if first != "{python}" and not RUNNERS.fullmatch(PureWindowsPath(first).stem):
+        return first if "/" in first or "\\" in first else ""
+    for part in rest:
+        if part.lower() in ("-c", "-m", "-command"):
+            return ""
+        if part.lower().endswith(SCRIPTS):
+            return part
+    return ""
 
 
 class Deployer:

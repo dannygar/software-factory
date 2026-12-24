@@ -55,6 +55,8 @@ PASSING = re.compile("|".join((
     r"error connecting to \S+", r"dial tcp \S+", r"TLS handshake timeout",  # GitHub CLI
     r"HTTP 50[234]\b", r"API rate limit exceeded", r"secondary rate limit",  # GitHub's API, through GitHub CLI
     r"Could not resolve host", r"Failed to connect to \S+", r"requested URL returned error: 50[234]")), re.I)  # git
+# All that a checkout may set for itself. Sparse checkouts need these.
+OWN_SETTINGS = {"core.sparsecheckout", "core.sparsecheckoutcone", "index.sparse", "core.bare"}
 READS = (("issue", "view"), ("issue", "list"), ("pr", "view"), ("pr", "list"), ("pr", "checks"), ("run", "view"))
 
 
@@ -269,6 +271,27 @@ def home_of(worktree: Path) -> Path:
     return Path(worktree).parent / "_copilot" / Path(worktree).name
 
 
+def setup_trouble(command: list[str]) -> str:
+    """Why a ``setup`` command that changes git's settings can't stay, or nothing."""
+    if Path(command[0]).stem.lower() != "git" or "config" not in command:
+        return ""
+    given = command[command.index("config") + 1:]
+    words = [part for part in given if not part.startswith("-")]
+    if words[:1] == ["set"]:
+        words = words[1:]
+    if len(words) < 2 or "." not in words[0]:
+        return ""  # it reads or removes a setting
+    name, value = words[:2]
+    if "--worktree" in given and name.lower() not in OWN_SETTINGS:
+        return (f"`setup` sets {name} for a job's own checkout. The factory's git refuses a checkout with such "
+                "settings, so every job would stop. Take that command out.")
+    outside = value.startswith(("{main}", "/", "~")) or Path(value).is_absolute()
+    if name.lower() == "core.hookspath" and not outside:
+        return (f"`setup` points {name} at {value}, in the job's checkout. An agent can change the hooks there, and "
+                "the factory's own git would run them. Take that command out, and run what the hooks do in `checks`.")
+    return ""
+
+
 class Git:
     def __init__(self, processes: Processes, base: str, repo: Path):
         self.processes, self.repo, self.base = processes, Path(repo), base
@@ -312,10 +335,9 @@ class Git:
             raise FactoryError(f"{worktree} isn't a checkout of this repository any more: its .git file is missing or "
                                "was changed. Look at it before you delete it.")
         if self._own_settings and (data / "config.worktree").is_file():
-            # Copilot's sandbox lets a builder write this one. Sparse checkouts need it, but only for these.
+            # Copilot's sandbox lets a builder write this one.
             names = self("config", "--file", str(data / "config.worktree"), "--name-only", "--list", check=False)
-            other = set(names.lower().split()) - {"core.sparsecheckout", "core.sparsecheckoutcone", "index.sparse",
-                                                  "core.bare"}
+            other = set(names.lower().split()) - OWN_SETTINGS
             if other:
                 raise FactoryError(f"Something set {', '.join(sorted(other))} in {data / 'config.worktree'}, which git "
                                    "would follow. Look at it before you go on.")
@@ -347,6 +369,14 @@ class Git:
             # The tree's id changes with anything in it, so this is read again only then.
             self._folders[tree] = {name: self("show", f"{tree}:{name}") for name in names}
         return dict(self._folders[tree])
+
+    def lost(self, names: list[str]) -> list[str]:
+        """Which files a checkout of the base branch lacks. Ignored ones don't count: a build or a link brings them."""
+        fold = str.lower if os.name == "nt" else str
+        there = set(map(fold, self("ls-tree", "-r", "--name-only", "-z", self.upstream).split("\0")))
+        missing = [name for name in names if fold(name) not in there]
+        ignored = self("check-ignore", "--", *missing, check=False).splitlines() if missing else []
+        return [name for name in missing if name not in ignored]
 
     def documents(self) -> list[str]:
         """The Markdown files on the base branch."""
