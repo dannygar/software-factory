@@ -391,9 +391,9 @@ class Store:
 
     def files(self, job_id: str) -> list[dict]:
         folder = self.folder(job_id)
-        # skills/ and decisions/ hold what an agent was told to read, not what the job wrote.
+        # skills/, decisions/ and repos/ hold what an agent was told to read, not what the job wrote.
         found = [p for p in folder.rglob("*") if p.is_file() and p.suffix in (".md", ".log", ".png")
-                 and p.relative_to(folder).parts[0] not in ("skills", "decisions")]
+                 and p.relative_to(folder).parts[0] not in ("skills", "decisions", "repos")]
         found.sort(key=lambda p: p.stat().st_mtime)
         return [{"name": p.relative_to(folder).as_posix(), "size": p.stat().st_size} for p in found]
 

@@ -16,9 +16,9 @@ from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import __version__, client, evidence, hve, lessons, sandbox, specs, stats, workers
+from . import __version__, client, evidence, features, hve, lessons, sandbox, specs, stats, workers
 from .core import FINISHED, PROFILES, SECOND_OPINION, FactoryError, InstanceLock, Models, Store, matches
-from .demo import DEMO, TOUR, DemoWorld, demo_skills, tour
+from .demo import DEMO, TOUR, DemoWorld, demo_skills, seed_feature, tour
 from .deploy import Deployer
 from .engine import Engine
 from .preview import Preview, browser
@@ -84,6 +84,7 @@ def build_demo() -> tuple[Engine, Path]:
     world = DemoWorld(config, delay=2.5)
     other = SimpleNamespace(agents=world, checks=world, preview=world, processes=world.processes)
     tour(world)
+    seed_feature(root)
     engine = Engine(config, Store(root), briefs=load_briefs(None), processes=world.processes, git=world, github=world,
                     agents=world, checks=world, deployer=world, worktree_root=root / "worktrees",
                     skills=demo_skills(), hve="demo stand-in", preview=world, demo=True,
@@ -348,7 +349,8 @@ def trace(args) -> int:
         if full.is_relative_to(found.root.resolve()):
             path = full.relative_to(found.root.resolve()).as_posix()
     path = specs.clean_path(path)
-    result = evidence.trace(store, path, Git(Processes(), found.config["base_branch"], found.root).base_file(path))
+    result = evidence.trace(store, path, Git(Processes(), found.config["base_branch"], found.root).base_file(path),
+                            features.stores(found.state, path))
     print(json.dumps(result, indent=2) if args.json else evidence.report(result))
     return 0
 
@@ -573,6 +575,22 @@ def doctor(args) -> int:
             ". Its sandbox wasn't tested with this Copilot, so run `factory doctor --sandbox`")
         return (f"{said.get('copilot_version')}, {given['slots']} at once{proven}"
                 f"{f'. Left there: {left}. A running factory removes that' if left else ''}")
+
+    def other(name):
+        place = (found.root / config["repos"][name]).resolve()
+        if not place.is_dir():
+            raise FactoryError(f"{place} isn't there. Clone the repository, or correct the path.")
+        repo = Project.load(place).config["repo"]
+        ask = "{visibility, push: .permissions.push}"
+        ours, theirs = (json.loads(version("gh", "api", f"repos/{one}", "--jq", ask))
+                        for one in (config["repo"], repo))
+        if not theirs["push"]:
+            raise FactoryError(f"The signed-in gh account can't push to {repo}.")
+        if ours["visibility"] != theirs["visibility"]:
+            raise FactoryError(f"{repo} is {theirs['visibility']} and {config['repo']} is {ours['visibility']}. A "
+                               "feature can only span repositories with the same visibility.")
+        return f"{repo}, {theirs['visibility']}, {place}"
+    settings += [(f"Repository {name}", lambda name=name: other(name)) for name in config["repos"]]
     git = Git(Processes(), config["base_branch"], found.root)
     settings += [(f"Worker {given['name']}", lambda given=given: there(given)) for given in config["workers"]]
     settings += [(f"Linked folder {link}", lambda link=link: folder(found.main / link))

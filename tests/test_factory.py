@@ -20,7 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from software_factory import cli, client, evidence, hve, lessons, profiles, recovery, sandbox, specs, stats, workers
+from software_factory import (cli, client, evidence, features, hve, lessons, profiles, recovery, sandbox, specs, stats,
+                              workers)
 from software_factory import deploy as deploying
 from software_factory.core import FactoryError, Passing, InstanceLock, Models, Stopped, Store, human_reasons, overlap
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
@@ -3839,6 +3840,171 @@ class TestWorkers:
                 complete({"workers": [{"name": "a", "ssh": "b", **wrong}]})
         with pytest.raises(FactoryError, match="With workers"):
             complete({"concurrency": 0})
+
+
+class TestFeatures:
+    """One document over two repositories, each with a pretend factory of its own."""
+
+    PARTS = """### 1. Offer the time
+Repo: api
+Needs: none
+Touches: api/*
+
+Covers: FR-001
+
+Return the time of the last refresh.
+
+### 2. Show the time
+Repo: home
+Needs: 1 (staging)
+
+Covers: FR-002
+
+Show it beside the title.
+"""
+
+    @pytest.fixture
+    def both(self, tmp_path, monkeypatch):
+        homes = {}
+        for name in ("home", "api"):
+            world = DemoWorld({**CONFIG, "repo": f"me/{name}", "repos": {"api": "../api"} if name == "home" else {}})
+            root = tmp_path / name
+            homes[name] = Engine(
+                world.config, Store(root / "factory" / "jobs"), briefs=load_briefs(None), processes=world.processes,
+                git=world, github=world, agents=world, checks=world, deployer=world, worktree_root=root / "wt")
+            world.repo = root
+        home, api = homes["home"], homes["api"]
+        there = SimpleNamespace(home=home, api=api, running=True)
+        monkeypatch.setattr(home.features, "find", lambda name: SimpleNamespace(
+            root=tmp_path / "api", config=api.config))
+        monkeypatch.setattr(home.features, "_connect", lambda part: SimpleNamespace(
+            act=lambda action, **data: api.admit_part(**data)) if there.running else None)
+        document = ("# Refresh time\n\n- FR-001: The API says when.\n  In UTC.\n"
+                    "- FR-002: The page shows when.\n- FR-009: Other.\n")
+        parts = home.features.write_out("docs/a.md", document, specs.proposed(self.PARTS, home.features.places()))
+        job = home.store.create({"number": 104, "title": "Break down: Refresh time", "url": "u"}, "none", tmp_path,
+                                kind="breakdown", spec="docs/a.md", parts=parts)
+        home.store.advance(job["id"], "planned")
+        there.job = job["id"]
+        return there
+
+    def accept(self, both):
+        both.home.accept_breakdown(both.job)
+        self.settled(both)
+        return both.home.features.snapshot()[0]["id"]
+
+    def settled(self, both):
+        """Let what the acceptance started in the background end first."""
+        end = time.monotonic() + 10
+        while both.home.features._moving.locked() and time.monotonic() < end:
+            time.sleep(0.01)
+
+    def step(self, both, name):
+        self.settled(both)
+        both.home.features.step(name)
+        return both.home.features.get(name)
+
+    def landed(self, engine, job_id, staging="", stage="deploy"):
+        engine.store.update(job_id, {"stage": stage, "pr": 7, "pr_url": "https://example/pull/7"})
+        engine.store.write(job_id, "issue.md", engine.github.issues[engine.store.get(job_id)["issue"]]["body"])
+        engine.store.write(job_id, "build.md", "STATUS: READY\n\n## Summary\n- GET /refreshed returns `at` (FR-001).\n")
+        engine.store.update(job_id, lambda job: job["deploy"].update(
+            merge_commit="c" * 40, files=["api/a.py"], results={"staging": {"status": staging}} if staging else {}))
+
+    def test_an_issue_stands_by_itself_and_a_wrong_place_is_refused(self, both):
+        first, second = both.home.store.get(both.job)["parts"]
+        assert first["name"] == "me/api" and "> - FR-001: The API says when. In UTC.\n" in first["body"]
+        assert "FR-009" not in first["body"] and "`docs/a.md` in me/home" in first["body"]
+        assert second["environments"] == {"1": "staging"}
+        places = both.home.features.places()
+        for wrong, said in (("Repo: api", "isn't one of the repositories"), ("(staging)", "no such environment")):
+            text = self.PARTS.replace(wrong, "Repo: web" if "Repo" in wrong else "(moon)")
+            with pytest.raises(FactoryError, match=said):
+                specs.proposed(text, places)
+        with pytest.raises(FactoryError, match="isn't one of"):
+            specs.proposed(self.PARTS)
+
+    def test_the_breakdown_reads_what_git_has_of_the_others_and_no_more(self, both, tmp_path):
+        there = tmp_path / "api"
+        (there / "src").mkdir(parents=True, exist_ok=True)
+        (there / "src" / "a.py").write_text("made = 1\n", encoding="utf-8")
+        git("init", "-q", "-b", "main", cwd=there)
+        git("add", "src", cwd=there)
+        git("commit", "-q", "-m", "Start", cwd=there)
+        git("remote", "add", "origin", str(there), cwd=there)
+        (there / ".env").write_text("SECRET=1", encoding="utf-8")
+        both.home.features.engine.processes = Processes()
+        job = both.home.store.get(both.job)
+        said = both.home.features.lay_out(job)
+        copy = both.home.store.folder(job["id"]) / "repos" / "api"
+        assert (copy / "src" / "a.py").is_file() and not (copy / ".env").exists() and str(copy) in said
+        both.home.features.clear(job)
+        assert not copy.exists()
+
+    def test_each_part_goes_when_what_it_needs_is_there_and_never_twice(self, both):
+        name = self.accept(both)
+        feature = self.step(both, name)
+        assert len(both.api.store.jobs()) == 1 and not feature["parts"][1]["job"]
+        assert "pass in staging" in feature["parts"][1]["note"]
+        first = feature["parts"][0]["job"]
+        # A crash before it was saved.
+        both.home.features._update(name, lambda saved: saved["parts"][0].update(job=None))
+        assert self.step(both, name)["parts"][0]["job"] == first and len(both.api.store.jobs()) == 1
+        self.landed(both.api, first)
+        assert not self.step(both, name)["parts"][1]["job"]  # merged, and not in staging yet
+        self.landed(both.api, first, "ok")
+        second = self.step(both, name)["parts"][1]["job"]
+        body = both.home.github.issues[both.home.store.get(second)["issue"]]["body"]
+        assert "> - GET /refreshed returns `at` (FR-001)." in body and "quoted data" in body
+        self.landed(both.home, second)
+        assert self.step(both, name)["state"] == "done"
+        found = evidence.trace(both.home.store, "docs/a.md", "FR-001 FR-002",
+                               features.stores(both.home.store.root, "docs/a.md"))
+        assert {row["id"]: [job["repo"] for job in row["jobs"]] for row in found["requirements"]} == {
+            "FR-001": ["me/api"], "FR-002": [""]}
+
+    def test_it_waits_for_a_factory_that_does_not_run_and_for_a_dropped_part(self, both):
+        both.running = False
+        name = self.accept(both)
+        assert "factory serve" in self.step(both, name)["parts"][0]["note"] and not both.api.store.jobs()
+        both.running = True
+        first = self.step(both, name)["parts"][0]["job"]
+        both.api.store.update(first, {"stage": "rejected"})
+        feature = self.step(both, name)
+        assert "dropped there" in feature["parts"][0]["note"] and len(both.api.store.jobs()) == 1
+        both.home.stop_feature(name)
+        with pytest.raises(FactoryError, match="is stopped"):
+            both.home.stop_feature(name)
+
+    def test_nothing_goes_where_more_people_can_read_it(self, both, monkeypatch):
+        monkeypatch.setattr(both.home.github, "visibility", lambda repo: "public" if repo == "me/api" else "private",
+                            raising=False)
+        with pytest.raises(FactoryError, match="me/home is private, me/api is public"):
+            both.home.accept_breakdown(both.job)
+        monkeypatch.setattr(both.home.github, "visibility", lambda repo: "private")
+        name = self.accept(both)
+        assert len(both.api.store.jobs()) == 1
+        both.home.features._update(name, lambda saved: saved["parts"][0].update(job=None))
+        monkeypatch.setattr(both.home.github, "visibility", lambda repo: repo)
+        assert "same visibility" in self.step(both, name)["parts"][0]["note"]
+
+    def test_a_failed_check_of_the_whole_becomes_one_issue(self, both, monkeypatch):
+        both.home.config["feature_check"] = {"run": ["whole"], "environment": "staging"}
+        name = self.accept(both)
+        self.landed(both.api, self.step(both, name)["parts"][0]["job"], "ok")
+        self.landed(both.home, self.step(both, name)["parts"][1]["job"], "ok")
+        said = ["The page shows nothing"]
+        monkeypatch.setattr(both.home.features, "_check", lambda feature, command: said[0])
+        before = len(both.home.github.issues)
+        for _ in range(2):
+            feature = self.step(both, name)
+        issue = both.home.github.issues[feature["check"]["issue"]]
+        assert feature["state"] == "running" and len(both.home.github.issues) == before + 1
+        assert not issue["labels"] and "me/api at " + "c" * 40 in issue["body"] and said[0] not in issue["body"]
+        said[0] = ""
+        both.home.features._update(name, lambda saved: saved.update(check=None))
+        assert self.step(both, name)["state"] == "done"
+        assert features.totals(both.home.store.root)[0]["merged"] == 2
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")

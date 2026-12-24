@@ -30,6 +30,8 @@ nothing.
   a test across them, and fixes what doesn't fit.
 - Keep each part small enough to review in one sitting, well under 1,500 changed lines. Use at most 20 parts, and as few
   as that allows. If the document names a first release or MVP, propose only that and leave the rest out.
+- When the task names other repositories, read them as you read this one, and say in each part where it belongs. Cut where
+  they meet: both sides need the same names, fields and formats, written out.
 - Keep the document's identifiers, such as `FR-001`, `NFR-002` and `AC-003`. Write each one out: no ranges.
 - Copy constraints and acceptance criteria into the part that has to meet them. Whoever builds a part reads it first.
 - Leave out what's already built, and say so.

@@ -439,6 +439,34 @@ account doesn't have that model, jobs go on without a second opinion and say so.
   code reviewer checks it. `factory init` turns this on; other projects only read until they set it.
 - A person always merges changes to that folder, because they steer every later agent.
 
+## One feature in several repositories
+
+```json
+"repos": { "api": "../orders-api", "web": "../orders-web" },
+"feature_check": { "run": "python checks/whole.py", "environment": "staging" }
+```
+
+`repos` belongs in the repository that holds your documents, the home. It names clones on this machine. Each one is set up
+with `factory init` and has a factory of its own.
+
+- Add a BRD or PRD as usual. An agent reads the base branch of every repository, and says for each part where it belongs. Before
+  you accept, you see the exact text of every issue. Until a part's turn comes, nothing is created in its repository.
+- The order keeps every repository working in between: first add to the one that provides something, then move those that use it,
+  then remove what's old. A part can wait until another has merged, or until it has passed in an environment.
+- Each part becomes a job in its own repository's factory, which decides by its own rules. The home can't approve, merge or deploy
+  there. That factory has to be running: when it isn't, the feature waits and says how to start it.
+- The next part gets what the ones before it delivered, as quoted data.
+- **All repositories need the same visibility**, because the parts carry text from one to the other. That's checked before the
+  breakdown and before each part. Two private repositories can still have different people: check that yourself.
+- When a part is dropped, the feature waits. Add its issue again in that repository, and it goes on.
+- **Hand over nothing more** stops the feature. Jobs that run go on, and nothing is undone.
+- Once every part has passed in the `environment` of `feature_check`, your command checks the whole. It runs in the home's checkout
+  with your own sign-ins. When it fails, one issue in the home says which versions were tested together. Without `feature_check`,
+  the feature is done when all parts have merged.
+
+The home's board shows every feature. `factory trace` and `factory stats` count all of its repositories, and `factory doctor`
+checks each one.
+
 ## Work on another machine
 
 ```json
@@ -603,8 +631,8 @@ to `factory/config.json`:
 "decisions": { "write": true }
 ```
 
-Run `factory doctor --sandbox` before the first job with the sandbox. `preview`, `copilot_review`, `notify` and `workers` need a
-choice of yours, so they're off everywhere until you set them up.
+Run `factory doctor --sandbox` before the first job with the sandbox. `preview`, `copilot_review`, `notify`, `workers` and `repos`
+need a choice of yours, so they're off everywhere until you set them up.
 
 After a few weeks, `factory stats` shows what each reviewer finds and what it costs.
 
@@ -617,6 +645,6 @@ After a few weeks, `factory stats` shows what each reviewer finds and what it co
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
 An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
-`workers` came with 0.4.1, `knowledge` with 0.4.0, `deploy.irreversible_paths` and `verify`, `steps` and `rollback` in a target with 0.3.3, `limits.report_credits` with 0.3.1, `recovery` and `retries` with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
+`repos` and `feature_check` came with 0.5.0, `workers` with 0.4.1, `knowledge` with 0.4.0, `deploy.irreversible_paths` and `verify`, `steps` and `rollback` in a target with 0.3.3, `limits.report_credits` with 0.3.1, `recovery` and `retries` with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
 `decisions` came with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits`
 and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

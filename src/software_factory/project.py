@@ -24,6 +24,8 @@ DEFAULTS = {
     "port": 0,
     "concurrency": 2,
     "workers": [],
+    "repos": {},
+    "feature_check": {"run": [], "environment": ""},
     "max_rounds": 3,
     "stall_minutes": 10,
     "worktree_root": "",
@@ -83,7 +85,7 @@ DEFAULTS = {
 FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox",
          "second_opinion", "preview", "copilot_review", "decisions", "execution",
          "evidence", "acceptance_tests",
-         "recovery", "retries", "knowledge")
+         "recovery", "retries", "knowledge", "feature_check")
 EVENTS = (*DEFAULTS["notify"]["on"], "finished")
 
 # What GitHub says a review costs on average, in credits. The real cost can't be read.
@@ -328,6 +330,14 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
     # Both read before anything is rated, so a project that chose a model for one has chosen for the other.
     config["models"].setdefault("breakdown", config["models"]["intake"])
     config["workers"] = _workers(config["workers"])
+    need(all(re.fullmatch(r"[a-z][a-z0-9-]*", name) and name != "home" for name in config["repos"]),
+         "repos: each name must be lowercase letters, digits and dashes, and not home.")
+    need(all(isinstance(path, str) and path.strip() for path in config["repos"].values()),
+         "repos must map a name to the folder of its clone, as in \"api\": \"../orders-api\".")
+    whole = config["feature_check"]
+    whole["run"] = argv(whole["run"], "feature_check.run") if whole["run"] else []
+    need(isinstance(whole["environment"], str) and bool(whole["run"]) == bool(whole["environment"]),
+         "feature_check needs both run and environment.")
     for key in ("max_rounds", "stall_minutes"):
         need(type(config[key]) is int and config[key] >= 1, f"{key} must be a whole number, 1 or more.")
     slots = config["concurrency"]
