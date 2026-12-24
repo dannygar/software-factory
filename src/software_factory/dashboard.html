@@ -663,7 +663,7 @@ function todayText() {
 }
 function drawBoard() {
   // Minutes are part of the key so elapsed times stay fresh without redrawing on every poll.
-  const key = JSON.stringify([data.jobs, data.queue, data.running, data.notice, data.today, Math.floor(Date.now() / 60000)]);
+  const key = JSON.stringify([data.jobs, data.features, data.queue, data.running, data.notice, data.today, Math.floor(Date.now() / 60000)]);
   if (key === boardKey) return;
   boardKey = key;
   const focused = document.activeElement?.id, wasOpen = document.querySelector('.finished')?.open;
@@ -683,9 +683,10 @@ function drawBoard() {
     h('ul', {class:'queue'}, data.queue.map(issue => h('li', {}, link(issue.url, `#${issue.number} ${issue.title}`),
       issue.blocked_by.length ? [h('span', {class:'meta'}, `Waits for ${issue.blocked_by.map(first => `#${first.number}`).join(', ')}`), button('Build it anyway', () => act('run-anyway', {number:issue.number, deploy:data.default_deploy}, `Building #${issue.number}.`))]
         : button('Build this now', () => act('run-issue', {number:issue.number, deploy:data.default_deploy}, `Building #${issue.number}.`)))))) : null;
+  const across = data.features.length ? h('section', {}, h('h2', {}, 'Over several repositories ', h('span', {}, String(data.features.length))), data.features.map(featureView)) : null;
   const parts = [
     jobs.length ? h('div', {class:'stations', 'aria-hidden':'true'}, h('span', {}, 'Job'), h('div', {class:'track'}, stations().map(name => h('span', {}, name)))) : null,
-    group('Needs you', waiting, 'needs'), group('On the line', moving), queue,
+    group('Needs you', waiting, 'needs'), group('On the line', moving), across, queue,
     done.length ? h('section', {}, h('details', {class:'finished', open:wasOpen ?? !(waiting.length || moving.length)}, h('summary', {}, `Finished ${done.length}`), done.map(row))) : null,
     !jobs.length && !data.queue.length ? h('div', {class:'empty'}, h('h2', {}, 'No work yet'), h('p', {}, 'Label a GitHub issue “factory” and start the queue, or choose Add work.')) : null];
   $('board').replaceChildren(...parts.filter(Boolean));
@@ -823,7 +824,8 @@ function actions(job) {
     h('div', {class:'row'}, button('Ask for another plan', () => send('feedback', {...id, text:text.value}, 'Sent back.')), drop));
   if (job.stage === 'planned') return h('div', {class:'panel'}, h('h3', {}, 'Is this the right way to cut it?'), h('div', {class:'why'}, markdown(job.waiting || '')),
     partsGraph(job.graph),
-    h('p', {class:'meta'}, 'Each part becomes a GitHub issue and a job. A part starts when what it needs has merged. Parts that change the same place wait for each other. Read “breakdown” below for the details.'),
+    job.issues.length ? h('details', {}, h('summary', {}, 'The exact text of each issue'), h('p', {class:'meta'}, 'Nothing is created before you accept. A part that builds on others also gets what those delivered, as their agents summed it up.'), job.issues.map((issue, index) => h('section', {}, h('h4', {}, `${index + 1}. ${issue.name}: ${issue.title}`), h('pre', {tabindex:'0'}, issue.body)))) : null,
+    h('p', {class:'meta'}, job.issues.length ? 'Each part becomes an issue and a job in its own repository, once what it needs is there. That repository’s factory decides everything about it, and has to be running.' : 'Each part becomes a GitHub issue and a job. A part starts when what it needs has merged. Parts that change the same place wait for each other. Read “breakdown” below for the details.'),
     data.environments.length ? h('label', {}, 'After each merge', h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice))) : null,
     h('div', {class:'row'}, button('Accept and build', () => act('accept-breakdown', id, 'Accepted. Building the first part.'), 'primary')),
     h('label', {}, 'Or say what should change', text),
@@ -844,12 +846,24 @@ function actions(job) {
     h('div', {class:'row'}, job.waits ? [(job.waits.blocks || job.waits.shares) && button('Build it anyway', () => act('build-anyway', id, 'Building it.')), drop].filter(Boolean) : job.held ? [job.held === 'later' && button('Try now', () => act('retry', id, 'Trying again.')), button('Stop this job', () => act('stop', id, 'Stopped.'), 'danger'), drop].filter(Boolean) : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
 }
 
+// One feature over several repositories: where each part is, and what it waits for.
+function featureView(feature) {
+  const id = {feature_id:feature.id}, check = feature.check;
+  const how = part => part.merged ? ['Merged', ...Object.entries(part.results).map(([env, status]) => `${env}: ${{ok:'fine', failed:'failed', verifying:'being checked', 'rolled-back':'rolled back'}[status] || status}`)].join('. ') : part.waiting ? 'Needs a person there' : part.stage ? 'Under way' : 'Not started';
+  return h('details', {class:'feature', open:feature.state === 'running'}, h('summary', {}, h('b', {}, feature.title), h('span', {class:'meta'}, ` ${feature.document}. ${{running:`${feature.parts.filter(part => part.merged).length} of ${feature.parts.length} parts merged`, stopped:'Stopped', done:'Done'}[feature.state]}`)),
+    h('table', {}, h('thead', {}, h('tr', {}, ['Part', 'Repository', 'Where it is', 'Issue and pull request'].map(name => h('th', {scope:'col'}, name)))),
+      h('tbody', {}, feature.parts.map(part => h('tr', {}, h('td', {}, `${part.number}. ${part.title}`), h('td', {}, part.dashboard ? link(part.dashboard, part.name) : part.name),
+        h('td', {}, how(part), part.note && h('div', {class:'meta'}, part.note)), h('td', {}, part.issue ? link(part.url, `#${part.issue}`) : '', part.pr ? [' and ', link(part.pr_url, `#${part.pr}`)] : ''))))),
+    check && h('p', {class:check.state === 'failed' ? 'fail' : 'meta'}, check.state === 'failed' ? `The check of the whole failed. ${check.issue ? `Issue #${check.issue} says which versions were tested.` : ''}` : 'The check of the whole passed.'),
+    check?.said && h('pre', {tabindex:'0'}, check.said),
+    h('div', {class:'row'}, feature.state === 'running' && button('Hand over nothing more', () => act('stop-feature', id, 'Stopped. Jobs that run go on.')), feature.state === 'stopped' && button('Go on', () => act('resume-feature', id, 'Going on.'), 'primary'), feature.state === 'running' && check?.state === 'failed' && button('Check again', () => act('check-feature', id, 'Checking the whole again.'))));
+}
 // The parts by when they can start: each column holds what can be built side by side.
 function partsGraph(parts) {
   const depth = [];
   parts.forEach(part => depth.push(1 + Math.max(0, ...part.needs.map(number => depth[number - 1]))));
   if (new Set(depth).size === parts.length) return null;
-  const columns = [...new Set(depth)].map(step => h('div', {}, h('h4', {}, step === 1 ? 'First' : 'Then'), parts.map((part, index) => depth[index] === step && h('div', {class:'part'}, h('b', {}, `${index + 1}. ${part.title}`),
+  const columns = [...new Set(depth)].map(step => h('div', {}, h('h4', {}, step === 1 ? 'First' : 'Then'), parts.map((part, index) => depth[index] === step && h('div', {class:'part'}, h('b', {}, `${index + 1}. ${part.repo !== 'home' ? `${part.repo}: ` : ''}${part.title}`),
     h('small', {}, `${part.needs.length ? `After ${inWords(part.needs.map(String))}. ` : ''}${part.touches.length ? `Changes ${part.touches.join(', ')}` : ''}`)))));
   return h('div', {class:'parts', role:'group', 'aria-label':'Which parts are built side by side'}, columns);
 }
@@ -1097,7 +1111,7 @@ function drawSheet() {
   if (taught.length) asked.push(h('p', {}, `Lessons from earlier jobs: ${taught.map(([role, got]) => `${stageName(role)} got ${inWords(got.given)}${got.left ? `, and ${got.left} more didn’t fit` : ''}`).join('; ')}.`));
   const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:result.verified ? 'live, and checked' : 'live', running:'deploying', verifying:'being checked', queued:'next', failed:'failed', unknown:'unknown', 'rolling-back':'going back', 'rolled-back':'went back'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})${result.rechecked ? ` Checked again ${ago(result.rechecked.at)} ago: ${result.rechecked.wrong.join('; ') || 'fine'}.` : ''}`));
   $('sheet').replaceChildren(
-    h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`), job.spec && button(`Progress of ${job.spec}`, () => openTrace(job.spec))),
+    h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`), job.spec && !job.spec.includes(':') && button(`Progress of ${job.spec}`, () => openTrace(job.spec))),
       h('button', {type:'button', class:'button', onclick:() => $('sheet').close()}, 'Close')),
     h('div', {class:'sheet-body'}, h('div', {}, facts.map(fact => h('p', {}, fact)), asked, results), Object.values(job.notices).map(text => h('p', {class:'warn'}, inline(text))), job.same_files.map(other => h('p', {class:'warn'}, link(other.url, `#${other.issue}`), ` is changing the same files: ${other.files.join(', ')}. Whichever merges last takes in the other one and is tested again.`)), actions(job), phaseView(job), job.kind === 'breakdown' ? null : flow(job)));
   fillDrafts(job);
@@ -1220,6 +1234,7 @@ async function drawStats() {
     reviewers.length && statsTable('Do the reviewers find something?', [['Reviewer'], ['Model'], ['Asked for changes', 'num']], reviewers.map(row => [stageName(`reviewer-${row.reviewer}`), row.model, share(row.changes, row.reviews)])),
     people.length && statsTable('Why jobs came to a person', [['Reason'], ['Times', 'num']], people.map(row => [row.reason, String(row.times)])),
     statsTable('Agents', [['Agent'], ['Model'], ['Runs', 'num'], ['Failed', 'num'], ['Stopped', 'num'], ['Time', 'num'], ['Credits', 'num']], agents.map(row => [stageName(row.role), row.model, String(row.runs), String(row.failed), String(row.stopped), minutes(row.seconds), spentText(row)])),
+    found.features.length && statsTable('Over several repositories', [['Feature'], ['Parts merged', 'num'], ['Rounds', 'num'], ['Credits', 'num']], found.features.map(row => [row.title, `${row.merged} of ${row.parts}`, String(row.rounds), number(row.credits)])),
     found.lessons.length && statsTable('Merged jobs with and without lessons', [['Jobs'], ['How many', 'num'], ['Rounds, in the middle', 'num'], ['Credits, in the middle', 'num']], found.lessons.map(row => [row.with ? 'With lessons' : 'Without', String(row.jobs), String(row.rounds), number(row.credits)])),
     found.deploys.length && statsTable('Deploys', [['Environment'], ['Finished', 'num'], ['Checked and fine', 'num'], ['Failed', 'num'], ['Went back', 'num']], found.deploys.map(row => [envLabel(row.environment), String(row.finished), String(row.verified), String(row.failed), String(row.rolled_back)])),
     merged.length && statsTable('Merged jobs', [['Job'], ['Risk'], ['Rounds', 'num'], ['Time', 'num'], ['Credits', 'num']], merged.map(job => [`#${job.issue} ${job.title}`, job.risk || '', String(job.rounds), minutes(job.seconds), spentText(job)])),
@@ -1242,7 +1257,7 @@ async function openTrace(spec) {
   const proof = job => job.criteria.map(item => `${item.id} ${item.exception ? 'accepted without proof' : item.has.length ? inWords(item.has) : 'not proven'}`).join('; ');
   body.replaceChildren(h('p', {}, `${Object.entries(found.counts).filter(([, count]) => count).map(([state, count]) => `${count} ${STATES[state].toLowerCase()}`).join(', ')}.`),
     statsTable('Requirements', [['Requirement'], ['State'], ['Jobs and proof']], found.requirements.map(row => [row.id + (row.in_document ? '' : ' (gone from the document)'), STATES[row.state],
-      row.jobs.length ? h('ul', {}, row.jobs.map(job => h('li', {}, link(job.url, `#${job.issue}`), job.pr ? [', ', link(job.pr_url, `PR #${job.pr}`)] : '', job.live.length ? `, live in ${inWords(job.live.map(env => envLabel(env) + (job.checked.includes(env) ? ' (checked)' : '')))}` : '', job.criteria.length ? `: ${proof(job)}` : ''))) : ''])));
+      row.jobs.length ? h('ul', {}, row.jobs.map(job => h('li', {}, link(job.url, `${job.repo}#${job.issue}`), job.pr ? [', ', link(job.pr_url, `PR #${job.pr}`)] : '', job.live.length ? `, live in ${inWords(job.live.map(env => envLabel(env) + (job.checked.includes(env) ? ' (checked)' : '')))}` : '', job.criteria.length ? `: ${proof(job)}` : ''))) : ''])));
 }
 $('trace-close').addEventListener('click', () => $('trace').close());
 

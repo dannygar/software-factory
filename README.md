@@ -385,6 +385,12 @@ drop one, only the parts that need it stop and ask what to do.
   unless you dropped them. If you changed a part that is still being built, the factory asks you to let it merge or drop
   it first.
 
+### Over several repositories
+
+Name the other repositories in `repos`, and one document becomes ordered work in all of them. You see each issue before it's
+created. Each repository's own factory builds, reviews and deploys its part by its own rules, and the next part starts
+once the one before it is where it's needed. One check of yours proves that the parts work together.
+
 ## Plan with HVE Core's RPI
 
 [HVE Core](https://github.com/microsoft/hve-core) has a set of skills for working in phases: Research, Plan, Implement,
@@ -505,6 +511,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `engine.py` | Moves jobs along the line |
 | `phases.py` | Sorts a job's reports, files and agent runs into its five phases |
 | `tools.py` | git, GitHub, Copilot and the checks |
+| `features.py` | One document over several repositories |
 | `specs.py` | Cuts a `tasks.md`, BRD or PRD into parts |
 | `hve.py` | Finds HVE Core's RPI skills and hands them to the agents |
 | `stats.py` | Adds up saved jobs |

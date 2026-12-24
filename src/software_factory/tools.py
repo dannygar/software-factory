@@ -643,6 +643,10 @@ class GitHub:
         ]
         return issue
 
+    def visibility(self, repo: str) -> str:
+        """Who can see a repository: ``public``, ``internal`` or ``private``."""
+        return self._gh("api", f"repos/{repo}", "--jq", ".visibility").out.strip()
+
     def create_issue(self, title: str, body: str, queued: bool = True) -> int:
         label = ["--label", self.config["labels"]["queue"]] if queued else []
         url = self._gh("issue", "create", "-R", self.repo, "--title", title, *label, body=body).out.strip()

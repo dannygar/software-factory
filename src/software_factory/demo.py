@@ -5,6 +5,7 @@ Nothing here leaves the machine. Issue numbers pick the story each job tells.
 
 from __future__ import annotations
 
+import json
 import re
 import struct
 import threading
@@ -13,7 +14,7 @@ import uuid
 import zlib
 from pathlib import Path
 
-from .core import WRITERS, FactoryError, Stopped, matches
+from .core import WRITERS, FactoryError, Stopped, Store, matches, now
 from .evidence import SOURCE
 from .hve import ROLES, Skill, notes
 from .project import complete
@@ -137,6 +138,34 @@ verified: 2026-11-30
 ---
 Show every time in the reader's own time zone. The API always answers in UTC.
 """}
+
+
+def seed_feature(root: Path) -> None:
+    """A feature over two repositories, halfway. The other repository is a folder with saved jobs."""
+    other = root / "shop-api"
+    store, home = Store(other / "factory" / "jobs"), "example/shop"
+    parts = []
+    for number, (title, repo, name, needs) in enumerate((
+            ("Add the delivery slots", "api", "example/shop-api", []),
+            ("Choose a slot at checkout", "home", home, [{"part": 1, "environment": "staging"}]),
+            ("Remove the old delivery date", "api", "example/shop-api", [{"part": 2, "environment": ""}])), 1):
+        key = f"{number:016x}"
+        parts.append({"number": number, "title": title, "key": key, "repo": repo, "name": name, "needs": needs,
+                      "folder": str(other) if repo == "api" else "", "body": title, "touches": [], "job": None,
+                      "note": "" if number == 1 else f"Waits for part {number - 1} to "
+                              f"{'pass in staging' if number == 2 else 'merge'}."})
+    issue = {"number": 41, "title": parts[0]["title"], "url": "https://github.com/example/shop-api/issues/41"}
+    job = store.create(issue, "staging", other / "trees", part=parts[0]["key"],
+                       spec=f"{home}:docs/prds/delivery-slots.md")
+    parts[0]["job"] = job["id"]
+    store.update(job["id"], {"stage": "deploying", "round": 1, "pr": 42,
+                             "pr_url": "https://github.com/example/shop-api/pull/42"})
+    store.update(job["id"], lambda saved: saved["deploy"].update(
+        merge_commit="a" * 40, results={"staging": {"status": "verifying", "commit": "a" * 40, "note": ""}}))
+    Store.put(root / "features" / "090-delivery-slots.json", json.dumps({
+        "id": "090-delivery-slots", "title": "Delivery slots", "document": "docs/prds/delivery-slots.md", "home": home,
+        "state": "running", "issue": 90, "created": now(), "deploy": "ask", "terms": {}, "check": None,
+        "parts": parts}, indent=2))
 
 
 def drawing(width: int, height: int, seed: int) -> bytes:
@@ -508,6 +537,9 @@ class DemoWorld:
                         "1. Buy a gift card: `api/shop`, `web/src`. Needs: nothing.\n2. Pay with one: "
                         "`web/src/checkout.js`. Needs: part 1.\n\n## Unknowns\nWhether a card can be used twice.",
         }.get(kind, "VERDICT: PASS\n\n## Summary\n- Nothing that a person has to decide first.")
+
+    def visibility(self, repo):
+        return "private"
 
     def pull_text(self, number):
         if number not in self.prs:

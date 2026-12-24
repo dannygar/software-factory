@@ -35,6 +35,11 @@ ACTIONS = {
     "verify": ("verify", {"job_id": str}),
     "roll-back": ("roll_back", {"job_id": str, "env": str}),
     "leave": ("leave", {"job_id": str, "env": str}),
+    "admit-part": ("admit_part", {"key": str, "title": str, "body": str, "touches": list, "source": str,
+                                  "deploy": str, "terms": dict}),
+    "stop-feature": ("stop_feature", {"feature_id": str}),
+    "resume-feature": ("resume_feature", {"feature_id": str}),
+    "check-feature": ("check_feature", {"feature_id": str}),
     "move": ("move", {"job_id": str, "machine": str}),
     "learn": ("learn", {"job_id": str}),
     "accept-lesson": ("accept_lesson", {"report_id": str, "index": int}),
@@ -73,7 +78,7 @@ OPTIONAL = {"run-issue": {"terms": dict}, "new-feature": {"terms": dict}, "add-s
 # What lets work through or lets it cost more. An agent that got at the token must not do these.
 DECISIONS = {"approve", "approve-plan", "accept-breakdown", "deploy", "set-deploy", "set-models", "allow-credits",
              "allow-today", "allow-time", "accept-gap", "end-watch", "roll-back",
-             "leave", "accept-lesson"}
+             "leave", "accept-lesson", "resume-feature"}
 
 
 class Keys:

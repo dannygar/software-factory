@@ -92,8 +92,11 @@ def tasks(text: str) -> list[dict]:
     return parts
 
 
-def proposed(text: str) -> list[dict]:
-    """The parts an agent wrote, each below a ``### 1. Title`` heading, with what each one needs and touches."""
+def proposed(text: str, places: dict[str, list[str]] | None = None) -> list[dict]:
+    """The parts an agent wrote, each below a ``### 1. Title`` heading, with what each one needs and touches.
+
+    ``places`` holds the repositories that a part can be for, each with its environments.
+    """
     found = re.split(r"^### +(?:\d+[.)] *)?(.+)$", text, flags=re.M)
     parts = [_part(number, name, body) for number, (name, body) in enumerate(zip(found[1::2], found[2::2]), 1)]
     if not parts or any(not part["text"] for part in parts):
@@ -102,6 +105,15 @@ def proposed(text: str) -> list[dict]:
         raise FactoryError(f"The report has {len(parts)} parts, and {MAX_PARTS} is the most. Split the document.")
     if len({part["title"].lower() for part in parts}) < len(parts):
         raise FactoryError("The report has two parts with the same title.")
+    for number, part in enumerate(parts, 1):
+        if part["repo"] not in (places or {"home": []}):
+            raise FactoryError(f"Part {number} is for {part['repo']!r}, which isn't one of the repositories: "
+                               f"{', '.join(places or ['home'])}.")
+        for need, environment in part["environments"].items():
+            where = parts[int(need) - 1]["repo"]
+            if environment not in (places or {}).get(where, ()):
+                raise FactoryError(f"Part {number} waits for part {need} in {environment}, and {where} has no such "
+                                   "environment that the factory deploys to.")
     last = set(range(1, len(parts) + 1)) - {number for part in parts for number in part["needs"]}
     if len(last) > 1:
         raise FactoryError(f"Nothing comes after parts {', '.join(map(str, sorted(last)))}, so nobody would check them "
@@ -110,16 +122,21 @@ def proposed(text: str) -> list[dict]:
 
 
 def _part(number: int, name: str, body: str) -> dict:
-    """One part. Its ``Needs:`` and ``Touches:`` lines stay out of the text, which names it: see :func:`key`."""
-    said = {key.lower(): value.strip() for key, value in re.findall(r"^(Needs|Touches):[ \t]*(.*)$", body, re.M | re.I)}
-    text = re.sub(r"^(?:Needs|Touches):.*\n?", "", body, flags=re.M | re.I).strip()
+    """One part. Its lines with ``Needs:``, ``Touches:`` and ``Repo:`` stay out of the text, which :func:`key` names."""
+    said = {key.lower(): value.strip() for key, value in re.findall(
+        r"^(Needs|Touches|Repo):[ \t]*(.*)$", body, re.M | re.I)}
+    text = re.sub(r"^(?:Needs|Touches|Repo):.*\n?", "", body, flags=re.M | re.I).strip()
+    # An environment after a number means that the part has to run there, and not only be merged.
+    waits = {found[1]: found[2] for found in re.finditer(r"(\d+)\s*\(([\w-]+)\)", said.get("needs", ""))}
     # Without the line, it comes after the one before it, as every part did once.
-    needs = sorted({int(found) for found in re.findall(r"\d+", said["needs"])}) if "needs" in said else (
+    listed = re.sub(r"\([^)]*\)", "", said.get("needs", ""))
+    needs = sorted({int(found) for found in re.findall(r"\d+", listed)}) if "needs" in said else (
         [number - 1] if number > 1 else [])
     if any(not 1 <= need < number for need in needs):
         raise FactoryError(f"Part {number} needs {', '.join(map(str, needs))}. A part can only need parts before it.")
     paths = [path.strip(" `").removeprefix("./") for path in re.split(r"[,\s]+", said.get("touches", ""))]
-    return {"title": name.strip(), "text": text, "needs": needs,
+    return {"title": name.strip(), "text": text, "needs": needs, "environments": waits,
+            "repo": said.get("repo", "").strip("` ").lower() or "home",
             "touches": [path for path in paths if path and path.lower().rstrip(".") != "none"]}
 
 
@@ -147,7 +164,9 @@ def coverage(document: str, answer: str) -> str:
 
 def key(path: str, part: dict) -> str:
     """Names a part however many of its tasks are ticked, so adding a spec again finds the same jobs."""
-    text = re.sub(r"\[[xX]\]", "[ ]", "\n".join((path, part["title"], part["text"])))
+    # The same words for another repository are another part.
+    place = [part["repo"]] if part.get("repo", "home") != "home" else []
+    text = re.sub(r"\[[xX]\]", "[ ]", "\n".join((path, part["title"], part["text"], *place)))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 

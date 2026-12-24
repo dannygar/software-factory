@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 
 from .core import FactoryError, Store, costs
+from .features import totals
 from .releases import counts
 
 NOT_RECORDED = "Not recorded (from before 0.2.3)"
@@ -39,6 +40,7 @@ def collect(store: Store, days: int | None = None) -> dict:
         "agents": _agents(jobs),
         "deploys": counts(changes),
         "lessons": _lessons(merged),
+        "features": totals(store.root),
         "reviewers": _reviewers(store, jobs),
         "people": [{"reason": reason, "times": times} for reason, times in _people(changes).most_common()]}
 
@@ -168,6 +170,10 @@ def report(found: dict) -> str:
     if found["people"]:
         lines += ["", *_table(("Why it came to a person", "Times"), [
             (row["reason"], str(row["times"])) for row in found["people"]])]
+    if found["features"]:
+        lines += ["", *_table(("Over several repositories", "Parts merged", "Rounds", "Credits"), [
+            (row["title"][:60], f"{row['merged']} of {row['parts']}", str(row["rounds"]), f"{row['credits']:,.0f}")
+            for row in found["features"]])]
     if found["lessons"]:
         lines += ["", *_table(("Merged jobs", "How many", "Rounds, in the middle", "Credits, in the middle"), [
             ("with lessons" if row["with"] else "without lessons", str(row["jobs"]), f"{row['rounds']:g}",

@@ -20,6 +20,7 @@ _NEXT = r"(?=^[-*][ \t]*\**AC-\d|\Z)"
 CRITERION = re.compile(_LINE + r"[ \t]*(?:\(([^)\n]*)\))?\**[ \t]*:\**[ \t]*(.*?)" + _NEXT, re.M | re.S)
 ANSWER = re.compile(_LINE + r"[ \t]*:\**[ \t]*\**(not met|met|accepted|rejected)\b\**(.*?)" + _NEXT, re.M | re.S | re.I)
 TESTED = re.compile(_LINE + r"[ \t]*:\**[ \t]*(.*?)" + _NEXT, re.M | re.S)
+DELIVERED = "## What the parts before this one delivered"  # in an issue, and it isn't what that issue is for
 SOURCE = re.compile(r"\b(?:FR|NFR|AC)-\d{2,}\b|\bT\d{3,}[a-z]?\b")
 
 
@@ -199,12 +200,17 @@ def public(record: dict) -> dict:
 # ---- A whole document -----------------------------------------------------
 
 
-def trace(store: Store, path: str, document: str) -> dict:
-    """How far each requirement of a document is, over all the jobs that came from it."""
+def trace(store: Store, path: str, document: str, others=()) -> dict:
+    """How far each requirement of a document is, over all the jobs that came from it.
+
+    ``others`` are more repositories with parts of it: a name, the jobs there, and what they call the document.
+    """
     wanted = list(dict.fromkeys(SOURCE.findall(document)))
     rows: dict[str, list[dict]] = {name: [] for name in wanted}
-    for job in store.jobs():
-        if job["spec"] != path or job["kind"] == "breakdown" or job["stage"] == "rejected":
+    found = [(place, job, name) for name, place, source in (("", store, path), *others) for job in place.jobs()
+             if job["spec"] == source]
+    for store, job, name_of in found:
+        if job["kind"] == "breakdown" or job["stage"] == "rejected":
             continue
         record = load(store, job["id"])
         covers: dict[str, list[dict]] = {}
@@ -213,13 +219,14 @@ def trace(store: Store, path: str, document: str) -> dict:
                 covers.setdefault(name, []).append(item)
         issue = store.folder(job["id"]) / "issue.md"
         # Before there is a plan, the issue says what the job is for.
-        named = SOURCE.findall(issue.read_text(encoding="utf-8")) if issue.is_file() else []
+        named = SOURCE.findall(issue.read_text(encoding="utf-8").split(DELIVERED)[0]) if issue.is_file() else []
         for name in dict.fromkeys([*covers, *named]):
             if name.startswith("AC-") and name not in wanted:
                 continue  # one of the job's own
             items = covers.get(name, [])
             rows.setdefault(name, []).append({
-                "id": job["id"], "issue": job["issue"], "url": job["url"], "pr": job["pr"], "pr_url": job["pr_url"],
+                "id": job["id"], "repo": name_of, "issue": job["issue"], "url": job["url"],
+                "pr": job["pr"], "pr_url": job["pr_url"],
                 "stage": job["stage"], "merged": bool(job["deploy"]["merge_commit"]),
                 "criteria": [{"id": item["id"], "has": has(item, record), "exception": bool(item["exception"])}
                              for item in items],
@@ -258,5 +265,5 @@ def report(found: dict) -> str:
                               + (" (accepted without)" if item["exception"] else "") for item in job["criteria"])
             where_live = [f"{env}{' (checked)' if env in job['checked'] else ''}" for env in job["live"]]
             live = f"; live in {', '.join(where_live)}" if job["live"] else ""
-            lines.append(f"          #{job['issue']}, {where}{f': {proof}' if proof else ''}{live}")
+            lines.append(f"          {job['repo']}#{job['issue']}, {where}{f': {proof}' if proof else ''}{live}")
     return "\n".join(lines)
