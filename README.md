@@ -187,6 +187,7 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | `/factory challenge #53` or `estimate docs/prds/checkout.md` | Doubts about an issue or a document, or how much work it is |
 | `/factory review #88` or `refine #88` | A review of any pull request, or what could go from it |
 | `/factory explain 053-cancel-an-order` | What a job did and why, from its reports. It costs no agent run |
+| `/factory learn 053-cancel-an-order` | An agent looks for lessons in a finished job. You accept or refuse them |
 | `/factory resume 053-cancel-an-order` | It goes on where it stopped |
 
 The same works in a terminal: `factory plan`, `factory ask`, `factory build` and `factory resume`. Questions and their answers are
@@ -255,6 +256,12 @@ A deploy command that ends without an error proves little. Give a target a `veri
 for as long as you say, compares its numbers with those from before, and goes on to the next environment only when it holds up. With
 `steps`, a few users get it first. When a check fails, you can go back with one click, and an issue says what to repair.
 `factory guide` shows how.
+
+### It learns, when you agree
+
+After a job that had trouble, an agent looks back and proposes at most three lessons, such as "changes to the order calculation
+also need an update of the reconciliation test". You accept or refuse each one. Accepted lessons are files in `factory/knowledge/`,
+and later agents get the ones that fit the files they work on.
 
 ### Limits and notifications
 
@@ -483,6 +490,8 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `profiles.py` | How deep each job is worked on |
 | `recovery.py` | Why a round failed, and where the job goes from there |
 | `reports.py` | Questions that end in a report |
+| `lessons.py` | What finished jobs teach later ones |
+| `releases.py` | Deploying, watching where it runs, and going back |
 | `evidence.py` | What proves each acceptance criterion, and how far a document is |
 | `engine.py` | Moves jobs along the line |
 | `phases.py` | Sorts a job's reports, files and agent runs into its five phases |

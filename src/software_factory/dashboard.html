@@ -1089,6 +1089,8 @@ function drawSheet() {
   const facts = [`${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${job.profile ? `Worked on as ${job.profile}: ${job.profile_why[0].toLowerCase()}${job.profile_why.slice(1)} ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
   const own = [job.max_credits && `${number(job.max_credits)} credits`, job.max_minutes && `${number(job.max_minutes)} minutes of work`].filter(Boolean);
   const asked = [job.conditions.length && h('p', {}, `You want to be asked before: ${job.conditions.join('; ')}.${job.conditions_broken ? ' The code review says that this wasn’t kept.' : ''}`), own.length && h('p', {}, `You allowed it at most ${own.join(' and ')}.`)].filter(Boolean);
+  const taught = Object.entries(job.lessons).filter(([, got]) => got.given.length || got.left);
+  if (taught.length) asked.push(h('p', {}, `Lessons from earlier jobs: ${taught.map(([role, got]) => `${stageName(role)} got ${inWords(got.given)}${got.left ? `, and ${got.left} more didn’t fit` : ''}`).join('; ')}.`));
   const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:result.verified ? 'live, and checked' : 'live', running:'deploying', verifying:'being checked', queued:'next', failed:'failed', unknown:'unknown', 'rolling-back':'going back', 'rolled-back':'went back'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})${result.rechecked ? ` Checked again ${ago(result.rechecked.at)} ago: ${result.rechecked.wrong.join('; ') || 'fine'}.` : ''}`));
   $('sheet').replaceChildren(
     h('div', {class:'sheet-head'}, h('div', {}, h('h2', {id:'sheet-title'}, job.title), h('p', {class:'meta'}, link(job.url, `Issue #${job.issue}`), job.pr ? [' and ', link(job.pr_url, `PR #${job.pr}`)] : '', `. ${stageText(job).replace(/\.$/, '')}.`), job.spec && button(`Progress of ${job.spec}`, () => openTrace(job.spec))),
@@ -1145,7 +1147,7 @@ $('open-compose').addEventListener('click', () => { if (!data) return;
 $('compose-close').addEventListener('click', () => $('compose').close());
 $('toggle').addEventListener('click', async () => { $('toggle').disabled = true; await act(data.running ? 'pause' : 'start'); $('toggle').disabled = false; });
 
-const STAGES = {intake:'Intake', breakdown:'Breakdown', challenger:'Doubts about the request', refiner:'What could go', researcher:'Research', spec:'Spec', critic:'Plan critique', tester:'Acceptance tests', builder:'Build', diagnoser:'Diagnosis', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', 'reviewer-rubber-duck':'Second opinion', approver:'Decision', tests:'Tests', setup:'Setup', merge:'Merge', 'copilot-review':'GitHub Copilot’s review', pictures:'Pictures'};
+const STAGES = {intake:'Intake', breakdown:'Breakdown', challenger:'Doubts about the request', refiner:'What could go', researcher:'Research', spec:'Spec', critic:'Plan critique', tester:'Acceptance tests', builder:'Build', diagnoser:'Diagnosis', retrospective:'Looking back', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', 'reviewer-rubber-duck':'Second opinion', approver:'Decision', tests:'Tests', setup:'Setup', merge:'Merge', 'copilot-review':'GitHub Copilot’s review', pictures:'Pictures'};
 const stageName = key => { const [role, risk] = key.split('.'); return (STAGES[role] || role) + (risk ? `, ${risk} risk` : ''); };
 const selects = () => [...$('models-list').querySelectorAll('select')];
 async function openModels() {
@@ -1214,6 +1216,7 @@ async function drawStats() {
     reviewers.length && statsTable('Do the reviewers find something?', [['Reviewer'], ['Model'], ['Asked for changes', 'num']], reviewers.map(row => [stageName(`reviewer-${row.reviewer}`), row.model, share(row.changes, row.reviews)])),
     people.length && statsTable('Why jobs came to a person', [['Reason'], ['Times', 'num']], people.map(row => [row.reason, String(row.times)])),
     statsTable('Agents', [['Agent'], ['Model'], ['Runs', 'num'], ['Failed', 'num'], ['Stopped', 'num'], ['Time', 'num'], ['Credits', 'num']], agents.map(row => [stageName(row.role), row.model, String(row.runs), String(row.failed), String(row.stopped), minutes(row.seconds), spentText(row)])),
+    found.lessons.length && statsTable('Merged jobs with and without lessons', [['Jobs'], ['How many', 'num'], ['Rounds, in the middle', 'num'], ['Credits, in the middle', 'num']], found.lessons.map(row => [row.with ? 'With lessons' : 'Without', String(row.jobs), String(row.rounds), number(row.credits)])),
     found.deploys.length && statsTable('Deploys', [['Environment'], ['Finished', 'num'], ['Checked and fine', 'num'], ['Failed', 'num'], ['Went back', 'num']], found.deploys.map(row => [envLabel(row.environment), String(row.finished), String(row.verified), String(row.failed), String(row.rolled_back)])),
     merged.length && statsTable('Merged jobs', [['Job'], ['Risk'], ['Rounds', 'num'], ['Time', 'num'], ['Credits', 'num']], merged.map(job => [`#${job.issue} ${job.title}`, job.risk || '', String(job.rounds), minutes(job.seconds), spentText(job)])),
     agents.some(row => row.estimated) && h('p', {class:'meta'}, '“About” marks estimates: runs that were cut short, at most what they were allowed, and GitHub Copilot’s reviews.')].filter(Boolean));
@@ -1240,7 +1243,13 @@ async function openTrace(spec) {
 $('trace-close').addEventListener('click', () => $('trace').close());
 
 // Questions that end in a report.
-const KINDS = {research:'Research', challenge:'Doubts', review:'Review', refine:'What could go', estimate:'Estimate'};
+const LESSON_KINDS = {convention:'Convention', failure:'What went wrong', testing:'Testing', deployment:'Deploying', solution:'What worked'};
+function lessonPanel(report, lesson, index) {
+  return h('div', {class:'panel'}, h('p', {}, h('b', {}, lesson.title), h('span', {class:'meta'}, ` ${LESSON_KINDS[lesson.kind]}, for ${lesson.applies.join(', ')}`)), h('div', {class:'why'}, markdown(lesson.text)), h('p', {class:'meta'}, `Evidence: ${lesson.evidence}.${lesson.repeats ? ` It confirms ${lesson.repeats}.` : ''}`),
+    lesson.state === 'new' ? h('div', {class:'row'}, button('Accept', async () => { if (await act('accept-lesson', {report_id:report.id, index}, 'Written to factory/knowledge. Commit it like any other setting.')) reportsKey = ''; }, 'primary'), button('Refuse', () => act('refuse-lesson', {report_id:report.id, index}, 'Refused.')))
+      : h('p', {}, lesson.state === 'accepted' ? `Accepted. It counts once factory/knowledge/${lesson.file} is on your main branch.` : 'Refused.'));
+}
+const KINDS = {learn:'Lessons', research:'Research', challenge:'Doubts', review:'Review', refine:'What could go', estimate:'Estimate'};
 let reportsKey = '';
 function drawReports() {
   if (!data || !$('reports').open) return;
@@ -1248,12 +1257,13 @@ function drawReports() {
   if (key === reportsKey) return;
   reportsKey = key;
   $('reports-body').replaceChildren(h('h3', {}, 'Asked before'), ...(data.reports.length ? data.reports.map(report => {
-    const body = h('div', {class:'doc'}), title = [`${KINDS[report.kind]}: ${report.subject} `, h('span', {class:report.state === 'failed' ? 'fail' : 'meta'}, {running:'being answered', done:`${ago(report.created)} ago, ${number(report.credits)} credits`, failed:'failed'}[report.state])];
+    const body = h('div', {class:'doc'}), title = [`${KINDS[report.kind]}: ${report.subject} `, h('span', {class:report.state === 'failed' ? 'fail' : 'meta'}, {running:'being answered', done:`${report.lessons.some(lesson => lesson.state === 'new') ? 'waits for you, ' : ''}${ago(report.created)} ago, ${number(report.credits)} credits`, failed:'failed'}[report.state])];
     const box = fold(`report ${report.id}`, title, false, body);
     const load = async () => {
       if (!box.open || body.childNodes.length) return;
       if (report.state === 'running') { body.replaceChildren(h('p', {class:'meta'}, 'An agent takes a few minutes. You can close this.')); return; }
       if (report.state === 'failed') { body.replaceChildren(h('p', {class:'fail'}, report.error)); return; }
+      if (report.kind === 'learn') { body.replaceChildren(h('p', {}, report.lessons.length ? 'Later agents follow what you accept, so read each one in full.' : 'Nothing that a later job has to know.'), ...report.lessons.map((lesson, index) => lessonPanel(report, lesson, index)), h('div', {class:'row'}, button('Remove', () => act('remove-report', {report_id:report.id}, 'Removed.')))); return; }
       try { body.replaceChildren(...[markdown((await get('/api/report?id=' + encodeURIComponent(report.id))).text)].flat(), h('div', {class:'row'}, button('Remove', () => act('remove-report', {report_id:report.id}, 'Removed.')))); } catch (error) { body.replaceChildren(h('p', {class:'fail'}, error.message)); }
     };
     box.addEventListener('toggle', load);
@@ -1297,6 +1307,8 @@ async function refresh() {
   try { data = await get('/api/state'); }
   catch { $('state').textContent = 'The factory isn’t running. Start it with: factory serve'; boardKey = ''; $('toggle').disabled = true; return; }
   drawBoard();
+  const undecided = data.reports.flatMap(report => report.lessons).filter(lesson => lesson.state === 'new').length;
+  $('open-reports').textContent = undecided ? `Questions (${undecided} ${undecided === 1 ? 'lesson' : 'lessons'})` : 'Questions';
   drawReports();
   notify();
   if (openJob) drawSheet();

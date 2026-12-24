@@ -12,16 +12,17 @@ import tempfile
 import threading
 import time
 import webbrowser
+from datetime import date
 from pathlib import Path
 
-from . import __version__, client, evidence, hve, sandbox, specs, stats
+from . import __version__, client, evidence, hve, lessons, sandbox, specs, stats
 from .core import FINISHED, PROFILES, SECOND_OPINION, FactoryError, InstanceLock, Models, Store, matches
 from .demo import DEMO, TOUR, DemoWorld, demo_skills, tour
 from .deploy import Deployer
 from .engine import Engine
 from .preview import Preview, browser
 from .project import PACKAGE, Project, deploy_choice, find_root, git_output, load_briefs, placeholders
-from .reports import KINDS
+from .reports import ASKED
 from .server import Server
 from .setup import NEW_LIMITS
 from .setup import init as init_project
@@ -43,6 +44,7 @@ HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
   factory build JOB         build a plan that you approved
   factory resume JOB        go on with a job that stopped
   factory verify JOB        check once more that a deployed job works where it runs
+  factory learn JOB         have an agent look back at a job for lessons, which you accept or refuse
   factory ask KIND SUBJECT  a report and no change: research, challenge, review, refine, estimate
   factory open              open the dashboard in a browser that can approve
   factory status            list the jobs
@@ -187,6 +189,19 @@ def ask(args) -> int:
         if full.is_relative_to(found.root.resolve()):
             subject = full.relative_to(found.root.resolve()).as_posix()
     report_id = factory.act("ask", kind=args.kind, subject=subject, reviewers=args.reviewers or [], post=args.post)
+    return follow(factory, report_id)
+
+
+def learn(args) -> int:
+    found = project()
+    factory = client.connect(found) or client.start(found)
+    done = follow(factory, factory.act("learn", job_id=args.job))
+    print("Accept or refuse each lesson in the dashboard, under Questions. Nothing is used before that.")
+    return done
+
+
+def follow(factory, report_id: str) -> int:
+    """Wait for an answer and print it."""
     print(f"Asked: {report_id}. An agent takes a few minutes. Closing this doesn't stop it, and the answer is in the "
           f"dashboard too: {factory.address}\n", flush=True)
     while True:
@@ -519,6 +534,15 @@ def doctor(args) -> int:
     if "blockedBy" not in version("gh", "issue", "list", "--help", whole=True):
         print("note  This GitHub CLI is too old to say which issues block others. The factory works, but can't wait "
               "for them.")
+    known = [lesson for path in sorted((found.root / lessons.FOLDER).glob("*.md"))
+             if (lesson := lessons.read(path.name, path.read_text(encoding="utf-8")))]
+    lost, old = lessons.stale(known, tracked, date.today())
+    if lost:
+        print(f"note  These lessons match no file any more: {', '.join(lost)}. Change or delete them in "
+              f"{lessons.FOLDER}/.")
+    if old:
+        print(f"note  Nobody has confirmed these lessons for {lessons.OLD} days: {', '.join(old)}. When one still "
+              "holds, set its `verified` date.")
     skill = found.root / ".github" / "skills" / "factory" / "SKILL.md"
     if skill.is_file() and skill_version(skill) < skill_version(PACKAGE / "templates" / "SKILL.md"):
         print("note  The /factory skill of this project is older than this factory. Delete "
@@ -606,8 +630,11 @@ def main() -> int:
     verifier = commands.add_parser("verify", help="check once more that a deployed job works where it runs")
     verifier.add_argument("job", help="the job's name, as `factory status` shows it")
     verifier.set_defaults(run=verify)
+    learner = commands.add_parser("learn", help="have an agent look back at a job for lessons")
+    learner.add_argument("job", help="the job's name, as `factory status` shows it")
+    learner.set_defaults(run=learn)
     asker = commands.add_parser("ask", help="a report from one agent that changes nothing")
-    asker.add_argument("kind", choices=KINDS)
+    asker.add_argument("kind", choices=ASKED)
     asker.add_argument("subject", nargs="+", help="a question for research, a pull request's number for review and "
                                                   "refine, an issue's number or a file for challenge and estimate")
     asker.add_argument("--as", dest="reviewers", action="append", metavar="REVIEWER",

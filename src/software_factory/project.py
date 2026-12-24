@@ -35,6 +35,7 @@ DEFAULTS = {
         "critic": "claude-opus-5.6",
         "tester": "claude-sonnet-5.6",
         "diagnoser": "claude-opus-5.6",
+        "retrospective": "claude-sonnet-5.6",
         "builder": "claude-opus-5.6",
         "reviewer-code": {"low": "claude-haiku-5.5", "medium": "claude-sonnet-5.6", "high": "claude-opus-5.6"},
         "reviewer-ux": "claude-sonnet-5.6",
@@ -59,6 +60,7 @@ DEFAULTS = {
     "evidence": {"require": [], "critical": []},
     "acceptance_tests": {"paths": [], "run": "", "passed": "", "config": [], "cwd": ".", "python": ".venv",
                          "timeout_minutes": 30},
+    "knowledge": {"propose": False},
     "recovery": {"on": False, "max_replans": 2},
     "retries": {"times": 0, "wait_seconds": [60, 300]},
     "limits": {"job_credits": 0, "day_credits": 0, "job_minutes": 0, "report_credits": 300},
@@ -80,7 +82,7 @@ DEFAULTS = {
 FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox",
          "second_opinion", "preview", "copilot_review", "decisions", "execution",
          "evidence", "acceptance_tests",
-         "recovery", "retries")
+         "recovery", "retries", "knowledge")
 EVENTS = (*DEFAULTS["notify"]["on"], "finished")
 
 # What GitHub says a review costs on average, in credits. The real cost can't be read.
@@ -329,6 +331,7 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
                  "acceptance_tests.passed must match what your test tool prints when a test ran and passed.")
         except re.error as error:
             raise FactoryError(f"factory/config.json: acceptance_tests.passed: {error}.") from None
+    need(type(config["knowledge"]["propose"]) is bool, "knowledge.propose must be true or false.")
     recovery, retries = config["recovery"], config["retries"]
     need(type(recovery["on"]) is bool, "recovery.on must be true or false.")
     for where, value in (("recovery.max_replans", recovery["max_replans"]), ("retries.times", retries["times"])):

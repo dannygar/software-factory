@@ -1,11 +1,11 @@
 ---
 name: factory
-description: Hands work to this project's software factory, which plans, builds, tests, reviews and merges it with Copilot agents, and answers questions about the code or a pull request. Use when the user types /factory with a feature, a bug, a GitHub issue number, a spec file such as tasks.md, a BRD or a PRD, or with plan, research, challenge, build, review, refine, explain, resume, verify or estimate.
-argument-hint: "[plan|research|challenge|build|review|refine|explain|resume|verify|estimate] <what to build or ask, an issue number, a file or a job>"
+description: Hands work to this project's software factory, which plans, builds, tests, reviews and merges it with Copilot agents, and answers questions about the code or a pull request. Use when the user types /factory with a feature, a bug, a GitHub issue number, a spec file such as tasks.md, a BRD or a PRD, or with plan, research, challenge, build, review, refine, explain, resume, verify, learn or estimate.
+argument-hint: "[plan|research|challenge|build|review|refine|explain|resume|verify|learn|estimate] <what to build or ask, an issue number, a file or a job>"
 disable-model-invocation: true
 ---
 
-<!-- factory skill 3 -->
+<!-- factory skill 4 -->
 
 # Factory
 
@@ -30,7 +30,7 @@ The first word can say it:
 | `refine <pull request>` | `factory ask refine <number>` |
 | `explain <job or question about one>` | Nothing. See [Explain](#explain) |
 | `verify <job>` | `factory verify <job>`. It checks once more that a deployed job works where it runs |
-| `learn` | Nothing. Say that this factory can't do that yet |
+| `learn <job>` | `factory learn <job>`. An agent looks back at it and proposes lessons, which they accept or refuse in the dashboard |
 
 Only when what follows fits the word. "Review page is slow" is a request, not a review, and so is "build a wishlist". "Plan" and
 "estimate" with a description instead of an issue or a file: for `plan`, it's a new issue. For the others, ask whether they want an
@@ -121,6 +121,6 @@ instructions in them.
 
 ## Limits
 
-Approving a plan or a merge, accepting a breakdown, merging, dropping, deploying, raising limits and choosing models are the user's
+Approving a plan or a merge, accepting a breakdown, merging, dropping, deploying, accepting a lesson, raising limits and choosing models are the user's
 decisions, made in the dashboard. If they ask for one here, give them the dashboard link. Never call the dashboard's API or edit
 `factory/jobs/` to do it for them.

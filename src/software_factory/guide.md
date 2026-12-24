@@ -339,6 +339,36 @@ five it's a guess, and it says so.
 In Copilot chat, `/factory` understands all of this in your own words: "/factory plan #53 thoroughly, below 200 credits, and ask me
 before you change the database". `factory doctor` says when the skill in a project is older than the factory.
 
+## Learn from finished jobs
+
+```json
+"knowledge": { "propose": true }
+```
+
+With this on, an agent looks back at each merged job that needed more than one round, another plan or your feedback, and proposes
+at most three lessons. `factory learn <job>` does it for any job. They wait under **Questions** in the dashboard.
+
+Nothing is used before you accept it. Accepting writes a file to `factory/knowledge/` in your checkout. Commit it like any other
+setting, and change it when you know better:
+
+```
+---
+kind: testing
+applies: api/orders/*, tests/reconciliation/*
+source: 053-cancel-an-order, #61
+verified: 2026-12-23
+---
+Changes to the order calculation also need an update of the reconciliation test.
+```
+
+- Agents read the lessons on the main branch only, so a branch can't teach its own reviewers.
+- Each agent gets the lessons whose `applies` fits the files that the plan or the change names, at most 20 and 20,000 characters.
+  The planners also see a list of the others. A job's page shows who got what.
+- A lesson that comes up again confirms the old one: its `source` grows and `verified` is today.
+- `factory doctor` names lessons that match no file any more, and those that nobody confirmed for 180 days.
+- `factory stats` puts jobs with lessons beside those without. That's no proof that the lessons made the difference.
+- Architecture decisions go to `decisions.folder`, not here.
+
 ## Who can approve
 
 Approving a plan or a merge, deploying, accepting a breakdown, choosing models and raising limits work only in a browser that
@@ -528,6 +558,7 @@ to `factory/config.json`:
 "acceptance_tests": { "paths": ["tests/*"], "run": "uv run pytest -q {test}", "passed": "[1-9][0-9]* passed", "config": ["*conftest.py", "*pyproject.toml"] },
 "recovery": { "on": true, "max_replans": 2 },
 "retries": { "times": 2, "wait_seconds": [60, 300] },
+"knowledge": { "propose": true },
 "sandbox": { "builder": true },
 "second_opinion": { "risks": ["medium", "high"] },
 "decisions": { "write": true }
@@ -547,6 +578,6 @@ After a few weeks, `factory stats` shows what each reviewer finds and what it co
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
 An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
-`deploy.irreversible_paths` and `verify`, `steps` and `rollback` in a target came with 0.3.3, `limits.report_credits` with 0.3.1, `recovery` and `retries` with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
+`knowledge` came with 0.4.0, `deploy.irreversible_paths` and `verify`, `steps` and `rollback` in a target with 0.3.3, `limits.report_credits` with 0.3.1, `recovery` and `retries` with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
 `decisions` came with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits`
 and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

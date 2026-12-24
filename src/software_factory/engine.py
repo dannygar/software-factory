@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import deploy as deploying
-from . import evidence, profiles, recovery, specs
+from . import evidence, lessons, profiles, recovery, specs
 from .core import (ACTIVE, FINISHED, LEAST_CREDITS, PROFILES, RISKS, TRANSITIONS, WRITERS, FactoryError, LimitReached,
                    Models, Passing, Stopped, Store, SECOND_OPINION, agent_cap, costs, human_reasons, matches, now,
                    overlap,                   ran_on, route)
@@ -148,6 +148,7 @@ class Engine:
     def _tick(self) -> None:
         self._finish_ended()
         self._announce()
+        self._look_back()
         self._start_ready_jobs()
         if time.monotonic() < self._next_poll:
             return
@@ -506,6 +507,9 @@ class Engine:
         new = [] if judge or role == "tester" else [note["file"] for note in added if not note["taken"]]
         words = [note["file"] for note in job["follow_ups"] if role in note.get("to", ())]
         session = session or self._session(job, role) or str(uuid.uuid4())
+        learned = self._lessons(job, role)
+        if learned:
+            brief += f"\n\n{learned}\n"
         prompt = self.store.write(job["id"], f"prompts/{stem}.md", (
             f"{brief}\n## This job\n\n- Issue: #{job['issue']}\n- Job folder (read only): {folder}\n"
             f"- Repository checkout: {job['worktree']}\n- Branch: {job['branch']}, based on "
@@ -696,6 +700,21 @@ class Engine:
         fields.setdefault("replans", 0)
         self.store.advance(job["id"], "build", note, round=job["round"] + 1, reviews={}, approved=None,
                            last_round=job["round"] + self.config["max_rounds"], build_reason=reason, **fields)
+
+    def _lessons(self, job: dict, role: str) -> str:
+        """What earlier jobs found out about the files that an agent works on, as the base branch has it."""
+        known = lessons.load(self.git) if role in lessons.LEARNERS else []
+        if not known:
+            return ""
+        folder, planner = self.store.folder(job["id"]), role in lessons.PLANNERS
+        reports = [path.read_text(encoding="utf-8") for name in ("issue.md", "intake.md", "research.md", "spec.md")
+                   if (path := folder / name).is_file()]
+        files = [*lessons.named(*reports), *job["touches"]]
+        if role in ("builder", "reviewer-code") and job["round"]:
+            files += self.git.changed(job["worktree"])[0]
+        text, given, left = lessons.hand_out(known, files, planner)
+        self.store.update(job["id"], lambda saved: saved["lessons"].update({role: {"given": given, "left": left}}))
+        return text
 
     def _decisions(self, role: str, folder: Path) -> str:
         """Tell an agent about the project's decisions, and give it those of the base branch."""
@@ -2124,6 +2143,47 @@ class Engine:
     def ask(self, kind: str, subject: str, reviewers: list, post: bool) -> str:
         return self.reports.ask(kind, subject, [str(name) for name in reviewers], post)
 
+    @property
+    def _knowledge(self) -> Path:
+        """Where accepted lessons are written: the checkout that the factory runs from."""
+        return (self.store.root if self.demo else Path(self.git.repo)) / lessons.FOLDER
+
+    def _look_back(self) -> None:
+        """Ask for lessons once a job with trouble is over, where the project wants that."""
+        for job in self.store.jobs():
+            if job["learned"] is not False or job["stage"] != "done":
+                continue
+            try:
+                if self.config["knowledge"]["propose"] and lessons.troubled(job):
+                    self.learn(job["id"])
+                self.store.update(job["id"], {"learned": True})
+            except FactoryError:
+                return  # others are being answered, so it gets its turn later
+
+    def learn(self, job_id: str) -> str:
+        """Have an agent look back at a job. It only proposes: nothing is used before a person accepts it."""
+        lessons.refuse(self.store.get(job_id))
+        return self.reports.ask("learn", job_id, [], False)
+
+    def accept_lesson(self, report_id: str, index: int) -> str:
+        """Write a proposed lesson into the checkout. It counts once it's on the base branch."""
+        report = self.reports.get(report_id)
+        lesson = self._lesson(report, index)
+        name = lessons.keep(self._knowledge, lesson, self.store.get(report["subject"]), self._today())
+        self.reports.settle(report_id, index, "accepted", name)
+        return f"{lessons.FOLDER}/{name}"
+
+    def refuse_lesson(self, report_id: str, index: int) -> None:
+        self._lesson(self.reports.get(report_id), index)
+        self.reports.settle(report_id, index, "refused")
+
+    @staticmethod
+    def _lesson(report: dict, index: int) -> dict:
+        found = report.get("lessons", [])
+        if not 0 <= index < len(found) or found[index]["state"] != "new":
+            raise FactoryError("There is no such lesson to decide about.")
+        return found[index]
+
     def remove_report(self, report_id: str) -> None:
         self.reports.remove(report_id)
 
@@ -2646,6 +2706,7 @@ class Engine:
                 "job_minutes": self.config["limits"]["job_minutes"],
                 "notify_on": self.config["notify"]["on"],
                 "reports": [{**{key: report[key] for key in ("id", "kind", "subject", "state", "error", "created")},
+                             "lessons": report.get("lessons", []),
                              "credits": sum(costs(report["agents"]))} for report in self.reports.all()[:-31:-1]],
                 "models": self.models.settings(), "name": self.config["name"],
                 "environments": [{key: env[key] for key in ("name", "label", "confirm")}

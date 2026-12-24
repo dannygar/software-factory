@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from software_factory import cli, client, evidence, hve, profiles, recovery, sandbox, specs, stats
+from software_factory import cli, client, evidence, hve, lessons, profiles, recovery, sandbox, specs, stats
 from software_factory import deploy as deploying
 from software_factory.core import FactoryError, Passing, InstanceLock, Models, Stopped, Store, human_reasons, overlap
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
@@ -3496,6 +3496,108 @@ class TestReleases:
         deployer.roll_back(targets=["a"], **about)
         said = log.read_text(encoding="utf-8")
         assert "_watch-live" not in said.split("Deploying a")[1] and "['10']" in said and f"['to {first}']" in said
+
+
+LESSON = """---
+kind: testing
+applies: web/src/*, web/tests/*
+source: 053-cancel-an-order, #61
+verified: 2026-10-01
+---
+Changes to the page also need an update of its picture test.
+"""
+
+
+class TestLessons:
+    REPORT = """LESSONS: 2
+
+## Lessons
+
+### 1. Keys belong to the gallery
+Kind: failure
+Applies: `web/src/gallery.js`, web/tests/*
+Evidence: round-1/checks.md
+
+Listen for keys on the gallery itself.
+
+### 2. Write good tests
+Kind: testing
+Applies: *
+
+No evidence for this one.
+"""
+
+    def ready(self, engine):
+        deadline = time.monotonic() + 10
+        while any(report["state"] == "running" for report in engine.reports.all()) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return engine.reports.all()
+
+    def test_only_one_with_evidence_counts_and_a_repeat_confirms_the_old_one(self, tmp_path):
+        found = lessons.proposed(self.REPORT)
+        assert [(lesson["title"], lesson["applies"]) for lesson in found] == [
+            ("Keys belong to the gallery", ["web/src/gallery.js", "web/tests/*"])]
+        job = {"id": "104-gallery", "pr": 304, "issue": 104}
+        name = lessons.keep(tmp_path, found[0], job, date(2026, 12, 23))
+        kept = lessons.read(name, (tmp_path / name).read_text(encoding="utf-8"))
+        assert (kept["source"], kept["verified"]) == ("104-gallery, #304", "2026-12-23")
+        again = {**found[0], "text": "Other words.", "repeats": name}
+        assert lessons.keep(tmp_path, again, {**job, "id": "105-more"}, date(2027, 1, 5)) == name
+        kept = lessons.read(name, (tmp_path / name).read_text(encoding="utf-8"))
+        assert kept["text"] == "Listen for keys on the gallery itself." and kept["verified"] == "2027-01-05"
+        assert "104-gallery" in kept["source"] and "105-more" in kept["source"]
+        assert lessons.keep(tmp_path, {**again, "repeats": "../gone.md"}, job, date(2027, 1, 5)) != name
+
+    def test_the_caps_hold_and_what_is_left_out_is_counted(self):
+        def lesson(number, applies="web/*", size=10):
+            return {"name": f"{number}.md", "kind": "testing", "applies": [applies], "source": "", "text": "x" * size,
+                    "verified": f"2026-01-{number:02}"}
+        text, given, left = lessons.hand_out([lesson(number) for number in range(1, 26)], ["web/a.js"], False)
+        assert len(given) == 20 and given[0] == "25.md" and left == 5 and "5 more apply" in text
+        _, given, left = lessons.hand_out([lesson(1, size=15_000), lesson(2, size=15_000)], ["web/a.js"], False)
+        assert (given, left) == (["2.md"], 1)
+        other = [lesson(1, "api/*")]
+        assert lessons.hand_out(other, ["web/a.js"], False) == ("", [], 0)
+        assert "1.md" in lessons.hand_out(other, ["web/a.js"], True)[0]
+
+    def test_agents_get_what_fits_their_files_from_the_base_branch(self, world, tmp_path):
+        engine = make_engine(world, tmp_path)
+        world.lessons = {"pictures.md": LESSON, "api.md": LESSON.replace("web/", "api/"), "README.md": "# Lessons\n"}
+        job = run(engine, 101)
+        assert job["lessons"]["builder"] == job["lessons"]["reviewer-code"] == {"given": ["pictures.md"], "left": 0}
+        folder = engine.store.folder(job["id"])
+        told = next(folder.glob("prompts/*reviewer-code*.md")).read_text(encoding="utf-8")
+        assert "update of its picture test" in told and "api.md" not in told
+        assert "reviewer-tests" not in job["lessons"] and "approver" not in job["lessons"]
+
+    def test_a_job_with_trouble_is_looked_back_at_once_and_a_person_decides(self, world, tmp_path):
+        engine = make_engine(world, tmp_path, knowledge={"propose": True})
+        engine.demo = True  # so an accepted one is written beside the jobs, not into a checkout
+        job = run(engine, 101)
+        engine.store.update(job["id"], {"stage": "done", "round": 2, "learned": False})
+        engine.store.update(job["id"], lambda saved: saved["deploy"].update(merge_commit="abc"))
+        engine._look_back()
+        engine._look_back()
+        report, = self.ready(engine)
+        assert report["kind"] == "learn" and report["lessons"][0]["state"] == "new", report
+        assert not engine._knowledge.exists()
+        path = engine.accept_lesson(report["id"], 0)
+        assert (engine.store.root / path).is_file()
+        with pytest.raises(FactoryError, match="no such lesson"):
+            engine.refuse_lesson(report["id"], 0)
+
+    def test_a_job_from_before_is_never_looked_back_at(self, world, tmp_path):
+        engine = make_engine(world, tmp_path, knowledge={"propose": True})
+        job = run(engine, 101)
+        engine.store.update(job["id"], {"stage": "done", "round": 2, "learned": None})
+        engine._look_back()
+        assert not engine.reports.all()
+
+    def test_doctor_names_the_lost_and_the_old(self):
+        known = [lessons.read("pictures.md", LESSON), lessons.read("api.md", LESSON.replace("web/", "api/"))]
+        assert lessons.stale(known, ["web/src/app.js"], date(2026, 12, 23)) == (["api.md"], [])
+        assert lessons.stale(known, ["web/src/app.js", "api/src/a.py"], date(2027, 6, 1)) == (
+            [], ["pictures.md", "api.md"])
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")

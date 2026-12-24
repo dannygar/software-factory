@@ -16,12 +16,14 @@ import traceback
 import uuid
 from pathlib import Path
 
+from . import lessons
 from .core import LEAST_CREDITS, FactoryError, LimitReached, Stopped, Store, now
 from .evidence import section
 
 # Each kind, the agent that answers it, and what it may be asked about.
 KINDS = {"research": "researcher", "challenge": "challenger", "review": "reviewer-code", "refine": "refiner",
-         "estimate": "intake"}
+         "estimate": "intake", "learn": "retrospective"}
+ASKED = tuple(kind for kind in KINDS if kind != "learn")  # that one has a command of its own
 ABOUT_A_PR = ("review", "refine")
 ENOUGH = 5  # merged jobs that a range of credits needs before it's more than a guess
 TASKS = {
@@ -37,6 +39,8 @@ TASKS = {
     "refine": "Look at the pull request for what could go. request.md is what its author wrote and diff.patch is the "
               "change. There is no spec.md and no build.md, and nobody has said that it works.",
     "estimate": "Estimate the work that source.md asks for.",
+    "learn": "Look back at the job whose reports are in the `job` folder. knowledge.md holds the lessons that exist. "
+             "The checkout is the base branch as it is now, with the job's change in it.",
 }
 
 
@@ -81,11 +85,11 @@ class Reports:
         """Start an answer. Returns its name right away, because an agent takes minutes."""
         engine, subject = self.engine, subject.strip()
         if kind not in KINDS:
-            raise FactoryError(f"{kind!r} isn't a kind of question. Use {', '.join(KINDS)}.")
+            raise FactoryError(f"{kind!r} isn't a kind of question. Use {', '.join(ASKED)}.")
         if not subject:
             raise FactoryError("Say what it's about.")
         number = re.fullmatch(r"(?:#|https://github\.com/\S+/(?:issues|pull)/)?(\d+)", subject)
-        number = int(number[1]) if number and kind != "research" else None
+        number = int(number[1]) if number and kind not in ("research", "learn") else None
         if kind in ABOUT_A_PR and number is None:
             raise FactoryError(f"A {kind} is about a pull request, so give its number.")
         if post and number is None:
@@ -117,6 +121,8 @@ class Reports:
             texts = [self._agent(report, role, folder, checkout) for role in report["roles"]]
             text = "\n\n".join(texts) if len(texts) == 1 else "\n\n".join(
                 f"# {role}\n\n{text}" for role, text in zip(report["roles"], texts))
+            if report["kind"] == "learn":
+                report["lessons"] = lessons.proposed(text)
             if report["kind"] == "estimate":
                 text += f"\n\n{self.cost(text)}"
             Store.put(folder / "report.md", text.strip() + "\n")
@@ -149,7 +155,15 @@ class Reports:
                 quoted(pull["body"]))) + "\n")
             Store.put(folder / "diff.patch", engine.git.diff_of(head))
             return head
-        if number is not None:
+        if kind == "learn":
+            source = engine.store.folder(subject)
+            for path in source.rglob("*"):
+                name = path.relative_to(source)
+                if path.suffix in (".md", ".json") and name.parts[0] not in ("skills", "decisions", "prompts"):
+                    Store.put(folder / "job" / name, path.read_text(encoding="utf-8", errors="replace"))
+            known = [f"## {lesson['name']}\n\n{lessons.write(lesson)}" for lesson in lessons.load(engine.git)]
+            Store.put(folder / "knowledge.md", "\n".join(known) or "There are no lessons yet.\n")
+        elif number is not None:
             Store.put(folder / "source.md", quote_issue(engine.github.issue(number)))
         elif kind == "research":
             Store.put(folder / "question.md", subject + "\n")
@@ -222,6 +236,13 @@ class Reports:
         total = f" Together that's {parts * low:,.0f} to {parts * high:,.0f}." if parts > 1 else ""
         return (f"## Cost\n\n{low:,.0f} to {high:,.0f} credits{times}, going by {len(used)} merged "
                 f"{'job' if len(used) == 1 else 'jobs'}{about}.{total}{guess}")
+
+    def settle(self, report_id: str, index: int, state: str, file: str = "") -> None:
+        """Keep what a person decided about a proposed lesson."""
+        with self._lock:
+            report = {key: value for key, value in self.get(report_id).items() if key != "text"}
+            report["lessons"][index].update(state=state, file=file)
+            self._save(report)
 
     def remove(self, report_id: str) -> None:
         if self.get(report_id)["state"] == "running":

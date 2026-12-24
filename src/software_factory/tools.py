@@ -345,7 +345,7 @@ class Git:
             names = [name for name in self("ls-tree", "-r", "--name-only", "-z", tree).split("\0")
                      if name.lower().endswith(".md")]
             # The tree's id changes with anything in it, so this is read again only then.
-            self._folders = {tree: {name: self("show", f"{tree}:{name}") for name in names}}
+            self._folders[tree] = {name: self("show", f"{tree}:{name}") for name in names}
         return dict(self._folders[tree])
 
     def documents(self) -> list[str]:

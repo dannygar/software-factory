@@ -38,8 +38,21 @@ def collect(store: Store, days: int | None = None) -> dict:
         "first_round": {"passed": first.count("PASS"), "of": len(first)},
         "agents": _agents(jobs),
         "deploys": counts(changes),
+        "lessons": _lessons(merged),
         "reviewers": _reviewers(store, jobs),
         "people": [{"reason": reason, "times": times} for reason, times in _people(changes).most_common()]}
+
+
+def _lessons(merged: list[dict]) -> list[dict]:
+    """Merged jobs whose agents got lessons beside those without. Two groups of jobs, not a proof that lessons help."""
+    groups = {True: [], False: []}
+    for job in merged:
+        groups[any(got["given"] for got in job["lessons"].values())].append(job)
+    if not groups[True]:
+        return []
+    return [{"with": got, "jobs": len(jobs), "rounds": round(median(job["round"] for job in jobs), 1),
+             "credits": round(median(sum(costs(job["agents"])) for job in jobs), 1)}
+            for got, jobs in groups.items() if jobs]
 
 
 def _estimated(run: dict) -> bool:
@@ -155,6 +168,10 @@ def report(found: dict) -> str:
     if found["people"]:
         lines += ["", *_table(("Why it came to a person", "Times"), [
             (row["reason"], str(row["times"])) for row in found["people"]])]
+    if found["lessons"]:
+        lines += ["", *_table(("Merged jobs", "How many", "Rounds, in the middle", "Credits, in the middle"), [
+            ("with lessons" if row["with"] else "without lessons", str(row["jobs"]), f"{row['rounds']:g}",
+             f"{row['credits']:,.0f}") for row in found["lessons"]])]
     if found["deploys"]:
         lines += ["", *_table(("Deploys to", "Finished", "Checked and fine", "Failed", "Rolled back"), [
             (row["environment"], *(str(row[key]) for key in ("finished", "verified", "failed", "rolled_back")))
