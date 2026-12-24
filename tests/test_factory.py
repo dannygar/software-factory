@@ -3295,6 +3295,209 @@ class TestSideBySide:
             {"issue": 109, "url": shown[ids[1]]["url"], "files": ["web/src/app.js"]}]
 
 
+class TestReleases:
+    """Watching a deploy, promoting it in steps, and going back. Issue 101 changes only the web target."""
+
+    BACK = {"run": ["back", "{previous}"], "auto": False}
+
+    def make(self, world, tmp_path, minutes=0, failures=2, auto=None, **target):
+        rules = {"run": ["smoke"], "minutes": minutes, "every_seconds": 0.02, "failures": failures, "limits": {}}
+        more = {"rollback": {**self.BACK, "auto": auto}} if auto is not None else {}
+        deploy = {**DEMO["deploy"], "irreversible_paths": ["db/*"], "targets": [
+            {**found, "verify": rules, **more, **target} if found["name"] == "web" else found
+            for found in DEMO["deploy"]["targets"]]}
+        return make_engine(world, tmp_path, deploy=deploy)
+
+    def until(self, engine, job_id, *stages):
+        deadline = time.monotonic() + 10
+        while (job := engine.store.get(job_id))["stage"] not in stages and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert job["stage"] in stages, (job["stage"], job["waiting"])
+        return job
+
+    def deploy(self, engine, world, number, *envs):
+        job = run(engine, number)
+        engine.request_deploy(job["id"], list(envs or ["staging"]), world.main, {"production": "PRODUCTION"})
+        return job["id"]
+
+    def test_the_next_environment_starts_after_the_check_with_the_same_commit(self, world, tmp_path):
+        engine = self.make(world, tmp_path, minutes=0.01)
+        world.unwell = lambda env, *_: ["slow"] if len(names(world, "check")) == 1 else []  # one isn't enough
+        job = run(engine, 101)
+        commit = world.main
+        engine.request_deploy(job["id"], ["staging", "production"], commit, {"production": "PRODUCTION"})
+        self.until(engine, job["id"], "verifying")
+        world.main = "b" * 40  # something else merges meanwhile
+        assert not engine.releases.holds_main(engine.store.get(job["id"]))
+        job = self.until(engine, job["id"], "done")
+        assert [call[2] for call in names(world, "deploy")] == ["staging", "production"]
+        assert {call[3] for call in names(world, "check")} == {commit} and len(names(world, "check")) > 3
+        assert all(result["verified"] for result in job["deploy"]["results"].values())
+        assert stats.collect(engine.store)["deploys"][0] == {
+            "environment": "staging", "finished": 1, "failed": 0, "verified": 1, "rolled_back": 0}
+
+    def test_two_bad_results_in_a_row_stop_it_and_file_one_repair(self, world, tmp_path):
+        engine = self.make(world, tmp_path, minutes=5)
+        world.unwell = lambda *_: ["error_rate of web is 0.4, over 0.02"]
+        job_id = self.deploy(engine, world, 101, "staging", "production")
+        job = self.until(engine, job_id, "deploy-failed")
+        assert len(names(world, "check")) == 2 and len(names(world, "deploy")) == 1
+        assert "doesn't hold up there: error_rate of web is 0.4" in job["waiting"]
+        deadline = time.monotonic() + 5
+        while not (number := engine.store.get(job_id)["deploy"]["results"]["staging"].get("issue")):
+            assert time.monotonic() < deadline
+        engine.releases._file_repair(job_id, "staging", ["web"], ["again"])
+        assert len(world.issues) == 7 and world.issues[number]["labels"] == []
+        assert "error_rate of web is 0.4" in world.issues[number]["body"]
+
+    def test_only_a_deploy_to_the_same_environment_waits_and_a_person_can_end_it(self, world, tmp_path):
+        engine = self.make(world, tmp_path, minutes=5)
+        first, second = self.deploy(engine, world, 101), self.deploy(engine, world, 102)
+        self.until(engine, first, "verifying")
+        time.sleep(0.1)
+        assert engine.store.get(second)["stage"] == "deploying"
+        assert "Waits until #101" in engine.store.get(second)["deploy"]["results"]["staging"]["note"]
+        with pytest.raises(FactoryError, match="End the check"):
+            engine.stop(first)
+        engine.end_watch(first)
+        self.until(engine, second, "verifying")
+        assert engine.store.get(first)["deploy"]["results"]["staging"]["verified"] is False
+        engine.end_watch(second)
+
+    def test_a_restart_goes_on_with_what_was_left(self, world, tmp_path):
+        engine = self.make(world, tmp_path, minutes=5)
+        job_id = self.deploy(engine, world, 101)
+        self.until(engine, job_id, "verifying")
+        while not engine.store.get(job_id)["deploy"]["watch"]["checks"]:
+            time.sleep(0.01)
+        engine.closing = True
+        engine.releases._threads[job_id].join()
+        engine.store.update(job_id, lambda job: job["deploy"]["watch"].update(left=0.01))
+        again = self.make(world, tmp_path, minutes=5)
+        assert self.until(again, job_id, "deploy")["deploy"]["results"]["staging"]["verified"]
+        assert again.verify(job_id) == ["Staging: everything checked is fine"]
+
+    def test_steps_go_out_one_by_one_and_hold_back_merges(self, world, tmp_path):
+        engine = self.make(world, tmp_path, minutes=0.005, steps=[10, 50, 100])
+        held = []
+        world.unwell = lambda *_: held.append(engine.releases.holds_main(engine.store.jobs()[0])) or []
+        job_id = self.deploy(engine, world, 101)
+        job = self.until(engine, job_id, "deploy")
+        assert [call[4] for call in names(world, "deploy")] == [{"web": 10}, {"web": 50}, {"web": 100}]
+        assert held[0] and not held[-1] and job["deploy"]["results"]["staging"]["share"] == 100
+
+    def test_a_failed_step_says_how_many_have_the_new_version(self, world, tmp_path):
+        engine = self.make(world, tmp_path, minutes=0.005, steps=[10, 50, 100])
+        world.unwell = lambda *_: ["bad"] if len(names(world, "deploy")) == 2 else []
+        job = self.until(engine, self.deploy(engine, world, 101), "deploy-failed")
+        assert "50% of the traffic has the new version" in job["waiting"] and len(names(world, "deploy")) == 2
+
+    def break_second(self, engine, world):
+        """Deploy a version that holds up, then one that doesn't."""
+        good = self.deploy(engine, world, 101)
+        self.until(engine, good, "deploy", "done")
+        commit, bad = world.main, run(engine, 102)
+        world.contains = lambda ancestor, commit, cwd=None: int(ancestor[-9:], 16) <= int(commit[-9:], 16)
+        world.unwell = lambda env, target, found: ["bad"] if found != commit else []
+        engine.request_deploy(bad["id"], ["staging"], world.main, {})
+        return commit, bad["id"]
+
+    def test_going_back_waits_for_a_person_and_says_what_goes_too(self, world, tmp_path):
+        engine = self.make(world, tmp_path, minutes=0, auto=False)
+        commit, job_id = self.break_second(engine, world)
+        job = self.until(engine, job_id, "deploy-failed")
+        back = job["deploy"]["results"]["staging"]["back"]
+        assert back["to"] == commit and back["forbids"] == [] and not names(world, "back")
+        engine.roll_back(job_id, "staging")
+        while engine.store.get(job_id)["deploy"]["results"]["staging"]["status"] != "rolled-back":
+            time.sleep(0.01)
+        job = self.until(engine, job_id, "deploy-failed")
+        assert names(world, "back") == [("back", job_id, "staging", commit)]
+        assert "The check passes again." in job["waiting"]
+        assert engine.releases.live()["staging"]["web"]["deployed"] == commit
+        with pytest.raises(FactoryError, match="tried already"):
+            engine.roll_back(job_id, "staging")
+
+    @pytest.mark.parametrize(("why", "alone"), [
+        ("", True), ("can't be undone: db/1.sql", False), ("No version is known", False), ("Something newer", False)])
+    def test_it_goes_back_alone_only_when_nothing_forbids_it(self, world, tmp_path, why, alone):
+        engine = self.make(world, tmp_path, minutes=0, auto=True)
+        world.differs = ["web/a.js", *(["db/1.sql"] if "undone" in why else [])]  # by whichever job
+        way = engine.releases._way_back
+
+        def look(job, env, commit):
+            if "known" in why:
+                engine.releases._note(env, ["web"], passed=None)
+            if "newer" in why:
+                engine.releases._note(env, ["web"], deployed="c" * 40)
+            return way(job, env, commit)
+        engine.releases._way_back = look
+        _, job_id = self.break_second(engine, world)
+        self.until(engine, job_id, "deploy-failed")
+        time.sleep(0.2)
+        assert bool(names(world, "back")) == alone
+        result = engine.store.get(job_id)["deploy"]["results"]["staging"]
+        assert why in " ".join(result["back"]["forbids"]) and result["status"] == ("rolled-back" if alone else "failed")
+
+    def test_a_rollback_that_fails_is_never_tried_again(self, world, tmp_path):
+        engine = self.make(world, tmp_path, minutes=0, auto=True)
+        world.stuck = True
+        _, job_id = self.break_second(engine, world)
+        self.until(engine, job_id, "deploy-failed")
+        deadline = time.monotonic() + 5
+        while "won't try again" not in (engine.store.get(job_id)["waiting"] or "") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert "won't try again" in engine.store.get(job_id)["waiting"] and len(names(world, "back")) == 1
+        with pytest.raises(FactoryError, match="tried already"):
+            engine.roll_back(job_id, "staging")
+
+    @pytest.mark.parametrize(("limits", "found", "before", "wrong"), [
+        ({"max": 0.02}, {"e": 0.03}, None, "e of web is 0.03, over 0.02"), ({"min": 5}, {"e": 4}, None, "under 5"),
+        ({"max_increase": 0.01}, {"e": 0.03}, {"e": 0.01}, "went from 0.01 to 0.03"),
+        ({"max_increase": 0.01}, {"e": 0.03}, None, ""), ({"max": 1}, {}, None, "doesn't say e"),
+        ({"max": 1}, None, None, "gave no numbers"), ({"max": 1, "max_increase": 1}, {"e": 0.5}, {"e": 0.4}, "")])
+    def test_limits_look_at_the_number_and_at_the_one_before(self, limits, found, before, wrong):
+        said = deploying.over_limits("web", {"e": limits}, found, before)
+        assert wrong in " ".join(said) and bool(said) == bool(wrong)
+
+    @pytest.mark.parametrize(("target", "says"), [
+        ({"steps": [10, 100]}, "needs verify"), ({"verify": {"run": "a"}, "steps": [10, 100]}, "needs {percent}"),
+        ({"verify": {"run": "a"}, "steps": [10, 50], "run": "x {percent}"}, "end with 100"),
+        ({"run": "x {percent}"}, "{percent}"), ({"verify": {"metrics": "a"}}, "need each other"),
+        ({"verify": {"run": "a"}, "rollback": {"run": "x {previous}", "auto": True}}, "irreversible_paths"),
+        ({"verify": {"run": "a"}, "rollback": {"run": "x"}}, "needs {previous}")])
+    def test_settings_that_cannot_work_are_refused(self, target, says):
+        with pytest.raises(FactoryError, match=re.escape(says)):
+            complete({"deploy": {"environments": [{"name": "live"}],
+                                 "targets": [{"name": "a", "paths": ["*"], "run": "x", **target}]}})
+
+    def test_the_real_commands_run_in_a_checkout_of_their_own(self, tmp_path):
+        root = tmp_path / "repo"
+        root.mkdir()
+        git("init", "-qb", "main", cwd=root)
+        (root / "rate.py").write_text("print('Reading...'); print('{\"rate\": 0.5}')", encoding="utf-8")
+        git("add", ".", cwd=root)
+        git("commit", "-qm", "first", cwd=root)
+        first = git("rev-parse", "HEAD", cwd=root)
+        python = [sys.executable, "-c", "import os, sys; print(os.getcwd(), sys.argv[1:])"]
+        config = complete({"deploy": {"environments": [{"name": "live"}], "targets": [{
+            "name": "a", "paths": ["*"], "run": [*python, "{percent}"], "steps": [10, 100],
+            "rollback": {"run": [*python, "to {previous}"]},
+            "verify": {"run": [sys.executable, "-c", "exit(3)"], "metrics": [sys.executable, "rate.py"],
+                       "limits": {"rate": {"max": 0.1, "max_increase": 0.1}}}}]}})
+        processes, log = Processes(), tmp_path / "log"
+        deployer = Deployer(processes, config, Git(processes, "main", root), tmp_path / "wt", root, root)
+        target, about = config["deploy"]["targets"][0], {"job_id": "j", "env": "live", "commit": first, "log": log}
+        assert deployer.measure(target=target, **about) == {"rate": 0.5}
+        assert deployer.check(target=target, before={"rate": 0.1}, **about) == [
+            "the check of a failed (exit 3)", "rate of a is 0.5, over 0.1",
+            "rate of a went from 0.1 to 0.5, up by more than 0.1"]
+        assert deployer.deploy(targets=["a"], percent={"a": 10}, **about) == "Deployed a for 10%."
+        deployer.roll_back(targets=["a"], **about)
+        said = log.read_text(encoding="utf-8")
+        assert "_watch-live" not in said.split("Deploying a")[1] and "['10']" in said and f"['to {first}']" in said
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")
 def test_the_dashboards_script_parses(tmp_path):
     page = (Path(cli.__file__).parent / "dashboard.html").read_text(encoding="utf-8")

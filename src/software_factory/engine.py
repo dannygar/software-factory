@@ -25,6 +25,7 @@ from .evidence import section
 from .phases import phases
 from .hve import Skill
 from .project import PACKAGE, REVIEW_CREDITS, deploy_choice
+from .releases import Releases
 from .reports import Reports
 from .tools import PASSING
 
@@ -79,7 +80,7 @@ class Engine:
         # Held from asking how many credits are left until an agent has them.
         self._credits = threading.Lock()
         self._proof = threading.Lock()  # held while a job's evidence changes
-        self.reports = Reports(self)
+        self.reports, self.releases = Reports(self), Releases(self)
         self._changed: dict[str, tuple[str, list[str]]] = {}
         self.activity: dict[str, dict[str, str]] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -112,13 +113,7 @@ class Engine:
                 self.store.update(job["id"], lambda saved: saved["deploy"].update(choice="ask"))
             if any(run.get("outcome", "ok") is None for run in job["agents"]):
                 self.store.update(job["id"], _end_open_runs)
-            if job["stage"] == "deploying":
-                for result in job["deploy"]["results"].values():
-                    if result["status"] in ("running", "queued"):
-                        result["status"] = "unknown"
-                self.store.advance(
-                    job["id"], "deploy-failed", "interrupted", deploy=job["deploy"],
-                    waiting="The factory stopped during this deploy. Check the environment before you deploy again.")
+            self.releases.recover(job)
 
     def start_queue(self) -> None:
         self.github.ensure_labels()
@@ -1855,7 +1850,7 @@ class Engine:
                 if self._queued(job["id"]):
                     return None
                 with self._main_lock:
-                    if not any(other["stage"] == "deploying" for other in self.store.jobs()):
+                    if not any(map(self.releases.holds_main, self.store.jobs())):
                         self.git.fetch()
                         if not self.git.contains(self.git.upstream, "HEAD", cwd=job["worktree"]):
                             return None
@@ -1994,6 +1989,9 @@ class Engine:
         commit = self.git.fetch()
         found = deploying.plan(self.config, job["deploy"]["files"])
         return {**found, "environments": self.config["deploy"]["environments"], "commit": commit,
+                "steps": {target["name"]: target["steps"] for target in self.config["deploy"]["targets"]
+                          if target.get("steps")},
+                "watches": [target["name"] for target in self.config["deploy"]["targets"] if target.get("verify")],
                 "also": self.git.merges_between(job["deploy"]["merge_commit"], commit)}
 
     def request_deploy(self, job_id: str, environments: list, commit: str, confirm: dict) -> None:
@@ -2017,58 +2015,22 @@ class Engine:
             self._launch(job_id, envs, commit)
 
     def _launch(self, job_id: str, envs: list[str], commit: str) -> None:
-        def mark(job):
-            for env in envs:
-                job["deploy"]["results"][env] = {"status": "queued", "commit": commit, "at": now(), "note": ""}
-        # The move comes first: a second click is refused before it can touch the results.
-        self.store.advance(job_id, "deploying", ", ".join(self._label(env) for env in envs))
-        self.store.update(job_id, mark)
-        self.processes.clear_stop(job_id)
-        # A job's own thread launches its automatic deploy, so this can't reuse _spawn's one-thread rule.
-        threading.Thread(target=self._deploy, args=(job_id, envs, commit), name=f"deploy-{job_id}", daemon=True).start()
+        self.releases.launch(job_id, envs, commit)
 
     def _label(self, env: str) -> str:
         return deploying.environment(self.config, env)["label"]
 
-    def _deploy(self, job_id: str, envs: list[str], commit: str) -> None:
-        def record(env, **fields):
-            self.store.update(job_id, lambda job: job["deploy"]["results"][env].update(at=now(), **fields))
+    def end_watch(self, job_id: str) -> None:
+        self.releases.end_watch(job_id)
 
-        with self._deploy_lock:
-            env = envs[0]
-            try:
-                for env in envs:
-                    if self.closing:
-                        raise FactoryError("The factory closed before this deploy started.")
-                    record(env, status="running")
-                    job = self.store.get(job_id)
-                    targets = deploying.plan(self.config, job["deploy"]["files"])["targets"][env]
-                    log = self.store.folder(job_id) / "deploy" / f"{env}.log"
-                    with self._doing(job_id, f"deploy {self._label(env)}"):
-                        note = self.deployer.deploy(job_id=job_id, env=env, commit=commit, targets=targets, log=log)
-                    record(env, status="ok", note=note)
-                    self._went_live(job_id, env, commit)
-            except Exception as error:  # noqa: BLE001 - a deploy failure must always reach the operator
-                record(env, status="failed", note=str(error))
-                self.store.advance(job_id, "deploy-failed", self._label(env),
-                                   waiting=f"The {self._label(env)} deploy failed. {error}")
-                return
-        job = self.store.get(job_id)
-        targets = deploying.plan(self.config, job["deploy"]["files"])["targets"]
-        live = [env for env, result in job["deploy"]["results"].items() if result["status"] == "ok"]
-        last = [env for env in deploying.names(self.config) if targets[env]][-1]
-        wanted = [env for env in deploying.planned(job["deploy"]["choice"]) if targets[env]]
-        labels = " and ".join(self._label(env) for env in deploying.names(self.config) if env in live)
-        if last in live or (wanted and set(wanted) <= set(live)):
-            self.store.advance(job_id, "done", f"Deployed to {labels}.")
-        else:
-            self.store.advance(job_id, "deploy", waiting=f"Live in {labels}. Deploy it further, or finish here.")
+    def verify(self, job_id: str) -> list[str]:
+        return self.releases.verify(job_id)
 
-    def _went_live(self, job_id: str, env: str, commit: str) -> None:
-        def add(record):
-            for item in record["criteria"]:
-                item["deployed"].append({"environment": env, "at": now(), "commit": commit})
-        self._prove(job_id, add)
+    def roll_back(self, job_id: str, env: str) -> None:
+        self.releases.roll_back(job_id, env)
+
+    def leave(self, job_id: str, env: str) -> None:
+        self.releases.leave(job_id, env)
 
     # ---- What the operator can do ----------------------------------------
 
@@ -2475,6 +2437,8 @@ class Engine:
         job = self.store.get(job_id)
         if job["stage"] == "deploying":
             raise FactoryError("A deploy can't be stopped halfway. Let it finish.")
+        if job["stage"] == "verifying":
+            raise FactoryError("It's being checked where it runs. End the check on its page instead.")
         if job["stage"] not in ACTIVE:
             raise FactoryError(f"{job_id} isn't running.")
         with self._state:
@@ -2663,7 +2627,7 @@ class Engine:
             record, wanted = evidence.load(self.store, job["id"]), self._wanted_proof(job)
             job["proof"] = record and [{**item, "has": evidence.has(item, record),
                                         "lacks": evidence.lacks(item, record, wanted)} for item in record["criteria"]]
-            job["live"] = self.live(job["id"]) or job["stage"] == "deploying"
+            job["live"] = self.live(job["id"]) or job["stage"] in ("deploying", "verifying")
             job["activity"] = dict(self.activity.get(job["id"], {}))
             job["files"] = self.store.files(job["id"])
             job["phases"] = phases(job, [file["name"] for file in job["files"]], job["live"])

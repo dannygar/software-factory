@@ -134,6 +134,40 @@ A merge on GitHub counts at any stage. It deploys by itself only when the merged
 - `ignore_paths` lists files that never cause a deploy. `manual_paths` shows an instruction when a job touches them.
 - `default` is what a job does after its merge unless you say otherwise: `ask`, `none`, `all` or environment names.
 
+### Check that it works there
+
+A deploy that ends without an error can still break something. A target can say how to tell:
+
+```json
+{ "name": "api", "paths": ["api/*"], "run": "./deploy.sh {app} {percent}",
+  "verify": {
+    "run": "python scripts/smoke.py https://{app}.example.com",
+    "metrics": "python scripts/metrics.py {app}",
+    "minutes": 15, "every_seconds": 60, "failures": 2,
+    "limits": { "error_rate": { "max": 0.02, "max_increase": 0.01 } }
+  },
+  "steps": [10, 50, 100],
+  "rollback": { "run": "./deploy.sh {app} {previous}", "auto": false } }
+```
+
+- **`verify`** checks the environment for `minutes` after the deploy. `run` works or fails. `metrics` prints one JSON object of
+  numbers, such as `{"error_rate": 0.004}`, and `limits` says how high (`max`), how low (`min`) or how much worse than before the
+  deploy (`max_increase`) they may get. `failures` bad results in a row fail the check. A command that can't run counts as bad.
+- The next environment starts only after the check, with the same commit. Merges and other jobs go on meanwhile. Another deploy to
+  the same environment waits. **End the check** ends it early, and nothing goes further by itself.
+- **`steps`** sends a share of the traffic first, with a full check after each step. The factory doesn't route traffic: your `run`
+  does, with `{percent}`. Until the last step, nothing merges.
+- **`rollback`** gets `{previous}`, the last commit that passed the check there. When a check fails, the page offers **Roll back**
+  and **Leave it**, and lists every other job whose change would go too. It runs once, and the check runs again. When it fails,
+  everything stops and you're told.
+- **`"auto": true`** goes back without you, but only when a version is known that passed, nothing newer was deployed since, and
+  nothing in between touches `deploy.irreversible_paths`, such as migrations. The factory refuses `auto` without that list.
+- A failed check opens one issue that says what to repair. It has no `factory` label, so nothing is built until you want it. Your
+  main branch keeps the change, and the next deploy brings it again.
+
+`factory verify <job>` checks a deployed job once more at any time. `factory stats` counts deploys that finished, held up, failed
+and went back. The commands run with your real sign-ins, in a checkout of their own.
+
 ## Agents and models
 
 - `models` sets the model for each role. `breakdown` uses the `intake` model unless you
@@ -513,6 +547,6 @@ After a few weeks, `factory stats` shows what each reviewer finds and what it co
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
 An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
-`limits.report_credits` came with 0.3.1, `recovery` and `retries` with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
+`deploy.irreversible_paths` and `verify`, `steps` and `rollback` in a target came with 0.3.3, `limits.report_credits` with 0.3.1, `recovery` and `retries` with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,
 `decisions` came with 0.2.7, `second_opinion`, `preview` and `copilot_review` with 0.2.6, `sandbox` with 0.2.5, `limits`
 and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

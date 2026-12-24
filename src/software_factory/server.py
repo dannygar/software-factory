@@ -31,6 +31,10 @@ ACTIONS = {
     "run-issue": ("run_issue", {"number": int, "deploy": str}),
     "ask": ("ask", {"kind": str, "subject": str, "reviewers": list, "post": bool}),
     "build-plan": ("build_plan", {"job_id": str}),
+    "end-watch": ("end_watch", {"job_id": str}),
+    "verify": ("verify", {"job_id": str}),
+    "roll-back": ("roll_back", {"job_id": str, "env": str}),
+    "leave": ("leave", {"job_id": str, "env": str}),
     "remove-report": ("remove_report", {"report_id": str}),
     "run-anyway": ("run_anyway", {"number": int, "deploy": str}),
     "build-anyway": ("build_anyway", {"job_id": str}),
@@ -64,7 +68,8 @@ OPTIONAL = {"run-issue": {"terms": dict}, "new-feature": {"terms": dict}, "add-s
 
 # What lets work through or lets it cost more. An agent that got at the token must not do these.
 DECISIONS = {"approve", "approve-plan", "accept-breakdown", "deploy", "set-deploy", "set-models", "allow-credits",
-             "allow-today", "allow-time", "accept-gap"}
+             "allow-today", "allow-time", "accept-gap", "end-watch", "roll-back",
+             "leave"}
 
 
 class Keys:

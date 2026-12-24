@@ -249,6 +249,13 @@ What you tell a reviewer or the approver helps it judge. It doesn't change the r
 From a terminal, `factory tell <job> --text-file <file>` does the same for a stopped job. For a running one, it adds a
 follow-up, and `--now` interrupts.
 
+### Know that it works where it runs
+
+A deploy command that ends without an error proves little. Give a target a `verify` command, and the factory checks the environment
+for as long as you say, compares its numbers with those from before, and goes on to the next environment only when it holds up. With
+`steps`, a few users get it first. When a check fails, you can go back with one click, and an issue says what to repair.
+`factory guide` shows how.
+
 ### Limits and notifications
 
 New projects stop at 2,000 credits for a job and 6,000 for a day. You change that under `limits` in
@@ -434,7 +441,8 @@ word in the dashboard.
 - **You can merge or close a pull request on GitHub at any time.** The factory notices within half a minute, stops the
   job's agents and saves work that wasn't in the pull request. If you merged before the tests had passed, it deploys
   nothing by itself.
-- **Nothing rolls back by itself.** A deploy that fails or is interrupted waits for you.
+- **Nothing rolls back by itself**, unless you turn that on for a target. Then it only goes back to a version that passed its
+  check, and never over a change that can't be undone. A deploy that fails or is interrupted waits for you.
 - **Each job uses Copilot AI credits.** In [our evaluation](docs/evaluation.md), small changes took 24 to 127 credits
   with everything on and claude-sonnet-5.6. Larger work takes more. Every agent run has a credit cap and a time limit you can change,
   and so do [a job and a day](#limits-and-notifications).

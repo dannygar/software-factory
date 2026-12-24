@@ -106,7 +106,7 @@ def init(root: Path) -> list[str]:
               "execution": NEW_EXECUTION, "evidence": NEW_EVIDENCE,
               "recovery": NEW_RECOVERY, "retries": NEW_RETRIES,
               **({"acceptance_tests": tests} if tests else {}),
-              "deploy": {"environments": [], "targets": []}}
+              "deploy": {"environments": [], "targets": [], "irreversible_paths": ["*migrations/*"]}}
     files = {
         "factory/config.json": json.dumps(config, indent=2) + "\n",
         "factory/project.md": (PACKAGE / "templates" / "project.md").read_text(encoding="utf-8"),

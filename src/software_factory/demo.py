@@ -90,6 +90,8 @@ DOCUMENTS = {
 }
 
 
+CHECKED = {"run": ["./smoke.sh", "{host}"], "metrics": ["./metrics.sh", "{host}"], "every_seconds": 3, "failures": 2,
+           "minutes": 0.3, "limits": {"error_rate": {"max": 0.02, "max_increase": 0.01}}}
 # What `factory serve --demo` turns on, so that every step can be seen. The tests start from less.
 TOUR = {
     "hve": {"rpi": True, "folder": ""},
@@ -97,6 +99,11 @@ TOUR = {
     "evidence": {"require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"]},
     "acceptance_tests": {**DEMO["acceptance_tests"], "paths": ["*/tests/*"], "passed": "passed",
                          "run": ["npm", "test", "--", "{test}"]},
+    "deploy": {**DEMO["deploy"], "irreversible_paths": ["*migrations/*"], "targets": [
+        # The API is promoted step by step, and both can go back.
+        {**target, "verify": CHECKED, "rollback": {"run": ["./deploy.sh", "back", "{previous}"], "auto": False},
+         **({"steps": [10, 100]} if target["name"] == "api" else {})} if target["name"] != "docs" else target
+        for target in DEMO["deploy"]["targets"]]},
     "recovery": {"on": True, "max_replans": 2},
     "retries": {"times": 2, "wait_seconds": [5, 15]},
     "limits": {**DEMO["limits"], "job_credits": 220, "day_credits": 6000, "job_minutes": 480},
@@ -109,6 +116,9 @@ TOUR = {
 def tour(world: DemoWorld) -> None:
     """Give the demo's jobs something for each step to deal with."""
     world.answers = world.side_by_side = True
+    # The gallery's change makes the shop fail for some people. The one before it was fine.
+    world.unwell = lambda env, target, commit: ["error_rate of web went from 0.004 to 0.051, up by more than 0.01"] if (
+        commit == f"{302:040x}") else []
     world.remarks = {301: [[{
         "id": "T1", "thread": True, "path": "web/src/orders.js", "line": 42, "copilot": True, "answered": False,
         "author": "copilot-pull-request-reviewer",
@@ -206,6 +216,9 @@ class DemoWorld:
         self.spent: dict[str, float] = {}
         self.sizes: dict[int, int] = {}  # how many lines a job changes
         self.side_by_side = False  # whether a breakdown has parts that don't need each other
+        self.unwell = lambda env, target, commit: []  # what a check finds wrong where a change runs
+        self.differs: list[str] = []  # the files between two versions
+        self.stuck = False  # whether going back fails
         self.causes: list[str] = []  # what the diagnoser finds next. Without any, a mistake in the code
         self.contents: dict[str, str] = {}  # what someone changed in an acceptance test, by its file
         self.passes = lambda name, without: not without  # whether an acceptance test passes, also without the change
@@ -624,8 +637,29 @@ class DemoWorld:
 
     # Deploys
 
-    def deploy(self, *, job_id, env, commit, targets, log):
-        self.calls.append(("deploy", job_id, env, tuple(targets)))
+    def between(self, old, new):
+        return list(self.differs)
+
+    def check(self, *, job_id, env, commit, target, before, log):
+        self.calls.append(("check", job_id, env, commit))
+        time.sleep(self.delay / 5)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        wrong = self.unwell(env, target["name"], commit)
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(f"[demo] {target['name']} in {env}: {'; '.join(wrong) or 'fine'}\n")
+        return wrong
+
+    def measure(self, *, job_id, env, commit, target, log):
+        return {"error_rate": 0.004}
+
+    def roll_back(self, *, job_id, env, commit, targets, log):
+        self.calls.append(("back", job_id, env, commit))
+        time.sleep(self.delay * 2)
+        if self.stuck:
+            raise FactoryError("web failed to roll back (exit 1).")
+
+    def deploy(self, *, job_id, env, commit, targets, log, percent=None):
+        self.calls.append(("deploy", job_id, env, tuple(targets), *([percent] if percent else [])))
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a", encoding="utf-8") as handle:
             handle.write(f"[demo] Deploying {', '.join(targets)} to {env} from {commit[:8]}\n")
