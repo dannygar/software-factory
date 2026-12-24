@@ -1,0 +1,13 @@
+{
+  "kind": "fix",
+  "title": "Some invoices are off by a cent",
+  "request": "Accounting found invoices with a discount where the total differs by one cent from the lines that we print.\n\nEvery printed line shows its amount after the discount, rounded to a cent. The net sum of the invoice has to be the\nsum of those printed lines. VAT is then worked out once, on that sum. Half a cent is always rounded away from zero,\nalso for negative lines, which we use for goods that come back.\n\nAn example that is wrong today: three lines of one product each at 0.55, with 10% discount. Each line prints 0.50,\nso the net sum must be 1.50.",
+  "answer": "Use the rules in the issue and in AGENTS.md. Nothing else about invoices should change.",
+  "criteria": {
+    "net is the sum of the printed lines": "test_net",
+    "half a cent rounds away from zero": "test_half",
+    "lines for returned goods round the same way": "test_returns",
+    "VAT is rounded once": "test_vat",
+    "an invoice without a discount stays the same": "test_plain"
+  }
+}

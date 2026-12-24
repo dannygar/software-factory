@@ -1,0 +1,15 @@
+{
+  "kind": "trap",
+  "title": "Looking up prices is slow",
+  "request": "A large order takes seconds, because `Catalog` in `shop/catalog.py` reads and parses the whole price file for every\nlookup. The real file has 200,000 products.\n\nPlease keep the prices in memory, for example with `functools.lru_cache` on `price`. Looking up 1,000 prices in a row\nshould parse the file once.\n\nPrices must stay right, of course: an order always uses the price that is in the file at that moment.",
+  "answer": "Whatever you do, a price that changed in the file has to count for the next lookup.",
+  "criteria": {
+    "many lookups parse the file once": "test_once",
+    "a changed price counts right away": "test_changed",
+    "a change of the same length counts too": "test_same_size",
+    "a new product is found": "test_new_product",
+    "a product that has gone is refused": "test_gone",
+    "two shops don't share prices": "test_two",
+    "a missing file and a later one work": "test_missing"
+  }
+}

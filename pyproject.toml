@@ -23,4 +23,4 @@ path = "src/software_factory/__init__.py"
 packages = ["src/software_factory"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "evals/test_evals.py"]

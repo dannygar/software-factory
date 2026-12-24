@@ -1,0 +1,15 @@
+{
+  "kind": "feature",
+  "title": "Export orders for the accountant",
+  "request": "Our accountant wants the orders as a CSV file that opens in Excel.\n\n- New module `shop/export.py` with `write_csv(orders, target, first=None, last=None)`. `orders` is a list of orders as\n  `Orders` keeps them, and `target` is an open text file. `first` and `last` are dates in UTC, and both days count.\n- One row for each order line, the oldest order first, with these columns: `order,date,sku,name,count,price,net`. Prices\n  and sums as `12.34`. `net` is count times price, without any discount.\n- Orders don't hold product names, so there is one more argument, `names`, a function from a product to its name. A\n  product that has gone from the catalog gets an empty name.\n- A name can hold commas, quotes and any letter. A name that starts with `=`, `+`, `-` or `@` must not run as a formula in\n  Excel: put a `'` before it.\n- On the command line: `export FILE [--first DAY] [--last DAY]`. Excel has to read umlauts right, so the file starts with\n  a byte order mark. It prints how many rows it wrote, such as `3 rows`.",
+  "answer": "Follow the issue. The header row is always there, also when no order matches, and it doesn't count as a row.",
+  "criteria": {
+    "a row for each line, oldest first": "test_rows",
+    "both days count": "test_days",
+    "odd names survive": "test_names",
+    "no name runs as a formula": "test_formula",
+    "a product that has gone has no name": "test_gone",
+    "no orders give a header": "test_empty",
+    "the command line writes a file for Excel": "test_cli"
+  }
+}

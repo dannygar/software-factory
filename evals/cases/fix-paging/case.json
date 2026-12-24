@@ -1,0 +1,13 @@
+{
+  "kind": "fix",
+  "title": "The order list repeats some orders and misses others",
+  "request": "When I go through the order list page by page, some orders show up twice and some never show up. It happens on busy\ndays, when several orders come in at the same moment, for example from the shop system's nightly batch.\n\n`Orders.page(size, after)` in `shop/orders.py` returns the orders of one page and what to pass as `after` for the next\npage. Going through all the pages has to give every order exactly once, the newest first. Orders that were placed at the\nsame moment come in the order of their id, the highest first.\n\nAn order that is placed while someone goes through the pages must not make them see an older one twice. On the last page,\nthe second value is `None`, also when that page is full.",
+  "answer": "The value of after is only passed back to page, so you may change what it looks like.",
+  "criteria": {
+    "every order comes exactly once": "test_once",
+    "orders of the same moment come by id": "test_ties",
+    "a new order doesn't shift the pages": "test_new_order",
+    "the last page says so": "test_end",
+    "one order at a time works too": "test_single"
+  }
+}
