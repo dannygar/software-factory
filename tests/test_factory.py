@@ -20,15 +20,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from software_factory import (cli, client, evidence, features, hve, lessons, profiles, recovery, sandbox, specs, stats,
-                              workers)
+from software_factory import (cli, client, evidence, features, hve, lessons, profiles, recovery, sandbox, settings,
+                              specs, stats, workers)
 from software_factory import deploy as deploying
 from software_factory.core import FactoryError, Passing, InstanceLock, Models, Stopped, Store, human_reasons, overlap
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
 from software_factory.deploy import Deployer
 from software_factory.engine import Engine, quote_issue, read_left_out
 from software_factory.preview import Preview
-from software_factory.project import Project, complete, deploy_choice, load_briefs
+from software_factory.project import DEFAULTS, Project, complete, deploy_choice, load_briefs
 from software_factory.sandbox import Sandbox
 from software_factory.server import DECISIONS, Server
 from software_factory.setup import detect, init
@@ -4005,6 +4005,85 @@ Show it beside the title.
         both.home.features._update(name, lambda saved: saved.update(check=None))
         assert self.step(both, name)["state"] == "done"
         assert features.totals(both.home.store.root)[0]["merged"] == 2
+
+
+class TestSettingsPage:
+    @pytest.fixture
+    def files(self, tmp_path):
+        folder = tmp_path / "factory"
+        folder.mkdir()
+        (folder / "config.json").write_text(
+            '{"$schema": "x", "limits": {"job_credits": 500}, "merge": {"auto": false}}', encoding="utf-8")
+        return settings.Settings(folder)
+
+    def change(self, files, path, *value):
+        files.save([{"path": path.split("."), **({"value": value[0]} if value else {})}], files.mark())
+        return files.given()
+
+    def test_every_setting_can_be_changed_there(self):
+        def leaves(value, path=()):
+            if not isinstance(value, dict) or not value or path in settings.PATHS:
+                return {path}
+            return {leaf for key, found in value.items() for leaf in leaves(found, (*path, key))}
+        assert leaves(DEFAULTS) == settings.PATHS - {(settings.ABOUT,)}
+
+    def test_it_changes_what_was_asked_and_nothing_else(self, files):
+        assert self.change(files, "merge.method", "squash") == {
+            "$schema": "x", "limits": {"job_credits": 500}, "merge": {"auto": False, "method": "squash"}}
+        assert "limits" not in self.change(files, "limits.job_credits")  # the default again, so the section goes too
+        files.save([{"path": [settings.ABOUT], "value": "# Shop\r\n\r\nSells tea."}], files.mark())
+        assert files.about() == "# Shop\n\nSells tea.\n" and files.mark() != files.loaded
+
+    @pytest.mark.parametrize(("path", "value", "said"), [
+        ("limits.job_credits", 5, "30 or more"), ("limits.job_credits", "many", "whole number"),
+        ("checks", [{"name": "web"}], "checks\\[0\\] needs paths, run"),
+        ("evidence.require", 7, "must be|can't be used"),
+        ("limits", {}, "There is no setting"), ("models.builder", "x", "There is no setting")])
+    def test_what_would_not_start_never_reaches_the_file(self, files, path, value, said):
+        before = files.path.read_bytes()
+        with pytest.raises(FactoryError, match=said):
+            self.change(files, path, value)
+        assert files.path.read_bytes() == before
+
+    def test_a_change_by_someone_else_is_not_overwritten(self, files):
+        mark = files.mark()
+        files.path.write_text("{}", encoding="utf-8")
+        with pytest.raises(FactoryError, match="since you opened them"):
+            files.save([{"path": ["max_rounds"], "value": 4}], mark)
+        assert files.given() == {}
+
+    def test_the_demos_settings_can_be_saved(self):
+        engine, _ = cli.build_demo()
+        shown = engine.read_settings()
+        engine.save_settings([{"path": ["max_rounds"], "value": 4}], shown["mark"])
+        assert engine.snapshot()["settings"]["changed"] and engine.settings.given()["max_rounds"] == 4
+
+    def test_a_restart_goes_on_and_keeps_the_old_settings_when_the_new_ones_fail(self, world, tmp_path, monkeypatch):
+        old = make_engine(world, tmp_path)
+        old.start_queue()
+        old._wanted.add("101-x")
+        before = Server(old, 0)
+        found = Project(tmp_path, tmp_path, {**CONFIG, "port": before.port})
+        built = []
+
+        def build(project):
+            engine = make_engine(world, tmp_path)
+            engine.settings = SimpleNamespace(loaded="as it was", mark=lambda: "now")
+            built.append(project)
+            return engine
+        monkeypatch.setattr(cli, "build", build)
+        monkeypatch.setattr(Project, "load", classmethod(lambda *_: (_ for _ in ()).throw(FactoryError("max_rounds"))))
+        loop = threading.Thread(target=lambda: None)
+        loop.start()
+        engine, server, project = cli._again(old, before, found, None, loop)
+        try:
+            assert old.closing and engine is not old and project is found and built == [found]
+            assert engine.running and "101-x" in engine._wanted
+            assert (server.port, server.token, server.keys) == (before.port, before.token, before.keys)
+            assert "old ones still count: max_rounds" in engine.snapshot()["settings"]["trouble"]
+            assert engine.snapshot()["settings"]["changed"]
+        finally:
+            server.server_close()
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")

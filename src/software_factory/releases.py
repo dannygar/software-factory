@@ -26,6 +26,9 @@ class Releases:
 
     # ---- What runs where ---------------------------------------------------
 
+    def threads(self) -> list[threading.Thread]:
+        return list(self._threads.values())
+
     def live(self) -> dict:
         """For each environment and target: what was deployed last, and what passed its check there last."""
         with self._lock:

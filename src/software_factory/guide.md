@@ -31,6 +31,21 @@ Roles: `intake`, `breakdown` (cuts up a BRD or PRD), `spec`, `builder`, `reviewe
 `critic`; with `execution`, also `challenger` and `refiner`; with `acceptance_tests`, `tester`; with `recovery`, `diagnoser`. With `second_opinion`, also
 `reviewer-rubber-duck`.
 
+## Change settings in the dashboard
+
+**Settings** shows everything that `factory/config.json` can hold, and the text of `factory/project.md`, each with its default.
+What you save goes into those two files, so commit them as before. **Use the default** takes a setting out of the file.
+
+- The factory checks the settings before it writes them. What it couldn't start with is refused, with the reason.
+- They count after a restart. The page offers **Restart the factory**, also after someone edited the file by hand. Agents on this
+  machine stop and go on in the same session. A restart waits for nobody but refuses while a deploy is going on.
+- When the new settings don't work after all, the factory goes on with the old ones and says why.
+- These settings hold commands that the factory runs, some with your sign-ins. So saving and restarting work only in a browser that
+  may approve, as merging does.
+- Saving writes the file again in one style, two spaces deep. A file that you laid out by hand looks different after the first time.
+
+Rules for a single agent, `factory/agents/<role>.md`, are still files that you write yourself.
+
 ## Path patterns
 
 Patterns such as `api/*` or `*secret*` match the whole path from the repository root. `*` also matches `/`, so `api/*`
@@ -642,7 +657,8 @@ After a few weeks, `factory stats` shows what each reviewer finds and what it co
 (timeouts for GitHub checks), `worktree_root` (job checkouts, `../<folder>-factory`), `port` (each project gets its own),
 `name` and `repo` (read from the origin remote).
 
-Restart the factory after you change its settings: `factory stop`, then `factory serve`.
+Restart the factory after you change its settings: with **Restart the factory** in the dashboard, or `factory stop` and then
+`factory serve`.
 
 An older version refuses settings it doesn't know. Before you go back to one, remove those that came later:
 `repos` and `feature_check` came with 0.5.0, `workers` with 0.4.1, `knowledge` with 0.4.0, `deploy.irreversible_paths` and `verify`, `steps` and `rollback` in a target with 0.3.3, `limits.report_credits` with 0.3.1, `recovery` and `retries` with 0.2.12, `acceptance_tests` with 0.2.11, `evidence` with 0.2.10, `execution`, `limits.job_minutes` and `profiles` in a check with 0.2.9,

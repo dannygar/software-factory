@@ -189,6 +189,20 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .settings{display:grid;gap:.75rem}
 .setting{grid-template-columns:minmax(0,12rem) minmax(0,1fr);align-items:center;gap:.2rem 1rem}
 .setting small{grid-column:2;font-weight:400;color:var(--amber-text);font-size:.875rem}
+#settings{width:min(60rem,calc(100vw - 2rem));height:calc(100dvh - 4rem);border-radius:.7rem;overflow:hidden}
+#settings form{display:grid;grid-template-rows:auto minmax(0,1fr) auto;height:100%}
+.settings-head,.settings-foot{padding:1.25rem 1.5rem 1rem;display:grid;gap:.6rem}.settings-head{border-bottom:1px solid var(--line)}.settings-foot{border-top:1px solid var(--line)}
+.settings-head h2{font-size:1.3125rem;line-height:1.3}
+#settings-body{overflow:auto;padding:.5rem 1.5rem 2rem}
+#settings-body>details{border-bottom:1px solid var(--line);padding:.75rem 0}#settings-body>details>summary{cursor:pointer;font-weight:650;font-size:1.0625rem}
+.one{display:grid;grid-template-columns:minmax(0,17rem) minmax(0,1fr);gap:.35rem 1.5rem;padding:.9rem 0}.one+.one{border-top:1px solid var(--line)}
+.one>div:first-child{font-weight:550}.one .meta{font-weight:400}.one>div:last-child{display:grid;gap:.4rem;align-content:start;min-width:0}
+.one.wide-one{grid-template-columns:minmax(0,1fr)}
+.one textarea{min-height:4.5rem}.one textarea.long{min-height:12rem}.one input[type=number]{max-width:12rem}
+.tick{display:flex;gap:.6rem;align-items:center;font-weight:400}.tick input{width:1.1rem;height:1.1rem;flex:none;accent-color:var(--amber)}
+.ticks{display:flex;flex-wrap:wrap;gap:.4rem 1.25rem}
+.item{border:1px solid var(--line);border-radius:.5rem;padding:1rem;display:grid;gap:.8rem;min-width:0}.item>.row{justify-content:space-between}
+.link{border:0;background:none;padding:.2rem 0;color:var(--amber-text);text-decoration:underline;text-underline-offset:.2em;cursor:pointer;width:fit-content}
 #toast{position:fixed;inset:auto auto 1.25rem 50%;translate:-50% 0;margin:0;background:var(--text);color:var(--bg);padding:.7rem 1.1rem;border:0;border-radius:.5rem;max-width:min(40rem,calc(100vw - 2rem));white-space:pre-line}
 
 @media (max-width:60rem){
@@ -197,6 +211,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
   .stop em{display:none}.stop{min-height:1.4rem}
   .files{grid-template-columns:minmax(0,1fr)}
 }
+@media (max-width:44rem){.one{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:34rem){
   .setting{grid-template-columns:minmax(0,1fr)}
   .setting small{grid-column:1}
@@ -211,6 +226,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
   <button class="button" id="open-reports" type="button">Questions</button>
   <button class="button" id="open-stats" type="button">Stats</button>
   <button class="button" id="open-models" type="button">Models</button>
+  <button class="button" id="open-settings" type="button" hidden>Settings</button>
   <button class="button" id="open-compose" type="button">Add work</button>
   <button class="button primary" id="toggle" type="button" disabled>Start the queue</button>
 </header>
@@ -248,6 +264,18 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
     <p class="warn" id="models-problem" hidden></p>
     <div class="settings" id="models-list"></div>
     <div class="row"><button class="button primary" type="submit">Save models</button><button class="button" type="button" id="models-reset">Use the defaults</button><button class="button" type="button" id="models-close">Cancel</button></div>
+  </form>
+</dialog>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <form id="settings-form" novalidate>
+    <div class="settings-head"><h2 id="settings-title">Settings</h2>
+      <p class="meta">They’re saved in <code id="settings-file">factory/config.json</code>. Commit that file, so that everyone who works on this project has them.</p>
+      <label>Find a setting<input id="settings-find" type="search" autocomplete="off" placeholder="credits, deploy, sandbox…"></label></div>
+    <div id="settings-body"></div>
+    <datalist id="model-names"></datalist>
+    <div class="settings-foot"><p class="fail" id="settings-problem" role="alert" hidden></p>
+      <div class="row"><button class="button primary" type="submit">Save settings</button><button class="button" type="button" id="settings-close">Cancel</button><span class="meta" id="settings-count" role="status"></span></div></div>
   </form>
 </dialog>
 
@@ -663,7 +691,7 @@ function todayText() {
 }
 function drawBoard() {
   // Minutes are part of the key so elapsed times stay fresh without redrawing on every poll.
-  const key = JSON.stringify([data.jobs, data.features, data.queue, data.running, data.notice, data.today, Math.floor(Date.now() / 60000)]);
+  const key = JSON.stringify([data.jobs, data.features, data.settings, data.queue, data.running, data.notice, data.today, Math.floor(Date.now() / 60000)]);
   if (key === boardKey) return;
   boardKey = key;
   const focused = document.activeElement?.id, wasOpen = document.querySelector('.finished')?.open;
@@ -678,7 +706,10 @@ function drawBoard() {
     data.demo && h('p', {class:'notice demo'}, 'Demo. Nothing here touches GitHub, your code or any cloud.'),
     data.today.limit && data.today.limit - data.today.spent < LEAST_CREDITS && h('div', {class:'notice'}, h('p', {}, `Today’s limit of ${number(data.today.limit)} credits is reached. No agent starts until tomorrow. Merges and deploys go on.`),
       h('div', {class:'row'}, button(`Allow ${number(data.today.usual)} more today`, () => act('allow-today', {credits:data.today.usual}, 'Allowed. Held jobs go on.')))),
+    data.settings.changed && !data.demo && h('div', {class:'notice demo'}, h('p', {}, 'The settings have changed. They count after a restart. Agents at work stop for a moment, then go on.'), h('div', {class:'row'}, button('Restart the factory', restart))),
+    data.settings.trouble && h('p', {class:'notice', role:'alert'}, data.settings.trouble),
     data.notice && h('p', {class:'notice', role:'alert'}, data.notice)].filter(Boolean));
+  $('open-settings').hidden = !data.settings.there;
   const queue = data.queue.length ? h('section', {}, h('h2', {}, 'In the queue ', h('span', {}, String(data.queue.length))),
     h('ul', {class:'queue'}, data.queue.map(issue => h('li', {}, link(issue.url, `#${issue.number} ${issue.title}`),
       issue.blocked_by.length ? [h('span', {class:'meta'}, `Waits for ${issue.blocked_by.map(first => `#${first.number}`).join(', ')}`), button('Build it anyway', () => act('run-anyway', {number:issue.number, deploy:data.default_deploy}, `Building #${issue.number}.`))]
@@ -1214,6 +1245,215 @@ $('models-form').addEventListener('submit', async event => {
   send.disabled = false;
   if (ok) $('models').close();
 });
+
+// Settings. The factory describes each one, and the form is made from that.
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const linesOf = text => text.split('\n').map(line => line.trim()).filter(Boolean);
+const plain = part => part && !/[\s"'\\]/.test(part) && part[0] !== '[';
+const commandText = command => Array.isArray(command) ? (command.every(plain) ? command.join(' ') : JSON.stringify(command)) : command ?? '';
+function commandOf(text) {
+  if (!text.trim().startsWith('[')) return text.trim();
+  let found;
+  try { found = JSON.parse(text); } catch { throw new Error(`${text} isn’t a complete list. Write it like ["npm", "test"].`); }
+  return found;
+}
+const pairsText = (value, show = String) => Object.entries(value || {}).map(([name, found]) => `${name}: ${show(found)}`).join('\n');
+const pairsOf = (text, read) => Object.fromEntries(linesOf(text).map(line => {
+  const at = line.indexOf(':');
+  if (at < 1) throw new Error(`“${line}” needs a name, a colon and a value.`);
+  return [line.slice(0, at).trim(), read(line.slice(at + 1).trim(), line)];
+}));
+const numberOf = (text, whole, line = text) => {
+  const found = Number(text);
+  if (text === '' || !Number.isFinite(found) || whole && !Number.isInteger(found)) throw new Error(`“${line}” needs ${whole ? 'a whole number' : 'a number'}.`);
+  return found;
+};
+// Each editor makes a control for a value, and reads it back. Reading nothing means that nothing is set.
+const written = (props, value, read) => { const node = h(props.rows ? 'textarea' : 'input', {spellcheck:'false', autocomplete:'off', ...props}); node.value = value; return {node, field:node, read:() => read(node.value)}; };
+const EDITORS = {
+  text: value => written({type:'text'}, value ?? '', text => text.trim() || undefined),
+  long: value => ({...written({rows:10, class:'long'}, value ?? '', text => text), wide:true}),
+  int: value => written({type:'number', step:'1', min:'0'}, value ?? '', text => text === '' ? undefined : numberOf(text, true)),
+  number: value => written({type:'number', step:'any'}, value ?? '', text => text === '' ? undefined : numberOf(text, false)),
+  numbers: value => written({type:'text'}, (value || []).join(', '), text => text.trim() ? text.split(',').map(part => numberOf(part.trim(), true)) : undefined),
+  lines: value => written({rows:3}, (value || []).join('\n'), linesOf),
+  command: value => written({type:'text'}, commandText(value), text => text.trim() ? commandOf(text) : undefined),
+  commands: value => written({rows:3}, (Array.isArray(value) ? value : value ? [value] : []).map(commandText).join('\n'), text => { const found = linesOf(text).map(commandOf); return found.length ? found : undefined; }),
+  'text by name': value => written({rows:3}, pairsText(value), text => pairsOf(text, found => found)),
+  'numbers by name': value => written({rows:3}, pairsText(value), text => pairsOf(text, (found, line) => numberOf(found, true, line))),
+  'lists by name': value => written({rows:3}, pairsText(value, found => found.join(', ')), text => pairsOf(text, found => found.split(',').map(part => part.trim()).filter(Boolean))),
+  bool: (value, field) => { const box = h('input', {type:'checkbox', checked:!!value}); return {node:h('label', {class:'tick'}, box, field.inside ? field.label : 'On'), field:box, named:!!field.inside, read:() => box.checked}; },
+  choice: (value, field) => { const select = h('select', {}, field.options.map(name => h('option', {value:name, selected:name === value}, name))); return {node:select, field:select, read:() => select.value}; },
+  several(value, field, all) {
+    const names = [...new Set([...(typeof field.options === 'string' ? all[field.options] : field.options), ...(value || [])])];
+    const boxes = names.map(name => h('input', {type:'checkbox', value:name, checked:(value || []).includes(name)}));
+    return {node:h('div', {class:'ticks', role:'group', 'aria-label':field.label}, boxes.map((box, index) => h('label', {class:'tick'}, box, names[index]))), named:true, read() { const on = boxes.filter(box => box.checked).map(box => box.value); return [...(value || []).filter(name => on.includes(name)), ...on.filter(name => !(value || []).includes(name))]; }};
+  },
+  group(value, field, all) {
+    const box = h('input', {type:'checkbox', checked:!!value}), inner = fieldsOf(value || {}, field.fields, all);
+    const body = h('div', {class:'item', hidden:!value}, inner.nodes);
+    box.addEventListener('change', () => { body.hidden = !box.checked; });
+    return {node:h('div', {class:'extra'}, h('label', {class:'tick'}, box, field.label), body), named:true, read:() => box.checked ? inner.read() : undefined};
+  },
+  items(value, field, all) {
+    const named = field.named, list = h('div', {class:'extra'}), cards = [];
+    const start = named ? Object.entries(value || {}).map(([name, found]) => ({[named]:name, ...found})) : value || [];
+    const order = () => { cards.forEach((card, index) => { card.title.textContent = `${capital(field.item)} ${index + 1}`; card.up.disabled = !index; }); list.replaceChildren(...cards.map(card => card.node)); };
+    const add = found => {
+      const inner = fieldsOf(found, field.fields, all), title = h('b'), card = {title, read:inner.read};
+      card.up = button('Move up', () => { const at = cards.indexOf(card); cards.splice(at - 1, 0, ...cards.splice(at, 1)); order(); changed(list); });
+      card.node = h('div', {class:'item', role:'group', 'aria-label':field.item}, h('div', {class:'row'}, title, h('div', {class:'row'}, card.up, button('Remove', () => { cards.splice(cards.indexOf(card), 1); order(); changed(list); }, 'danger'))), inner.nodes);
+      cards.push(card);
+    };
+    start.forEach(add);
+    order();
+    return {node:h('div', {class:'extra'}, list, button(`Add ${/^[aeiou]/.test(field.item) ? 'an' : 'a'} ${field.item}`, () => { add({}); order(); changed(list); cards.at(-1).node.querySelector('input,textarea')?.focus(); })), wide:true, named:true,
+      read() { const found = cards.map(card => card.read()); return named ? Object.fromEntries(found.map(one => { const {[named]:name, ...rest} = one; return [name || '', rest]; })) : found; }};
+  },
+  models(value, field, all) {
+    const usual = field.default, now = {...usual, ...value}, rows = {};
+    const box = (role, risk, text) => h('input', {type:'text', list:'model-names', value:text, spellcheck:'false', autocomplete:'off', 'aria-label':stageName(risk ? `${role}.${risk}` : role), placeholder:role === 'breakdown' ? 'The same as Intake' : ''});
+    const nodes = [...new Set(['intake', 'breakdown', ...Object.keys(now)])].map(role => {
+      const body = h('div', {class:'extra'}), draw = found => {
+        const split = found && typeof found === 'object', inputs = split ? ['low', 'medium', 'high'].map(risk => [risk, box(role, risk, found[risk] || '')]) : [['', box(role, '', found || '')]];
+        rows[role] = () => split ? Object.fromEntries(inputs.map(([risk, input]) => [risk, input.value.trim()])) : inputs[0][1].value.trim();
+        body.replaceChildren(...inputs.map(([risk, input]) => risk ? h('label', {}, h('small', {}, `At ${risk} risk`), input) : input), ['intake', 'breakdown'].includes(role) ? '' : h('button', {type:'button', class:'link', onclick:() => { const old = rows[role](); draw(split ? old.medium : {low:old, medium:old, high:old}); changed(body); }}, split ? 'Use one model for every risk' : 'Choose one for each risk'));
+      };
+      draw(now[role]);
+      return h('div', {class:'one'}, h('div', {}, stageName(role)), body);
+    });
+    return {node:h('div', {}, nodes), wide:true, named:true, read() {
+      const found = {};
+      for (const [role, read] of Object.entries(rows)) { const chosen = read(); if (chosen && (role in (value || {}) || !same(chosen, usual[role]))) found[role] = chosen; }
+      return found;
+    }};
+  }};
+let fieldCount = 0;
+function fieldsOf(value, fields, all) {
+  const made = fields.map(what => ({what, ...EDITORS[what.kind](value[what.key], {...what, inside:true}, all)}));
+  const nodes = made.map(({what, node, field, named}) => {
+    const id = `field-${++fieldCount}`, about = what.about && h('small', {class:'meta', id:`${id}-about`}, what.about);
+    if (field) { field.id = id; if (about) field.setAttribute('aria-describedby', `${id}-about`); }
+    const title = named ? ['several', 'items'].includes(what.kind) && h('b', {}, what.label) : h('label', {for:id}, what.label + (what.needed ? '' : ' (optional)'));
+    return h('div', {class:'extra'}, title, node, about);
+  });
+  return {nodes, read() {
+    const found = {...value};
+    for (const {what, read} of made) {
+      const now = read(), nothing = now === undefined || typeof now === 'object' && !Object.keys(now).length;
+      if (nothing && !what.needed || now === undefined || now === false && !(what.key in value)) delete found[what.key];
+      else found[what.key] = now;
+    }
+    return found;
+  }};
+}
+let settingRows = [], settingsMark = '';
+const changed = node => node.dispatchEvent(new Event('input', {bubbles:true}));
+const usualText = setting => { const value = setting.default; return setting.kind === 'command' ? commandText(value) || 'nothing' : typeof value === 'boolean' ? (value ? 'on' : 'off') : Array.isArray(value) ? value.map(String).join(', ') || 'nothing' : typeof value === 'object' ? Object.entries(value).map(([name, found]) => `${name}: ${[found].flat().join(', ')}`).join('; ') || 'nothing' : value === '' ? 'nothing' : String(value); };
+function settingRow(setting, all) {
+  const row = {setting, dirty:false, node:h('div', {class:'one'})};
+  const usual = setting.adds ? [] : setting.default, joined = !setting.adds && setting.kind.endsWith('by name');
+  const draw = value => {
+    const editor = EDITORS[setting.kind](value, setting, all), id = `setting-${setting.path.join('-')}`;
+    row.read = editor.read;
+    row.node.className = editor.wide ? 'one wide-one' : 'one';
+    if (editor.field) { editor.field.id = id; editor.field.setAttribute('aria-describedby', `${id}-about`); }
+    const back = h('button', {type:'button', class:'link', hidden:!setting.set, onclick:() => { draw(setting.kind === 'models' ? {} : joined ? {...usual} : usual); row.dirty = true; row.unset = true; count(); }}, 'Use the default');
+    const says = setting.kind === 'long' ? '' : setting.kind === 'models' ? '' : setting.used !== undefined && !setting.set ? `In use now: ${setting.used}` : setting.adds ? '' : `Default: ${usualText(setting)}`;
+    row.back = back;
+    row.node.replaceChildren(h('div', {}, editor.field ? h('label', {for:id}, setting.label) : h('span', {}, setting.label), h('p', {class:'meta', id:`${id}-about`}, setting.about)),
+      h('div', {}, editor.node, setting.kind === 'items' ? null : h('small', {class:'meta'}, says), setting.kind === 'long' ? null : back));
+  };
+  draw(setting.set ? joined ? {...usual, ...setting.value} : setting.value : setting.kind === 'models' ? {} : joined ? {...usual} : usual);
+  row.node.addEventListener('input', () => { row.dirty = true; row.unset = false; row.back.hidden = false; count(); });
+  row.node.addEventListener('change', () => { row.dirty = true; row.unset = false; row.back.hidden = false; count(); });
+  row.words = `${setting.label} ${setting.about} ${setting.path.join(' ')} ${(setting.fields || []).map(field => field.label).join(' ')}`.toLowerCase();
+  return row;
+}
+function count() {
+  const changes = settingRows.filter(row => row.dirty).length;
+  $('settings-count').textContent = changes ? `${changes} ${changes === 1 ? 'setting' : 'settings'} changed` : '';
+}
+async function openSettings() {
+  let found;
+  try { found = await get('/api/settings'); } catch (error) { say(error.message); return; }
+  settingsMark = found.mark;
+  settingRows = [];
+  $('settings-file').textContent = found.file;
+  $('settings-find').value = '';
+  $('settings-problem').hidden = true;
+  $('settings-body').replaceChildren(...found.groups.map((group, index) => {
+    const rows = group.settings.map(setting => settingRow(setting, found));
+    settingRows.push(...rows);
+    return h('details', {open:!index}, h('summary', {}, group.title), group.about ? h('p', {class:'meta'}, group.about) : null, rows.map(row => row.node));
+  }));
+  count();
+  $('settings').showModal();
+  try { $('model-names').replaceChildren(...(await get('/api/models')).models.map(model => h('option', {value:model.id}, model.name))); } catch { /* any name can be typed */ }
+}
+const leaveSettings = () => { if (!settingRows.some(row => row.dirty) || confirm('Your changes aren’t saved. Leave them?')) $('settings').close(); };
+$('open-settings').addEventListener('click', () => { if (data) openSettings(); });
+$('settings-close').addEventListener('click', leaveSettings);
+$('settings').addEventListener('cancel', event => { event.preventDefault(); leaveSettings(); });
+$('settings-find').addEventListener('keydown', event => { if (event.key === 'Enter') event.preventDefault(); });
+$('settings-find').addEventListener('input', () => {
+  const words = $('settings-find').value.toLowerCase().split(/\s+/).filter(Boolean);
+  for (const row of settingRows) row.node.hidden = !words.every(word => row.words.includes(word));
+  [...$('settings-body').children].forEach((group, index) => {
+    const some = [...group.querySelectorAll(':scope>.one')].some(node => !node.hidden);
+    group.hidden = !some;
+    group.open = words.length ? some : !index;
+  });
+});
+$('settings-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const problem = text => { $('settings-problem').textContent = text; $('settings-problem').hidden = !text; };
+  problem('');
+  const changes = [];
+  for (const row of settingRows.filter(row => row.dirty)) {
+    const {path, label} = row.setting;
+    let value;
+    try { value = row.unset ? undefined : row.read(); } catch (error) {
+      problem(`${label}: ${error.message}`);
+      row.node.closest('details').open = true;
+      row.node.scrollIntoView({block:'center'});
+      return;
+    }
+    const usual = row.setting.adds ? [] : row.setting.default;
+    if (value === undefined || !row.setting.set && same(value, usual)) { if (row.setting.set) changes.push({path}); }
+    else if (row.setting.kind === 'models' && !Object.keys(value).length) changes.push({path});
+    else changes.push({path, value});
+  }
+  if (!changes.length) { $('settings').close(); return; }
+  const send = $('settings-form').querySelector('[type=submit]');
+  send.disabled = true;
+  try {
+    const response = await fetch('/api/save-settings', {method:'POST', headers:{'Content-Type':'application/json','X-Factory-Token':token, ...deciding()}, body:JSON.stringify({changes, mark:settingsMark})});
+    const reply = await response.json();
+    if (reply.locked) { $('locked').showModal(); return; }
+    if (!response.ok) { problem(reply.error); return; }
+    $('settings').close();
+    say(data.demo ? 'Saved in the demo’s own folder. The demo goes on as it was.' : 'Saved. Restart the factory to use them.');
+    await refresh();
+  } catch (error) { problem(error.message); } finally { send.disabled = false; }
+});
+async function restart() {
+  const before = data.started;
+  let reply;
+  try {
+    const response = await fetch('/api/restart', {method:'POST', headers:{'Content-Type':'application/json','X-Factory-Token':token, ...deciding()}, body:'{}'});
+    reply = await response.json();
+    if (reply.locked) { $('locked').showModal(); return; }
+    if (!response.ok) throw new Error(reply.error);
+  } catch (error) { say(error.message); return; }
+  say('Restarting. Agents at work come to a stop first.');
+  // Once this address is silent, the factory is on its way to the new one.
+  for (let tries = 0; tries < 120; tries++) {
+    await new Promise(done => setTimeout(done, 1000));
+    try { if ((await get('/api/state')).started !== before) { location.reload(); return; } }
+    catch { if (reply.result.address) { setTimeout(() => { location.href = reply.result.address; }, 5000); return; } }
+  }
+}
 
 // What jobs cost and what reviewers find. A count stands beside each share, because few jobs prove little.
 const share = (part, whole) => whole ? `${part} of ${whole} (${Math.round(100 * part / whole)}%)` : 'none yet';

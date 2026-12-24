@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,9 +17,9 @@ from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import __version__, client, evidence, features, hve, lessons, sandbox, specs, stats, workers
+from . import __version__, client, evidence, features, hve, lessons, sandbox, settings, specs, stats, workers
 from .core import FINISHED, PROFILES, SECOND_OPINION, FactoryError, InstanceLock, Models, Store, matches
-from .demo import DEMO, TOUR, DemoWorld, demo_skills, seed_feature, tour
+from .demo import DEMO, TOUR, DemoWorld, demo_settings, demo_skills, seed_feature, tour
 from .deploy import Deployer
 from .engine import Engine
 from .preview import Preview, browser
@@ -75,7 +76,8 @@ def build(found: Project) -> Engine:
         worktree_root=found.worktrees, skills=hve.load(config, found.root), hve=hve.describe(config, found.root),
         notifier=Notifier(processes, config, found.root),
         preview=Preview(processes, config, agents.sealed_env, found.main),
-        workers=[Worker(given, config, git, found.state) for given in config["workers"]])
+        workers=[Worker(given, config, git, found.state) for given in config["workers"]],
+        settings=settings.for_project(found))
 
 
 def build_demo() -> tuple[Engine, Path]:
@@ -88,7 +90,7 @@ def build_demo() -> tuple[Engine, Path]:
     engine = Engine(config, Store(root), briefs=load_briefs(None), processes=world.processes, git=world, github=world,
                     agents=world, checks=world, deployer=world, worktree_root=root / "worktrees",
                     skills=demo_skills(), hve="demo stand-in", preview=world, demo=True,
-                    workers=[workers.Here(other, lambda: 1, "build-1")])
+                    workers=[workers.Here(other, lambda: 1, "build-1")], settings=demo_settings(root, config))
     engine.poll_seconds = 3.0
     return engine, root
 
@@ -114,12 +116,19 @@ def serve(args) -> int:
     elif server.guarded and sys.stdout.isatty():
         # Only to a person's terminal: a log can be read by the agents that must not have this.
         print(f"To approve in a browser, open this address in it once: {server.address(10)}", flush=True)
-    server.show = show
     die_with_us()  # after the browser opens, so it isn't one of ours
-    threading.Thread(target=engine.loop, name="engine", daemon=True).start()
     try:
         try:
-            server.serve_forever()
+            while True:
+                server.show = show
+                if not args.demo:
+                    server.plan = lambda: _next_port(engine, server, found, args.port)
+                loop = threading.Thread(target=engine.loop, name="engine", daemon=True)
+                loop.start()
+                server.serve_forever()
+                if not server.restarting:
+                    break
+                engine, server, found = _again(engine, server, found, args.port, loop)
         except KeyboardInterrupt:
             pass
         print("Stopping. A deploy in progress finishes first; press Ctrl+C again to abandon it.", flush=True)
@@ -135,6 +144,46 @@ def serve(args) -> int:
         if scratch:
             shutil.rmtree(scratch, ignore_errors=True)
     return 0
+
+
+def _next_port(engine: Engine, server: Server, found: Project, asked: int | None) -> int:
+    """Where a restarted factory would listen. Refuses while a restart could do harm or couldn't work."""
+    if any(job["stage"] == "deploying" for job in engine.store.jobs()):
+        raise FactoryError("A deploy is going on. Restart when it's done.")
+    port = Project.load(found.root).config["port"] if asked is None else asked or server.port
+    if port != server.port:
+        try:
+            with socket.create_server(("127.0.0.1", port)):
+                pass
+        except OSError as error:
+            raise FactoryError(f"Port {port} is taken, so choose another in the settings: {error}") from None
+    return port
+
+
+def _again(old: Engine, before: Server, found: Project, asked: int | None, loop) -> tuple[Engine, Server, Project]:
+    """Start over in this process with the settings as they are now, or as they were when those don't work."""
+    print("Restarting with the new settings.", flush=True)
+    running, wanted = old.running, old.at_work()
+    old.close()
+    loop.join(60)
+    old.ended()
+    before.server_close()
+    try:
+        new = Project.load(found.root)
+        engine, trouble = build(new), ""
+    except Exception as error:  # noqa: BLE001 - a factory that runs as before is better than none
+        new, engine = found, build(found)
+        trouble = f"The new settings didn't work, so the old ones still count: {error}"
+        engine.settings.loaded = ""
+    try:
+        server = Server(engine, before.port if asked is not None else new.config["port"], before)
+    except OSError as error:
+        server = Server(engine, before.port, before)
+        trouble = trouble or f"The dashboard stays on port {before.port}: {error}"
+    engine.take_over(running, wanted)
+    engine.trouble = trouble or engine.trouble
+    print(f"Dashboard: http://localhost:{server.port}/", flush=True)
+    return engine, server, new
 
 
 def wishes(args) -> dict:

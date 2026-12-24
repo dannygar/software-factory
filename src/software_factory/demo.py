@@ -17,7 +17,8 @@ from pathlib import Path
 from .core import WRITERS, FactoryError, Stopped, Store, matches, now
 from .evidence import SOURCE
 from .hve import ROLES, Skill, notes
-from .project import complete
+from .project import DEFAULTS, complete
+from .settings import Settings
 from .tools import AgentRun, extract_report
 
 DEMO = complete({
@@ -103,7 +104,8 @@ TOUR = {
     "deploy": {**DEMO["deploy"], "irreversible_paths": ["*migrations/*"], "targets": [
         # The API is promoted step by step, and both can go back.
         {**target, "verify": CHECKED, "rollback": {"run": ["./deploy.sh", "back", "{previous}"], "auto": False},
-         **({"steps": [10, 100]} if target["name"] == "api" else {})} if target["name"] != "docs" else target
+         **({"steps": [10, 100], "run": [*target["run"], "{percent}"]} if target["name"] == "api" else {})
+         } if target["name"] != "docs" else target
         for target in DEMO["deploy"]["targets"]]},
     "knowledge": {"propose": True},
     "recovery": {"on": True, "max_replans": 2},
@@ -138,6 +140,24 @@ verified: 2026-11-30
 ---
 Show every time in the reader's own time zone. The API always answers in UTC.
 """}
+
+
+def demo_settings(root: Path, config: dict) -> Settings:
+    """A settings file for the demo, with what differs from the defaults. Saving it changes nothing that runs."""
+    def differs(value, default):
+        return {key: differs(found, default[key]) if isinstance(default.get(key), dict) and default[key] else found
+                for key, found in value.items() if found != default.get(key)}
+    given = json.loads(json.dumps(differs(config, DEFAULTS)))
+    given["deploy"]["environments"] = [{key: value for key, value in env.items() if value}
+                                       for env in given["deploy"]["environments"]]
+    for target in given["deploy"]["targets"]:
+        if "verify" in target:
+            target["verify"]["minutes"] = 15  # the demo itself has no patience
+    folder = root / "factory"
+    Store.put(folder / "config.json", json.dumps(given, indent=2) + "\n")
+    Store.put(folder / "project.md", "# Shop\n\nA small web shop. `web/` is the page and `api/` the service behind it. "
+              "Prices are whole cents.\n")
+    return Settings(folder)
 
 
 def seed_feature(root: Path) -> None:
