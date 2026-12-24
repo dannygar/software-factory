@@ -142,9 +142,12 @@ details.finished>summary{cursor:pointer;font-size:1.125rem;font-weight:650;paddi
 dialog{border:0;color:var(--text);background:var(--surface);padding:0}
 dialog::backdrop{background:rgb(0 0 0/.55)}
 #sheet{margin:0 0 0 auto;width:min(56rem,100vw);max-width:none;height:100dvh;max-height:none;overflow:auto}
-#compose,#models{width:min(38rem,calc(100vw - 2rem));border-radius:.7rem;padding:1.5rem}
+#compose,#models,#stats{width:min(38rem,calc(100vw - 2rem));border-radius:.7rem;padding:1.5rem}
+#stats{width:min(56rem,calc(100vw - 2rem))}#stats>label{margin:1rem 0;max-width:18rem}#stats h3{margin:1.5rem 0 .4rem;font-size:1rem}#stats .row{margin-top:1.25rem}
+#stats .wide{overflow-x:auto}#stats td,#stats th{white-space:nowrap}#stats td:first-child{white-space:normal;min-width:9rem}
+.facts{display:grid;gap:.6rem;margin:0}.facts dt{color:var(--soft);font-size:.875rem}.facts dd{margin:0;font-weight:600}
 .sheet-head{position:sticky;top:0;z-index:1;background:var(--surface);display:flex;gap:1rem;align-items:start;padding:1.25rem 1.5rem .9rem;border-bottom:1px solid var(--line)}
-.sheet-head div{flex:1} .sheet-head h2,#compose h2,#models h2{font-size:1.3125rem;line-height:1.3}
+.sheet-head div{flex:1} .sheet-head h2,#compose h2,#models h2,#stats h2{font-size:1.3125rem;line-height:1.3}
 .sheet-body{padding:1.25rem 1.5rem 3rem;display:grid;gap:1.75rem}
 .panel{background:var(--raised);border-radius:.6rem;padding:1.1rem 1.25rem;display:grid;gap:.9rem}
 .panel h3{font-size:1.0625rem}
@@ -205,6 +208,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
   <h1>__NAME__ factory</h1>
   <p class="state" id="state">Connecting…</p>
   <button class="button" id="notify" type="button" aria-pressed="false">Notify me</button>
+  <button class="button" id="open-stats" type="button">Stats</button>
   <button class="button" id="open-models" type="button">Models</button>
   <button class="button" id="open-compose" type="button">Add work</button>
   <button class="button primary" id="toggle" type="button" disabled>Start the queue</button>
@@ -244,6 +248,13 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
     <div class="settings" id="models-list"></div>
     <div class="row"><button class="button primary" type="submit">Save models</button><button class="button" type="button" id="models-reset">Use the defaults</button><button class="button" type="button" id="models-close">Cancel</button></div>
   </form>
+</dialog>
+
+<dialog id="stats" aria-labelledby="stats-title">
+  <h2 id="stats-title">Stats</h2>
+  <label>Jobs that began<select id="stats-days"><option value="">at any time</option><option value="7">in the last 7 days</option><option value="30">in the last 30 days</option></select></label>
+  <div id="stats-body" aria-live="polite"></div>
+  <div class="row"><button class="button" type="button" id="stats-close">Close</button></div>
 </dialog>
 
 <div id="toast" popover="manual" role="status"></div>
@@ -1038,6 +1049,32 @@ $('models-form').addEventListener('submit', async event => {
   send.disabled = false;
   if (ok) $('models').close();
 });
+
+// What jobs cost and what reviewers find. A count stands beside each share, because few jobs prove little.
+const share = (part, whole) => whole ? `${part} of ${whole} (${Math.round(100 * part / whole)}%)` : 'none yet';
+const spentText = row => `${number(row.credits)}${row.estimated ? ` + about ${number(row.estimated)}` : ''}`;
+function statsTable(title, heads, rows) {
+  return h('section', {}, h('h3', {}, title), h('div', {class:'wide', tabindex:'0', role:'region', 'aria-label':title}, h('table', {}, h('thead', {}, h('tr', {}, heads.map(([text, kind]) => h('th', {scope:'col', class:kind || ''}, text)))),
+    h('tbody', {}, rows.map(row => h('tr', {}, row.map((cell, index) => h('td', {class:heads[index][1] || ''}, cell))))))));
+}
+async function drawStats() {
+  const body = $('stats-body');
+  let found;
+  try { found = await get('/api/stats?days=' + $('stats-days').value); } catch (error) { body.replaceChildren(h('p', {class:'fail'}, error.message)); return; }
+  const {jobs, total, median, merged, first_round:first, agents, reviewers, people} = found;
+  if (!agents.length) { body.replaceChildren(h('p', {}, 'No agent has run yet in this time.')); return; }
+  const facts = [['Jobs', `${jobs.merged} merged, ${jobs.dropped} dropped, ${jobs.open} open`], ['Credits', spentText(total)], ['Passed the checks in round one', share(first.passed, first.of)],
+    ...(merged.length ? [['A merged job, in the middle', `${spentText(median)} credits, ${minutes(median.seconds)} of agents’ time, ${median.rounds} ${median.rounds === 1 ? 'round' : 'rounds'}`]] : [])];
+  body.replaceChildren(...[h('dl', {class:'facts'}, facts.map(([name, value]) => h('div', {}, h('dt', {}, name), h('dd', {}, value)))),
+    reviewers.length && statsTable('Do the reviewers find something?', [['Reviewer'], ['Model'], ['Asked for changes', 'num']], reviewers.map(row => [stageName(`reviewer-${row.reviewer}`), row.model, share(row.changes, row.reviews)])),
+    people.length && statsTable('Why jobs came to a person', [['Reason'], ['Times', 'num']], people.map(row => [row.reason, String(row.times)])),
+    statsTable('Agents', [['Agent'], ['Model'], ['Runs', 'num'], ['Failed', 'num'], ['Stopped', 'num'], ['Time', 'num'], ['Credits', 'num']], agents.map(row => [stageName(row.role), row.model, String(row.runs), String(row.failed), String(row.stopped), minutes(row.seconds), spentText(row)])),
+    merged.length && statsTable('Merged jobs', [['Job'], ['Risk'], ['Rounds', 'num'], ['Time', 'num'], ['Credits', 'num']], merged.map(job => [`#${job.issue} ${job.title}`, job.risk || '', String(job.rounds), minutes(job.seconds), spentText(job)])),
+    agents.some(row => row.estimated) && h('p', {class:'meta'}, '“About” marks estimates: runs that were cut short, at most what they were allowed, and GitHub Copilot’s reviews.')].filter(Boolean));
+}
+$('open-stats').addEventListener('click', () => { if (data) { $('stats').showModal(); drawStats(); } });
+$('stats-days').addEventListener('change', drawStats);
+$('stats-close').addEventListener('click', () => $('stats').close());
 
 // Desktop notifications, while this page is open. What was shown is remembered, so a reload doesn't repeat it.
 const NEWS = {question:'It has a question', decision:'It needs your decision', stopped:'It stopped', quiet:'An agent went quiet', limit:'It reached a credit limit', deploy:'Ready to deploy', 'deploy-failed':'The deploy failed', finished:'Finished'};

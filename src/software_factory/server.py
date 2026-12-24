@@ -11,6 +11,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from . import stats
 from .core import FactoryError
 from .project import PACKAGE
 
@@ -89,6 +90,9 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(engine.available_models)
         elif url.path == "/api/specs":
             self._reply(engine.suggest_specs)
+        elif url.path == "/api/stats":
+            days = query.get("days", "")
+            self._reply(lambda: stats.collect(engine.store, int(days) if days.isdigit() and int(days) else None))
         elif url.path == "/api/file":
             self._reply(lambda: {"text": engine.store.read_file(query.get("job", ""), query.get("name", ""))})
         elif url.path == "/api/picture":
@@ -102,6 +106,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "Not found"})
 
     def do_POST(self):  # noqa: N802
+        # Read before any refusal: closing a connection with something unread can lose the answer.
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if 0 < length <= MAX_BODY else b""
         if not self._local():
             return
         origin = self.headers.get("Origin")
@@ -110,7 +117,6 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get_content_type() != "application/json"):
             self._json(403, {"error": "This page is out of date. Reload it."})
             return
-        length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BODY:
             self._json(413, {"error": "That text is too long."})
             return
@@ -126,7 +132,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         method, fields = action
         try:
-            data = json.loads(self.rfile.read(length) or b"{}")
+            data = json.loads(body or b"{}")
             # bool is an int in Python, so compare types exactly.
             if not isinstance(data, dict) or any(type(data.get(name)) is not kind for name, kind in fields.items()):
                 raise ValueError

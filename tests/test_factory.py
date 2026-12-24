@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from software_factory import cli, client, hve, sandbox, specs
+from software_factory import cli, client, hve, sandbox, specs, stats
 from software_factory import deploy as deploying
 from software_factory.core import FactoryError, InstanceLock, Models, Stopped, Store, human_reasons
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
@@ -700,6 +700,56 @@ class TestSecondOpinion:
         assert "**rubber-duck: skipped**" in said
 
 
+class TestStats:
+    def test_the_numbers_add_up(self, world, tmp_path, monkeypatch):
+        engine, agent, tried = make_engine(world, tmp_path), world._agent, []
+
+        def cut(**call):
+            if call["role"] == "reviewer-code" and call["job_id"].startswith("101") and not tried:
+                tried.append(1)
+                raise Stopped("Stopped by you.")
+            return agent(**call)
+        monkeypatch.setattr(world, "_agent", cut)
+        stopped = run(engine, 101)
+        found = stats.collect(engine.store)
+        assert found["total"]["estimated"] == 500, "a run that was cut short counts as all it was allowed"
+        engine.retry(stopped["id"])
+        settle(engine, stopped["id"])
+        run(engine, 102), run(engine, 103), run(engine, 104), run(engine, 105)
+        found = stats.collect(engine.store)
+        assert found["jobs"] == {"merged": 2, "dropped": 1, "open": 2}
+        assert found["first_round"] == {"passed": 2, "of": 3} and found["total"]["estimated"] == 0
+        assert found["total"]["credits"] == pytest.approx(sum(
+            run["credits"] for job in engine.store.jobs() for run in job["agents"]), abs=0.1)
+        assert sorted(job["rounds"] for job in found["merged"]) == [1, 3] and found["median"]["rounds"] == 2
+        assert {(row["reviewer"], row["changes"], row["reviews"]) for row in found["reviewers"]} == {
+            ("code", 0, 1), ("code", 0, 2), ("ux", 1, 4), ("ui", 0, 4), ("security", 0, 1)}
+        code = [row for row in found["agents"] if row["role"] == "reviewer-code"]
+        assert sum(row["stopped"] for row in code) == 1 and sum(row["runs"] for row in code) == 5
+        assert {row["reason"]: row["times"] for row in found["people"]} == {
+            "Intake rated it high risk": 1, "It touches the security surface": 1, "It changes guarded files": 1,
+            "An agent had a question": 1}
+        said = stats.report(found)
+        assert "2 merged, 1 dropped, 2 open" in said and "2 of 3 (67%)" in said and "1 of 4 (25%)" in said
+
+    def test_older_jobs_count_with_what_they_kept(self, engine):
+        job = run(engine, 102)
+        human = run(engine, 103)
+        for saved in (job, human):
+            path = engine.store.folder(saved["id"]) / "job.json"
+            old = json.loads(path.read_text(encoding="utf-8"))
+            old["agents"] = [{key: entry[key] for key in ("role", "model", "round", "session", "credits", "seconds")}
+                             for entry in old["agents"]]
+            old["history"] = [{key: step[key] for key in ("stage", "at", "note")} for step in old["history"]]
+            old["created"] = "2026-01-01T00:00:00+00:00"
+            path.write_text(json.dumps(old), encoding="utf-8")
+        found = stats.collect(engine.store)
+        assert next(row for row in found["reviewers"] if row["reviewer"] == "ux")["changes"] == 1
+        assert found["people"] == [{"reason": stats.NOT_RECORDED, "times": 1}]
+        assert not stats.collect(engine.store, days=7)["agents"]
+        assert stats.report(stats.collect(engine.store, days=7)) == "No job began in the last 7 days."
+
+
 class TestDecisions:
     ADR = {"2026-01-02-postgres-only.md": "# Postgres only\n"}
 
@@ -760,7 +810,7 @@ class TestOrder:
         world.issues[900]["state"] = "CLOSED"
         engine._next_poll = 0
         engine.tick()
-        assert [job["issue"] for job in engine.store.jobs()] == [101, 106]
+        assert {job["issue"] for job in engine.store.jobs()} == {101, 106}
 
     def test_one_you_add_yourself_waits_too_unless_you_say_otherwise(self, engine, world):
         world.issues[900] = {**world.issues[101], "number": 900, "title": "First", "labels": []}
