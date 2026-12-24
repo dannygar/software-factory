@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import os
@@ -25,6 +26,16 @@ MARKER = "<!-- software-factory -->"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 REPORT = re.compile(r"^<<<REPORT[ \t]*\r?\n(.*?)^REPORT>>>", re.S | re.M)
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+REVIEWER = "copilot-pull-request-reviewer"
+THREADS = """
+query($owner:String!,$name:String!,$number:Int!,$comments:String,$reviews:String,$reviewThreads:String){
+  viewer{login}
+  repository(owner:$owner,name:$name){pullRequest(number:$number){
+    comments(first:100,after:$comments){pageInfo{hasNextPage endCursor} nodes{id body author{login __typename}}}
+    reviews(first:100,after:$reviews){pageInfo{hasNextPage endCursor} nodes{id body state author{login __typename}}}
+    reviewThreads(first:100,after:$reviewThreads){pageInfo{hasNextPage endCursor} nodes{
+      id isResolved path line comments(last:100){nodes{body author{login __typename}}}}}}}}
+"""
 
 
 @dataclass
@@ -80,6 +91,29 @@ class Processes:
         if job_id and self.stopping(job_id):
             raise Stopped("Stopped by you.")
         return Result(child.returncode, text, error_text)
+
+    @contextlib.contextmanager
+    def running(self, args, cwd, *, job_id: str, env: dict, log: Path):
+        """Keep a program going for as long as the block takes. It also ends when its job is stopped."""
+        env = {key: value for key, value in env.items() if key.upper() != "PYTHONHOME"}
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "ab") as out:
+            with self._lock:
+                if job_id in self._stopping:
+                    raise Stopped("Stopped by you.")
+                try:
+                    child = subprocess.Popen(
+                        [str(arg) for arg in args], cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=out,
+                        stderr=subprocess.STDOUT, creationflags=NO_WINDOW, start_new_session=os.name != "nt")
+                except OSError as error:
+                    raise FactoryError(f"Could not start {args[0]}: {error}") from error
+                self._running.setdefault(job_id, set()).add(child)
+            try:
+                yield child
+            finally:
+                kill_tree(child)
+                with self._lock:
+                    self._running[job_id].discard(child)
 
     def stopping(self, job_id: str) -> bool:
         with self._lock:
@@ -346,6 +380,20 @@ class Git:
     def dirty(self, worktree) -> str:
         return self("status", "--porcelain", cwd=worktree)
 
+    def ignored(self, worktree) -> set[str]:
+        listed = self("ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", cwd=worktree)
+        return {name for name in listed.split("\0") if name}
+
+    def restore(self, worktree, head: str, ignored: set[str]) -> str:
+        """Put a checkout back to a commit, with the ignored files it had. Returns what was changed or left there."""
+        left = self.dirty(worktree)
+        self("reset", "--hard", "--quiet", head, cwd=worktree)
+        self("clean", "-fd", "--quiet", cwd=worktree)
+        new = sorted(self.ignored(worktree) - ignored)
+        if new:
+            self("clean", "-fdx", "--quiet", "--", *(f":(literal){name}" for name in new), cwd=worktree)
+        return "\n".join(filter(None, (left, *(f"!! {name}" for name in new))))
+
     def ahead(self, worktree) -> int:
         return int(self("rev-list", "--count", f"{self.upstream}..HEAD", cwd=worktree))
 
@@ -404,6 +452,7 @@ class Git:
 class GitHub:
     def __init__(self, processes: Processes, config: dict, root: Path):
         self.processes, self.config, self.repo, self.root = processes, config, config["repo"], Path(root)
+        self._writers: dict[str, bool] = {}
 
     def _gh(self, *args, check=True, body: str | None = None) -> Result:
         with tempfile.TemporaryDirectory() as temp:
@@ -523,6 +572,104 @@ class GitHub:
         log = self._gh("run", "view", run.group(1), "-R", self.repo, "--log-failed", check=False).out
         return title + "\n" + "\n".join(log.splitlines()[-200:])
 
+    def _graphql(self, query: str, **variables) -> dict:
+        """The question goes into a file, so nobody's text ever reaches a command line."""
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "query.json"
+            path.write_text(json.dumps({"query": query, "variables": variables}), encoding="utf-8")
+            return self._json("api", "graphql", "--input", str(path))["data"]
+
+    def ask_copilot(self, number: int, effort: str) -> tuple[str, bool]:
+        """Ask GitHub Copilot for a review. Returns why it can't, if so, and whether trying again could help."""
+        said = self._gh("api", "-X", "POST", f"repos/{self.repo}/pulls/{number}/copilot-code-review", "-f",
+                        f"review_effort={effort}", check=False)
+        if said.code == 0 or "HTTP 409" in said.err:  # 409: one is already on its way
+            return "", False
+        try:
+            answer = json.loads(said.out)
+        except ValueError:
+            answer = {}
+        reason = " ".join(filter(None, (answer.get("message"), answer.get("failure_reason")))) or said.err.strip()
+        return reason[-300:], any(f"HTTP {code}" in said.err for code in (429, 503))
+
+    def copilot_reviewed(self, number: int, head: str) -> bool:
+        reviews = self._json("api", f"repos/{self.repo}/pulls/{number}/reviews?per_page=100", "--paginate", "--slurp")
+        return any(review["commit_id"] == head and (review["user"] or {}).get("login") == f"{REVIEWER}[bot]"
+                   for page in reviews for review in page)
+
+    def comments(self, number: int) -> list[dict]:
+        """The open comments on a PR by Copilot and by people who may write to the repository.
+
+        ``answered`` says that the factory replied after the last of them. Nobody else's text is returned.
+        """
+        owner, name = self.repo.split("/")
+        self._writers = {}  # someone may have lost access since the last time
+        # Three lists, each with pages of its own. A list that is done keeps answering with an empty page.
+        lists: dict[str, list[dict]] = {"comments": [], "reviews": [], "reviewThreads": []}
+        after, more = dict.fromkeys(lists), True
+        while more:
+            data = self._graphql(THREADS, owner=owner, name=name, number=number, **after)
+            pr, me, more = data["repository"]["pullRequest"], data["viewer"]["login"], False
+            for key, nodes in lists.items():
+                nodes += pr[key]["nodes"]
+                after[key] = pr[key]["pageInfo"]["endCursor"] or after[key]
+                more = more or pr[key]["pageInfo"]["hasNextPage"]
+
+        def ours(comment):
+            # The marker alone proves nothing: anyone can write it.
+            return MARKER in comment["body"] and (comment["author"] or {}).get("login") == me
+
+        def counts(comment):
+            author = comment["author"] or {}
+            return not ours(comment) and bool(comment["body"].strip()) and (
+                self._is_copilot(author) or self._can_write(author.get("login")))
+        found = []
+        for thread in lists["reviewThreads"]:
+            said = thread["comments"]["nodes"]
+            heard = [index for index, comment in enumerate(said) if counts(comment)]
+            if thread["isResolved"] or not heard:
+                continue
+            found.append({
+                "id": thread["id"], "thread": True, "path": thread["path"], "line": thread["line"],
+                "author": said[heard[0]]["author"]["login"],
+                # Once a person joined in, it's theirs to close.
+                "copilot": all(self._is_copilot(said[index]["author"]) for index in heard),
+                "text": "\n\n".join(said[index]["body"] for index in heard),
+                "answered": any(ours(comment) for comment in said[heard[-1] + 1:])})
+        # An approval with a kind word isn't a request.
+        loose = [*lists["comments"], *(one for one in lists["reviews"] if one["state"] != "APPROVED")]
+        answers = "\n".join(comment["body"] for comment in loose if ours(comment))
+        # Copilot's own summary only repeats its threads.
+        found += [{"id": comment["id"], "thread": False, "path": "", "line": None, "author": comment["author"]["login"],
+                   "copilot": False, "text": comment["body"], "answered": f"answers {comment['id']} " in answers}
+                  for comment in loose if counts(comment) and not self._is_copilot(comment["author"])]
+        return found
+
+    @staticmethod
+    def _is_copilot(author: dict) -> bool:
+        return author.get("login") == REVIEWER and author.get("__typename") == "Bot"
+
+    def _can_write(self, login: str | None) -> bool:
+        """Asked from GitHub: a member or a collaborator may still only be allowed to read."""
+        if not login:
+            return False
+        if login not in self._writers:
+            said = self._gh("api", f"repos/{self.repo}/collaborators/{urllib.parse.quote(login)}/permission", "--jq",
+                            ".permission", check=False)
+            self._writers[login] = said.code == 0 and said.out.strip() in ("admin", "write")
+        return self._writers[login]
+
+    def answer_comment(self, number: int, comment: dict, text: str) -> None:
+        """Reply where the comment is. Copilot's own threads are closed with it; a person closes theirs."""
+        if not comment["thread"]:
+            self.comment(number, f"<!-- answers {comment['id']} -->\n{text}")
+            return
+        self._graphql("mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{"
+                      "pullRequestReviewThreadId:$id,body:$body}){comment{id}}}",
+                      id=comment["id"], body=f"{MARKER}\n{text}")
+        if comment["copilot"]:
+            self._graphql("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}", id=comment["id"])
+
     def merge(self, number: int, head: str) -> None:
         """Merge, pinned to the commit that was tested and reviewed."""
         rules = self.config["merge"]
@@ -564,7 +711,7 @@ class Agents:
 
     def run(self, *, job_id: str, role: str, model: str, prompt_file: Path, extra_dir: Path, cwd: Path, log: Path,
             writes: bool = False, session: str | None = None, judge: bool = False,
-            credits: int | None = None) -> AgentRun:
+            credits: int | None = None, pictures: tuple[Path, ...] = ()) -> AgentRun:
         """``credits`` caps the whole session, with what it used before: Copilot counts that too."""
         session = session or str(uuid.uuid4())
         usage = log.with_suffix(".usage.json")
@@ -585,6 +732,8 @@ class Agents:
         if judge:
             # Otherwise Copilot follows instruction files in the checkout, which the branch may have rewritten.
             args.append("--no-custom-instructions")
+        for picture in pictures:
+            args += ["--attachment", picture]
         env = self.sealed_env()
         if self.sandbox and role == "builder":
             # Copilot never runs a command outside the sandbox after this, not even when it can't start one.

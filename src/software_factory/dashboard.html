@@ -116,6 +116,8 @@ main>section>h2 span{color:var(--soft);font-weight:400}
 .phase{display:grid;gap:1.25rem;min-width:0;padding:.25rem 0}
 .phase h3{font-size:1.0625rem}
 .report{min-width:0;border-left:3px solid var(--line);padding-left:1rem}
+.gallery{display:flex;flex-wrap:wrap;gap:1rem;margin-top:.6rem}.gallery figure{margin:0}.gallery img{height:18rem;max-width:100%;object-fit:cover;object-position:left top;border:1px solid var(--line);border-radius:.4rem}
+.doc>img{max-width:100%;border:1px solid var(--line)}
 .report h4{margin:0 0 .3rem;font-size:1rem;display:flex;flex-wrap:wrap;gap:.2rem .7rem;align-items:baseline}
 .report h4 span{font-weight:550;font-size:.875rem;color:var(--soft)}
 .report h4 .good{color:var(--good)} .report h4 .bad{color:var(--bad)}
@@ -450,7 +452,7 @@ function roundText(job, steps, next) {
   return `${stageText(job).replace(/\.$/, '')}.`;
 }
 // What ran at a stop of a round. Agents and files carry the round they belong to; Intake and Spec are part of the first.
-const RUNS_AT = {intake:/^intake$/, spec:/^(researcher|spec|critic)$/, build:/^builder$/, review:/^reviewer-/, decision:/^approver$/};
+const RUNS_AT = {intake:/^intake$/, spec:/^(researcher|spec|critic)$/, build:/^builder$/, review:/^(reviewer-|copilot-review)/, decision:/^approver$/};
 function filesAt(job, node, number, steps) {
   const names = job.files.map(file => file.name), round = `round-${number}/`;
   const has = pattern => names.filter(name => pattern.test(name));
@@ -714,6 +716,7 @@ function actions(job) {
   if (job.stage === 'needs-human') return h('div', {class:'panel'}, h('h3', {}, 'It needs your decision'), h('div', {class:'why'}, markdown(job.waiting || '')),
     job.pr && h('div', {class:'row'}, button('Approve and merge', () => act('approve', {...id, head:job.head}, 'Approved. Testing once more, then merging.'), 'primary'), link(job.pr_url + '/files', 'Read the changes on GitHub')),
     h('label', {}, 'Or say what should change', text),
+    job.open_comments ? h('div', {class:'row'}, h('span', {}, `${job.open_comments === 1 ? '1 comment is' : `${job.open_comments} comments are`} open on the pull request.`), button('Address the comments', () => act('address-comments', id, 'Sent to the builder.'))) : null,
     h('div', {class:'row'}, button('Send back to the builder', () => send('feedback', {...id, text:text.value}, 'Sent back.')), drop));
   if (job.stage === 'deploying') return h('div', {class:'panel'}, h('h3', {}, 'Deploying'), h('p', {}, 'This can’t be stopped halfway. Follow it in the deploy log below.'));
   const select = h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice));
@@ -787,6 +790,7 @@ function fileReader(job, names, label, title, picked) {
   const box = h('div', {class:'files'}, h('nav', {'aria-label':label}, buttons), doc);
   const load = async () => {
     const name = box.current;
+    if (name.endsWith('.png')) { doc.replaceChildren(picture(job, name)); return; }
     try {
       const {text} = await get(`/api/file?job=${encodeURIComponent(job.id)}&name=${encodeURIComponent(name)}`);
       if (box.current === name) doc.replaceChildren(...(name.endsWith('.log') ? [h('pre', {tabindex:'0'}, text || 'Empty so far.')] : markdown(text)));
@@ -833,31 +837,38 @@ function sections(text) {
   }
   return found.map(({title, lines}) => ({title, text:lines.join('\n').trim()}));
 }
-const VERDICTS = {PASS:['Passed','good'], FAIL:['Failed','bad'], CHANGES:['Wants changes','bad'], REVISE:['Wants changes','bad'], BLOCKED:['Blocked','bad'], READY:['Ready','good'], ACCEPT:['Accepted','good'], 'NEEDS-INFO':['Asked a question',''], REJECT:['Turned down','bad'], APPROVE:['Approved','good'], ESCALATE:['Left to you','']};
+const VERDICTS = {PASS:['Passed','good'], FAIL:['Failed','bad'], CHANGES:['Wants changes','bad'], REVISE:['Wants changes','bad'], BLOCKED:['Blocked','bad'], READY:['Ready','good'], ACCEPT:['Accepted','good'], 'NEEDS-INFO':['Asked a question',''], REJECT:['Turned down','bad'], APPROVE:['Approved','good'], ESCALATE:['Left to you',''], TAKEN:['Taken','good'], NONE:['None','']};
 // What a reader is after. The other parts of a report start folded.
 const OPEN_PARTS = ['Blocking','Blocked','Findings','Question','Questions','Reason','Left out'];
-const REPORT_TITLES = {'issue.md':'The request', 'intake.md':'Intake', 'research.md':'Research', 'breakdown.md':'Proposed parts', 'spec.md':'Plan', 'critique.md':'Critique', 'build.md':'Build', 'checks.md':'Checks', 'decision.md':'Decision', 'merge-checks.md':'Checks before the merge'};
+const REPORT_TITLES = {'issue.md':'The request', 'intake.md':'Intake', 'research.md':'Research', 'breakdown.md':'Proposed parts', 'spec.md':'Plan', 'critique.md':'Critique', 'build.md':'Build', 'checks.md':'Checks', 'decision.md':'Decision', 'merge-checks.md':'Checks before the merge', 'pictures.md':'Pictures', 'comments.md':'Comments on the pull request'};
 function reportTitle(name) {
   const short = name.replace(/^round-\d+\//, ''), reviewer = short.match(/^review-(.+)\.md$/)?.[1];
   return reviewer ? stageName(`reviewer-${reviewer}`) : REPORT_TITLES[short] || fileName(short).replace('feedback-', 'Your feedback ');
+}
+const pictureName = name => name.replace(/^.*\//, '').replace(/-(\d+)\.png$/, ', $1 pixels wide').replace(/\.png$/, '');
+const picture = (job, name) => h('img', {src:`/api/picture?job=${encodeURIComponent(job.id)}&name=${encodeURIComponent(name)}`, alt:`Picture of ${pictureName(name)}`, loading:'lazy'});
+function gallery(job, folder) {
+  const names = job.files.map(file => file.name).filter(name => name.startsWith(folder) && name.endsWith('.png'));
+  return h('div', {class:'gallery'}, names.map(name => h('figure', {}, h('a', {href:`/api/picture?job=${encodeURIComponent(job.id)}&name=${encodeURIComponent(name)}`, target:'_blank'}, picture(job, name)), h('figcaption', {class:'meta'}, pictureName(name)))));
 }
 function reportView(job, name) {
   const verdict = h('span'), body = h('div', {class:'doc'});
   reportText(job, name).then(text => {
     const [head, ...rest] = sections(text), key = `${job.id} ${name}`;
-    const said = VERDICTS[head.text.match(/^(?:DECISION|VERDICT|STATUS|GATE|SPEC|RESEARCH):\s*([A-Z-]+)/)?.[1]];
+    const said = VERDICTS[head.text.match(/^(?:DECISION|VERDICT|STATUS|GATE|SPEC|RESEARCH|PICTURES):\s*([A-Z-]+)/)?.[1]];
     if (said) { verdict.textContent = said[0]; if (said[1]) verdict.className = said[1]; }
     const lead = rest.find(part => part.title === 'Summary') || rest.find(part => part.title === 'Results');
     if (!lead) body.append(name.startsWith('feedback-') ? h('div', {}, markdown(text)) : fold(key, 'Read it', false, markdown(text)));
     else body.append(...markdown(lead.text), ...rest.filter(part => part !== lead && part.text).map(part =>
       fold(`${key} ${part.title}`, part.title, OPEN_PARTS.includes(part.title), h('div', {}, markdown(part.text)))));
+    if (name.endsWith('/pictures.md')) body.append(gallery(job, name.replace(/\.md$/, '/')));
   }, error => { body.textContent = error.message; });
   return h('article', {class:'report'}, h('h4', {}, reportTitle(name), verdict), body);
 }
 function runTable(runs, caption = 'Agent runs') {
   const ended = {failed:' (failed)', stopped:' (stopped)'};
   return h('table', {}, h('caption', {hidden:true}, caption), h('thead', {}, h('tr', {}, h('th', {scope:'col'}, 'Agent'), h('th', {scope:'col'}, 'Model'), h('th', {class:'num', scope:'col'}, 'Time'), h('th', {class:'num', scope:'col'}, 'Credits'))),
-    h('tbody', {}, runs.map(run => h('tr', {}, h('td', {}, stageName(run.role) + (ended[run.outcome] || '')), h('td', {}, run.model), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.cost_unknown ? run.cap ? `up to ${number(run.cap)}` : 'unknown' : run.credits.toFixed(1))))));
+    h('tbody', {}, runs.map(run => h('tr', {}, h('td', {}, stageName(run.role) + (ended[run.outcome] || '')), h('td', {}, run.model), h('td', {class:'num'}, minutes(run.seconds)), h('td', {class:'num'}, run.cost_unknown ? run.cap ? `up to ${number(run.cap)}` : 'unknown' : `${run.estimate ? 'about ' : ''}${run.credits.toFixed(run.estimate ? 0 : 1)}`)))));
 }
 function phaseGroup(job, phase, group, current) {
   const names = [...group.reports, ...group.files], key = `${job.id} ${phase.key} ${group.round}`;
@@ -910,7 +921,7 @@ function drawSheet() {
   const job = data.jobs.find(found => found.id === openJob);
   if (!job) return;
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.at_limit, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.at_limit, job.open_comments, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
@@ -919,7 +930,7 @@ function drawSheet() {
   const sheet = $('sheet'), again = sheet.dataset.job === job.id, top = sheet.scrollTop, held = document.activeElement;
   const heldId = held?.id, caret = held?.tagName === 'TEXTAREA' && [held.selectionStart, held.selectionEnd];
   sheet.dataset.job = job.id;
-  const verdicts = Object.entries(job.reviews).map(([name, verdict]) => `${name} ${{PASS:'passed', CHANGES:'wants changes', pending:job.live ? 'reading' : 'did not finish'}[verdict]}`).join(', ');
+  const verdicts = Object.entries(job.reviews).map(([name, verdict]) => `${name} ${{PASS:'passed', CHANGES:'wants changes', SKIPPED:'was skipped', pending:job.live ? 'reading' : 'did not finish'}[verdict]}`).join(', ');
   const facts = [`${job.risk ? `${job.risk[0].toUpperCase()}${job.risk.slice(1)} risk. ` : ''}${job.round ? `Round ${job.round}. ` : ''}${verdicts ? `Reviews: ${verdicts}.` : ''}`];
   const results = Object.entries(job.deploy.results).map(([env, result]) => h('p', {class: result.status === 'failed' ? 'fail' : ''}, `${envLabel(env)}: ${{ok:'live', running:'deploying', queued:'next', failed:'failed', unknown:'unknown'}[result.status]}. ${result.note} (${result.commit.slice(0, 8)})`));
   $('sheet').replaceChildren(
@@ -977,7 +988,7 @@ $('open-compose').addEventListener('click', () => { if (!data) return;
 $('compose-close').addEventListener('click', () => $('compose').close());
 $('toggle').addEventListener('click', async () => { $('toggle').disabled = true; await act(data.running ? 'pause' : 'start'); $('toggle').disabled = false; });
 
-const STAGES = {intake:'Intake', breakdown:'Breakdown', researcher:'Research', spec:'Spec', critic:'Plan critique', builder:'Build', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', approver:'Decision', tests:'Tests', setup:'Setup', merge:'Merge'};
+const STAGES = {intake:'Intake', breakdown:'Breakdown', researcher:'Research', spec:'Spec', critic:'Plan critique', builder:'Build', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', 'reviewer-rubber-duck':'Second opinion', approver:'Decision', tests:'Tests', setup:'Setup', merge:'Merge', 'copilot-review':'GitHub Copilot’s review', pictures:'Pictures'};
 const stageName = key => { const [role, risk] = key.split('.'); return (STAGES[role] || role) + (risk ? `, ${risk} risk` : ''); };
 const selects = () => [...$('models-list').querySelectorAll('select')];
 async function openModels() {

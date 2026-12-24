@@ -36,7 +36,7 @@ flowchart LR
 | Spec | Writes what to build and how to check it | Agent |
 | Build | Writes the code and tests on a separate branch. The factory opens a draft pull request | Agent |
 | Tests | Runs your project's own checks on the files that changed | Script |
-| Review | Reviews the code, plus UX, UI and security when they apply | Agents |
+| Review | Reviews the code, plus UX, UI and security when they apply. Medium and high risk get a second opinion from another AI family | Agents |
 | Decision | Approves it, or asks you | Agent, then your rules |
 | Merge | Brings in the latest code, tests again, waits for CI, and merges that exact commit | Script |
 | Deploy | Runs your deploy commands, one environment after another | You, or automatic where you allow it |
@@ -231,6 +231,20 @@ New projects stop at 2,000 credits for a job and 6,000 for a day. You change tha
 **Notify me** shows desktop notifications while the dashboard is open. To hear about it anywhere else, for example on your
 phone, let the factory run a command of yours. `factory guide` shows how.
 
+### Stronger reviews
+
+| Turn on | What it adds |
+|---------|--------------|
+| `second_opinion` | A sceptic from another AI family, on changes of medium and high risk. It asks what the change assumes and what would break it. On in new projects |
+| `preview` | Pictures of the running branch at desktop and phone width, for the UX and UI reviewers. You see them under **Review**. Needs the command that starts your app |
+| `copilot_review` | GitHub Copilot reviews the pull request, and the builder answers each comment. GitHub charges for it: about $0.25 for each review at the lowest level |
+
+The last two are off until you set them up. `factory guide` explains all three.
+
+**Comments that people write on the pull request count too**, when they may write to the repository. The builder fixes or
+declines each one, and the factory replies with its answer. A comment by a person that it declined comes to you. While a
+job waits for you, **Address the comments** sends the open ones to the builder.
+
 ### Good to know
 
 It works only while your computer is on and the factory is running. Each project has its own dashboard, so several can
@@ -376,6 +390,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `tools.py` | git, GitHub, Copilot and the checks |
 | `specs.py` | Cuts a `tasks.md`, BRD or PRD into parts |
 | `hve.py` | Finds HVE Core's RPI skills and hands them to the agents |
+| `preview.py` | Runs a branch's app and takes pictures of it |
 | `sandbox.py` | What the builder's commands may reach, and the proof that it holds |
 | `deploy.py` | Deployment |
 | `server.py`, `dashboard.html` | The dashboard |

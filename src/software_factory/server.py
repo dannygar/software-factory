@@ -28,6 +28,7 @@ ACTIONS = {
     "accept-breakdown": ("accept_breakdown", {"job_id": str}),
     "approve": ("approve", {"job_id": str, "head": str}),
     "feedback": ("feedback", {"job_id": str, "text": str}),
+    "address-comments": ("address_comments", {"job_id": str}),
     "follow-up": ("follow_up", {"job_id": str, "text": str}),
     "tell": ("tell", {"job_id": str, "text": str, "now": bool}),
     "allow-credits": ("allow_credits", {"job_id": str, "credits": int}),
@@ -78,7 +79,7 @@ class Handler(BaseHTTPRequestHandler):
             page = self.server.page.replace("__TOKEN__", self.server.token).replace("__NONCE__", nonce)
             self._send(200, page, "text/html", {
                 "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src "
-                f"'nonce-{nonce}'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; "
+                f"'nonce-{nonce}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
                 "frame-ancestors 'none'"})
         elif url.path == "/api/state":
             self._reply(engine.snapshot)
@@ -88,6 +89,11 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(engine.suggest_specs)
         elif url.path == "/api/file":
             self._reply(lambda: {"text": engine.store.read_file(query.get("job", ""), query.get("name", ""))})
+        elif url.path == "/api/picture":
+            try:
+                self._send(200, engine.store.read_picture(query.get("job", ""), query.get("name", "")), "image/png")
+            except FactoryError as error:
+                self._json(404, {"error": str(error)})
         elif url.path == "/api/deploy-preview":
             self._reply(lambda: engine.deploy_preview(query.get("job", "")))
         else:
@@ -146,10 +152,10 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, body: dict) -> None:
         self._send(status, json.dumps(body), "application/json")
 
-    def _send(self, status: int, text: str, kind: str, headers: dict | None = None) -> None:
-        data = text.encode("utf-8")
+    def _send(self, status: int, content: str | bytes, kind: str, headers: dict | None = None) -> None:
+        data, charset = (content, "") if isinstance(content, bytes) else (content.encode("utf-8"), "; charset=utf-8")
         self.send_response(status)
-        for name, value in {"Content-Type": f"{kind}; charset=utf-8", "Content-Length": str(len(data)),
+        for name, value in {"Content-Type": f"{kind}{charset}", "Content-Length": str(len(data)),
                             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                             "Referrer-Policy": "no-referrer", **(headers or {})}.items():
             self.send_header(name, value)

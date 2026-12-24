@@ -19,7 +19,8 @@ ROLES = {"intake": "research", "breakdown": "research", "researcher": "research"
          "builder": "implementation", "setup": "implementation", "approver": "review"}
 # What to read, in this order. Everything else is a file to look up.
 REPORTS = {"research": ("issue.md", "intake.md", "research.md"), "plan": ("breakdown.md", "spec.md", "critique.md"),
-           "implementation": ("build.md", "checks.md"), "review": ("review-", "decision.md", "merge-checks.md")}
+           "implementation": ("build.md", "checks.md"),
+           "review": ("pictures.md", "review-", "comments.md", "decision.md", "merge-checks.md")}
 
 
 def phases(job: dict, files: list[str], live: bool) -> list[dict]:

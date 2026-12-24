@@ -87,6 +87,7 @@ def init(root: Path) -> list[str]:
     config = {"base_branch": base, "merge": {"auto": False}, **({"setup": setup} if setup else {}), "checks": checks,
               **({"hve": {"rpi": True}} if hve.find() and not trouble else {}),
               "human_required": {"paths": SENSITIVE}, "limits": NEW_LIMITS, "sandbox": {"builder": True},
+              "second_opinion": {"risks": ["medium", "high"]},
               "deploy": {"environments": [], "targets": []}}
     files = {
         "factory/config.json": json.dumps(config, indent=2) + "\n",

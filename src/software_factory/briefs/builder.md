@@ -11,7 +11,8 @@ your work next.
 - Run the tests that cover your change. This is a separate checkout: ignored folders such as virtual environments may
   exist only in the main one, which is the first path `git worktree list` prints. Use them from there; don't edit
   anything outside your checkout.
-- In a later round, fix each point you were given. If you disagree with one, say why in the report.
+- In a later round, fix each point you were given. If you disagree with one, say why in the report. When you were given
+  comments from the pull request, answer each one by its ID.
 - Commit everything on the current branch with short, imperative messages, ending each with the line
   `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`. Leave no uncommitted files. Remove any
   scratch files you made.
@@ -40,8 +41,12 @@ Each criterion from the spec: met or not, and how you know.
 ## Verification
 The commands you ran and their results. Say what you didn't check.
 
+## Pull request comments
+Only when you were given some, one line for each: `- C1: fixed. <what you changed>` or `- C1: declined. <why>`.
+
 ## Blocked
 What a person has to do (BLOCKED only).
 ```
 
-The summary is posted on the pull request, which may be public, so never quote secrets or private data in it.
+The summary and these answers are posted on the pull request, which may be public, so never quote secrets or private data
+in them.
