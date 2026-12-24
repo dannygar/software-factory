@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import webbrowser
 from pathlib import Path
 
 from . import __version__, client, evidence, hve, sandbox, specs, stats
-from .core import FINISHED, SECOND_OPINION, FactoryError, InstanceLock, Models, Store, matches
+from .core import FINISHED, PROFILES, SECOND_OPINION, FactoryError, InstanceLock, Models, Store, matches
 from .demo import DEMO, TOUR, DemoWorld, demo_skills, tour
 from .deploy import Deployer
 from .engine import Engine
 from .preview import Preview, browser
 from .project import PACKAGE, Project, deploy_choice, find_root, git_output, load_briefs, placeholders
+from .reports import KINDS
 from .server import Server
 from .setup import NEW_LIMITS
 from .setup import init as init_project
@@ -36,6 +39,10 @@ HELP = """Turn GitHub issues into tested, reviewed, merged and deployed changes.
   factory serve --demo      try it with pretend work, in any folder
   factory add --issue 53    build an issue, starting the factory if needed
   factory add --spec FILE   build a Spec Kit tasks.md, or break down a BRD or PRD
+  factory plan --issue 53   write and criticize a plan, and stop there
+  factory build JOB         build a plan that you approved
+  factory resume JOB        go on with a job that stopped
+  factory ask KIND SUBJECT  a report and no change: research, challenge, review, refine, estimate
   factory open              open the dashboard in a browser that can approve
   factory status            list the jobs
   factory stats             what jobs cost, where they fail, and what each reviewer finds
@@ -121,6 +128,72 @@ def serve(args) -> int:
     return 0
 
 
+def wishes(args) -> dict:
+    """What the options ask of a job, for the factory to hold against the project's rules."""
+    options = {"profile": "profile", "credits": "max_credits", "minutes": "max_minutes", "ask_before": "ask_before",
+               "plan_only": "plan_only"}
+    found = {name: value for name, option in options.items()
+             if (value := getattr(args, option, None)) is not None and value is not False}
+    return {"terms": found} if found else {}
+
+
+def tell_terms(job: dict) -> None:
+    if job["conditions"]:
+        print("It waits for you to approve its plan, because you want to be asked before:")
+        print("\n".join(f"  - {text}" for text in job["conditions"]))
+    limits = [f"{job[key]:,} {what}" for key, what in (("max_credits", "credits"), ("max_minutes", "minutes"))
+              if job[key]]
+    if limits:
+        print(f"At most: {' and '.join(limits)}")
+    if job["asked_profile"] and not job["plan_only"]:
+        print(f"Worked on as: {job['asked_profile']}, or deeper when the rules say so after intake")
+    if job["notices"].get("conditions"):
+        print(job["notices"]["conditions"])
+
+
+def build_plan(args) -> int:
+    found = project()
+    factory = client.connect(found) or client.start(found)
+    try:
+        factory.act("build-plan", job_id=args.job)
+    except FactoryError as error:
+        raise FactoryError(f"{error}\nDashboard: {factory.address}") from None
+    print(f"Building {args.job}.\nDashboard: {factory.address}")
+    return 0
+
+
+def resume(args) -> int:
+    found = project()
+    factory = client.connect(found) or client.start(found)
+    factory.act("retry", job_id=args.job)
+    print(f"{args.job} goes on where it stopped.\nDashboard: {factory.address}")
+    return 0
+
+
+def ask(args) -> int:
+    found = project()
+    factory = client.connect(found) or client.start(found)
+    subject = " ".join(args.subject)
+    if args.kind in ("challenge", "estimate") and not subject.lstrip("#").isdigit() and "://" not in subject:
+        full = (Path.cwd() / subject).resolve()
+        if full.is_relative_to(found.root.resolve()):
+            subject = full.relative_to(found.root.resolve()).as_posix()
+    report_id = factory.act("ask", kind=args.kind, subject=subject, reviewers=args.reviewers or [], post=args.post)
+    print(f"Asked: {report_id}. An agent takes a few minutes. Closing this doesn't stop it, and the answer is in the "
+          f"dashboard too: {factory.address}\n", flush=True)
+    while True:
+        report = factory.report(report_id)
+        if report["state"] != "running":
+            break
+        time.sleep(2)
+    if report["state"] == "failed":
+        raise FactoryError(report["error"])
+    print(report["text"])
+    print(f"{sum(run['credits'] for run in report['agents']):.0f} credits."
+          + (f" Posted on #{report['number']}." if report["post"] else ""))
+    return 0
+
+
 def add(args) -> int:
     found = project()
     if args.issue is None and not (args.title and args.body_file):
@@ -130,15 +203,20 @@ def add(args) -> int:
     body = args.body_file.read_text(encoding="utf-8-sig") if args.body_file else ""
     deploy = deploy_choice(found.config, args.deploy or found.config["deploy"]["default"])
     factory = client.connect(found) or client.start(found)
+    terms = wishes(args)
     if args.issue is not None:
-        job_id = factory.act("run-issue", number=args.issue, deploy=deploy)
+        job_id = factory.act("run-issue", number=args.issue, deploy=deploy, **terms)
     else:
-        job_id = factory.act("new-feature", title=args.title, body=body, deploy=deploy)
+        job_id = factory.act("new-feature", title=args.title, body=body, deploy=deploy, **terms)
     state = factory.state()
     job = next(job for job in state["jobs"] if job["id"] == job_id)
     print(f"Added: {job['title']}\nIssue: {job['url']}\nJob: {job_id}")
-    if state["environments"]:
+    if getattr(args, "plan_only", False):
+        print("It gets a plan and stops there. Approve the plan in the dashboard, then run "
+              f"`factory build {job_id}` or choose Build now.")
+    elif state["environments"]:
         print(f"After the merge: {deploy}")
+    tell_terms(job)
     print(f"Dashboard: {factory.address}")
     if job["waits"]:
         print(f"It waits for #{job['waits']['issue']}, which comes first on GitHub. The dashboard can build it anyway.")
@@ -159,7 +237,7 @@ def add_spec(args) -> int:
         raise FactoryError(f"{args.spec} isn't in this repository. The agents can only read files in it.") from None
     deploy = deploy_choice(found.config, args.deploy or found.config["deploy"]["default"])
     factory = client.connect(found) or client.start(found)
-    ids = factory.act("add-spec", path=path, deploy=deploy)
+    ids = factory.act("add-spec", path=path, deploy=deploy, **wishes(args))
     state = factory.state()
     jobs = [job for job in state["jobs"] if job["id"] in ids]
     jobs.sort(key=lambda job: ids.index(job["id"]))
@@ -171,6 +249,7 @@ def add_spec(args) -> int:
         print("They're built in this order, each after the one before it has merged.")
     if state["environments"]:
         print(f"After each merge: {deploy}")
+    tell_terms(jobs[0])
     print(f"Dashboard: {factory.address}")
     return 0
 
@@ -432,6 +511,11 @@ def doctor(args) -> int:
     if "blockedBy" not in version("gh", "issue", "list", "--help", whole=True):
         print("note  This GitHub CLI is too old to say which issues block others. The factory works, but can't wait "
               "for them.")
+    skill = found.root / ".github" / "skills" / "factory" / "SKILL.md"
+    if skill.is_file() and skill_version(skill) < skill_version(PACKAGE / "templates" / "SKILL.md"):
+        print("note  The /factory skill of this project is older than this factory. Delete "
+              ".github/skills/factory/SKILL.md and run `factory init` to get the new one. Then add your own "
+              "changes again.")
     if not config["checks"]:
         print("todo  There are no checks. Add your lint and test commands.")
     if not apart["run"]:
@@ -445,15 +529,22 @@ def doctor(args) -> int:
         print("todo  The sandbox is on, but was never tested on this machine. Run `factory doctor --sandbox`.")
     elif tested["copilot"] != _copilot_version():
         print(f"note  The sandbox was tested with {tested['copilot']}. Run `factory doctor --sandbox` again.")
-    open_ended = [key.split("_")[0] for key, value in config["limits"].items() if not value]
+    rules = {"job_credits": "credit limit for a job", "day_credits": "credit limit for a day",
+             "job_minutes": "time limit for a job"}
+    open_ended = [what for key, what in rules.items() if not config["limits"][key]]
     if open_ended:
-        print(f"todo  There is no credit limit for a {' or a '.join(open_ended)}. New projects start with \"limits\": "
+        print(f"todo  There is no {' and no '.join(open_ended)}. New projects start with \"limits\": "
               f"{json.dumps(NEW_LIMITS)}.")
     if config["merge"]["auto"] and not config["human_required"]["paths"]:
         print("todo  merge.auto is on, but no files are guarded in human_required.paths.")
     print(f"\nMerging: {'automatic unless a rule needs you' if config['merge']['auto'] else 'you approve every PR'}. "
           f"Dashboard port: {config['port']}. Jobs: {found.state}")
     return 1 if failed else 0
+
+
+def skill_version(path: Path) -> int:
+    found = re.search(r"<!-- factory skill (\d+) -->", path.read_text(encoding="utf-8", errors="replace"))
+    return int(found[1]) if found else 0
 
 
 def _report(checks) -> int:
@@ -483,8 +574,35 @@ def main() -> int:
                        help="a Spec Kit tasks.md, BRD, PRD or other Markdown spec in this repository")
     adder.add_argument("--title", help="title for a new issue")
     adder.add_argument("--body-file", type=Path, help="UTF-8 file that describes the new issue")
-    adder.add_argument("--deploy", help="ask, none, all, or environment names separated by commas")
-    adder.set_defaults(run=lambda args: add_spec(args) if args.spec else add(args))
+    planner = commands.add_parser("plan", help="write and criticize a plan, and stop there")
+    planner.add_argument("--issue", type=int, help="an existing GitHub issue")
+    for parser_of, later in ((adder, False), (planner, True)):
+        if later:
+            parser_of.add_argument("--spec", type=Path, metavar="FILE", help=argparse.SUPPRESS)
+            parser_of.add_argument("--title", help="title for a new issue")
+            parser_of.add_argument("--body-file", type=Path, help="UTF-8 file that describes the new issue")
+        parser_of.add_argument("--deploy", help="ask, none, all, or environment names separated by commas")
+        parser_of.add_argument("--profile", choices=PROFILES, help="how deep to work on it, at least")
+        parser_of.add_argument("--max-credits", type=int, help="stop it at so many credits")
+        parser_of.add_argument("--max-minutes", type=int, help="stop it after so many minutes of work")
+        parser_of.add_argument("--ask-before", action="append", metavar="TEXT",
+                               help="what must not happen without you, such as \"changing the database\". "
+                                    "Can be repeated")
+        parser_of.set_defaults(run=lambda args: add_spec(args) if args.spec else add(args), plan_only=later)
+    builder = commands.add_parser("build", help="build a plan that you approved")
+    builder.add_argument("job", help="the job's name, as `factory status` shows it")
+    builder.set_defaults(run=build_plan)
+    resumer = commands.add_parser("resume", help="go on with a job that stopped")
+    resumer.add_argument("job", help="the job's name, as `factory status` shows it")
+    resumer.set_defaults(run=resume)
+    asker = commands.add_parser("ask", help="a report from one agent that changes nothing")
+    asker.add_argument("kind", choices=KINDS)
+    asker.add_argument("subject", nargs="+", help="a question for research, a pull request's number for review and "
+                                                  "refine, an issue's number or a file for challenge and estimate")
+    asker.add_argument("--as", dest="reviewers", action="append", metavar="REVIEWER",
+                       help="who reviews: code, ux, ui, security or rubber-duck. Can be repeated")
+    asker.add_argument("--post", action="store_true", help="post the report on the issue or pull request")
+    asker.set_defaults(run=ask)
     counter = commands.add_parser("stats", help="what jobs cost, and where they fail")
     counter.add_argument("--days", type=int, help="only jobs that began in the last so many days")
     counter.add_argument("--json", action="store_true", help="the numbers as JSON")

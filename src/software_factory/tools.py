@@ -477,6 +477,15 @@ class Git:
         if names:
             self("checkout", source, "--", *(f":(literal){name}" for name in names), cwd=folder)
 
+    def pull_head(self, number: int) -> str:
+        """The last commit of a pull request on GitHub, also of one from a fork."""
+        name = f"refs/factory/pull-{number}"
+        self("fetch", "origin", f"+refs/pull/{number}/head:{name}", "--quiet")
+        return self("rev-parse", name)
+
+    def diff_of(self, commit: str) -> str:
+        return self("diff", f"{self.upstream}...{commit}")
+
     def drop(self, folder: Path) -> None:
         self("worktree", "remove", "--force", str(folder), check=False)
         shutil.rmtree(folder, ignore_errors=True)
@@ -645,6 +654,11 @@ class GitHub:
         return {"state": found["state"], "head": found["headRefOid"], "draft": found["isDraft"],
                 "merge_commit": (found["mergeCommit"] or {}).get("oid"),
                 "files": [entry["path"] for entry in found["files"]]}
+
+    def pull_text(self, number: int) -> dict:
+        """What the author of a pull request wrote."""
+        found = self._json("pr", "view", str(number), "-R", self.repo, "--json", "title,body,author,url")
+        return {**found, "author": (found["author"] or {}).get("login", "ghost")}
 
     def ready(self, number: int) -> None:
         self._gh("pr", "ready", str(number), "-R", self.repo)

@@ -161,6 +161,7 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 |------------|---------|
 | Start one piece of work | `/factory <request or issue number>` in Copilot chat, or **Add work** in the dashboard |
 | Build from a Spec Kit `tasks.md`, a BRD or a PRD | `factory add --spec <file>`, `/factory <file>`, or **Add work** in the dashboard. See [Build from a spec](#build-from-a-spec) |
+| Say how you want it done | Just say it: `/factory #53 thoroughly, below 200 credits, and ask me before you change the database`. See [Plan first, or just ask](#plan-first-or-just-ask) |
 | Work through a backlog | Label issues `factory`, then choose **Start the queue**. It builds two at a time |
 | Open the dashboard | `factory serve`, or `factory open` when it's already running |
 | See what needs you | The top of the dashboard, or `factory status` |
@@ -174,6 +175,22 @@ The project needs a GitHub repository you can push to, and ideally a test comman
 | Stop it | `factory stop`. Jobs keep their progress |
 | Upgrade it | `factory stop` in each project where it's running, then `uv tool upgrade software-factory` |
 | Go back to an earlier version | Remove the settings it doesn't know, which `factory guide` lists at its end. Then `factory stop`, and `uv tool install --force git+https://github.com/dannygar/software-factory@v0.1.0` with the [version](https://github.com/dannygar/software-factory/tags) you want. Leave out `@v0.1.0` to get the newest again |
+
+### Plan first, or just ask
+
+`/factory` in Copilot chat takes more than requests:
+
+| Say | What happens |
+|-----|--------------|
+| `/factory plan #53` | It writes and criticizes a plan, and stops. Approve it, then `/factory build <job>` whenever you want |
+| `/factory research how do refunds work?` | An agent reads the code and answers. Nothing is built |
+| `/factory challenge #53` or `estimate docs/prds/checkout.md` | Doubts about an issue or a document, or how much work it is |
+| `/factory review #88` or `refine #88` | A review of any pull request, or what could go from it |
+| `/factory explain 053-cancel-an-order` | What a job did and why, from its reports. It costs no agent run |
+| `/factory resume 053-cancel-an-order` | It goes on where it stopped |
+
+The same works in a terminal: `factory plan`, `factory ask`, `factory build` and `factory resume`. Questions and their answers are
+kept under **Questions** in the dashboard, and go on GitHub only when you say so.
 
 ### Inside a job
 
@@ -456,6 +473,7 @@ It has no runtime dependencies, only Python's standard library. The code is in `
 | `core.py` | Job states, model choices, merge rules |
 | `profiles.py` | How deep each job is worked on |
 | `recovery.py` | Why a round failed, and where the job goes from there |
+| `reports.py` | Questions that end in a report |
 | `evidence.py` | What proves each acceptance criterion, and how far a document is |
 | `engine.py` | Moves jobs along the line |
 | `phases.py` | Sorts a job's reports, files and agent runs into its five phases |

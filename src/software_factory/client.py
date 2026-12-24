@@ -25,6 +25,9 @@ class Client:
     def state(self) -> dict:
         return self._ask("GET", "/api/state")
 
+    def report(self, report_id: str) -> dict:
+        return self._ask("GET", f"/api/report?id={report_id}")
+
     def act(self, action: str, **data):
         return self._ask("POST", f"/api/{action}", data).get("result")
 
