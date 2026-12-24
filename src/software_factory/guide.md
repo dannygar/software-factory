@@ -14,7 +14,8 @@ the steps in order, change only the files named here, and ask before committing.
    ones.
 5. Describe deployment in `deploy`, or leave it empty.
 6. Run `factory doctor`, then `factory check`. The second one runs setup and every check on a fresh checkout of the
-   base branch. If it fails there, no job can ever pass.
+   base branch. If it fails there, no job can ever pass. Then run `factory doctor --sandbox`, which uses less than two
+   credits: a builder can't run any command on a machine that has no sandbox.
 7. Commit the new files. Start with one small, low-risk issue: `/factory 12`.
 
 | File | What it's for |
@@ -147,6 +148,32 @@ A merge on GitHub counts at any stage. It deploys by itself only when the merged
   can't see. The defaults cover pushing, `gh`, cloud tools, and names such as `AWS_*` and `*_TOKEN`. To lift one, name it
   in `allowed_commands` or `visible_env`; for example, `"visible_env": ["NPM_TOKEN"]` for a private registry.
 
+## The sandbox
+
+```json
+"sandbox": { "builder": true, "read": [], "write": [], "deny": [] }
+```
+
+With `builder: true`, Copilot runs the builder's commands in an OS sandbox. That's what `factory init` writes; a project
+without this setting has no sandbox. Copilot CLI 1.0.130 or newer is needed. `copilot help sandbox` lists the supported
+systems and, for Linux, the packages.
+
+| A builder's commands | |
+|----------------------|--|
+| can write | in the job's checkout, the temp folder, and caches that Copilot allows for the project's tools |
+| can read | the main checkout, the job's folder, the Python that your virtual environments build on, and tool settings such as `~/.npmrc`, with any registry token in it |
+| can't read | `.env*` files in the main checkout, and your other folders |
+| can't change | the main checkout, and git's settings and hooks |
+
+- **Not covered:** the network, your checks, and other ignored files in the main checkout. Name files such as
+  `api/local.settings.json` in `deny`. Copilot's own file edits follow the same rules, but the OS doesn't enforce them.
+- `read`, `write` and `deny` add paths: absolute, from `~`, or from the main checkout.
+- Nothing falls back to running without it. When the machine can't run a sandbox, every command of the builder fails.
+- Each job's builder has its own Copilot home folder beside its checkout. Your Copilot settings, skills and plugins
+  don't reach it.
+- `factory doctor --sandbox` lets a real agent try all of this in a temporary checkout, and looks at what happened on disk.
+  Run it again after you update Copilot.
+
 ## Limits
 
 ```json
@@ -217,5 +244,5 @@ urllib.request.urlopen(request, timeout=30)
 
 Restart the factory after you change its settings: `factory stop`, then `factory serve`.
 
-An older version refuses settings it doesn't know. Before you go back to one, remove those that came later: `limits` and
-`notify` came with 0.2.4, and `stall_minutes` with 0.2.3.
+An older version refuses settings it doesn't know. Before you go back to one, remove those that came later: `sandbox`
+came with 0.2.5, `limits` and `notify` with 0.2.4, and `stall_minutes` with 0.2.3.

@@ -42,6 +42,7 @@ DEFAULTS = {
     "surface_reviewers": {"ui": ["ux", "ui"], "security": ["security"]},
     "agent_timeout_minutes": {"default": 30, "builder": 120},
     "agent_max_credits": {"default": 500, "builder": 3000},
+    "sandbox": {"builder": False, "read": [], "write": [], "deny": []},
     "limits": {"job_credits": 0, "day_credits": 0},
     "notify": {"command": [], "on": ["question", "decision", "stopped", "quiet", "limit", "deploy", "deploy-failed"]},
     "blocked_commands": ["git push", "gh", "az", "azd", "aws", "gcloud", "kubectl", "terraform", "docker"],
@@ -58,7 +59,7 @@ DEFAULTS = {
                "links": [], "unset_env": [], "timeout_minutes": 60},
 }
 # Sections whose keys are fixed, so an unknown one is a typo worth stopping for.
-FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify")
+FIXED = ("labels", "ci", "merge", "human_required", "deploy", "hve", "limits", "notify", "sandbox")
 EVENTS = (*DEFAULTS["notify"]["on"], "finished")
 
 STEP = {"cwd": ".", "python": ".venv", "timeout_minutes": 60}
@@ -226,6 +227,9 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
     for key, value in config["limits"].items():
         need(type(value) is int and (value == 0 or value >= LEAST_CREDITS),
              f"limits.{key} must be a whole number, {LEAST_CREDITS} or more, or 0 for no limit.")
+    need(type(config["sandbox"]["builder"]) is bool, "sandbox.builder must be true or false.")
+    for key in ("read", "write", "deny"):
+        _strings(config["sandbox"][key], f"sandbox.{key}")
     notify = config["notify"]
     notify["command"] = argv(notify["command"], "notify.command") if notify["command"] else []
     _strings(notify["on"], "notify.on")

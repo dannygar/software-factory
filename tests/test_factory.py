@@ -18,13 +18,14 @@ from pathlib import Path
 
 import pytest
 
-from software_factory import cli, client, hve, specs
+from software_factory import cli, client, hve, sandbox, specs
 from software_factory import deploy as deploying
 from software_factory.core import FactoryError, InstanceLock, Models, Stopped, Store, human_reasons
 from software_factory.demo import DEMO, PRD, TASKS, DemoWorld, demo_skills
 from software_factory.deploy import Deployer
 from software_factory.engine import Engine, quote_issue, read_left_out
 from software_factory.project import Project, complete, deploy_choice, load_briefs
+from software_factory.sandbox import Sandbox
 from software_factory.server import Server
 from software_factory.setup import detect, init
 from software_factory.tools import Agents, Checks, Git, Notifier, Processes, Result, extract_report
@@ -664,7 +665,7 @@ class TestTelling:
         job_id, _ = waiting("builder")
         assert engine.snapshot()["jobs"][0]["quiet"] == {}
         monkeypatch.setitem(engine.config, "stall_minutes", 0)
-        monkeypatch.setattr(world, "last_sign", lambda session, log: time.time() - 60)
+        monkeypatch.setattr(world, "last_sign", lambda *_: time.time() - 60)
         assert list(engine.snapshot()["jobs"][0]["quiet"]) == ["builder"]
         engine.stop(job_id)
         assert settle(engine, job_id)["error"] == "Stopped by you."
@@ -1809,6 +1810,64 @@ class TestModels:
             Models(CONFIG, path)
 
 
+class TestSandbox:
+    def ran(self, tmp_path, monkeypatch, role, **settings):
+        """The arguments and variables that Copilot gets, and the policy that was written for it."""
+        calls = []
+
+        class Copilot(Processes):
+            def run(self, args, cwd, **options):
+                if args[0] == "git":
+                    return super().run(args, cwd, **options)
+                calls.append((args, options["env"]))
+                return Result(0, "<<<REPORT\nx\nREPORT>>>\n")
+        main, worktree = tmp_path / "main", tmp_path / "wt" / "101-x"
+        (main / "api" / ".venv").mkdir(parents=True)
+        (main / "api" / ".venv" / "pyvenv.cfg").write_text(f"home = {tmp_path / 'python'}\nversion = 3.13\n")
+        (main / "api" / ".env.local").write_text("KEY=1")
+        worktree.mkdir(parents=True)
+        git("init", cwd=main)
+        git("config", "user.name", "Sam", cwd=main)
+        monkeypatch.setattr("software_factory.tools.copilot_command", lambda: ["copilot"])
+        config = complete({"checks": [{"name": "api", "paths": ["*"], "python": "api/.venv", "run": "{python} -m x"}],
+                           "sandbox": settings})
+        walls = Sandbox(config, main, main) if config["sandbox"]["builder"] else None
+        Agents(Copilot(), config, walls).run(
+            job_id="j", role=role, model="m", prompt_file=tmp_path / "p.md", extra_dir=tmp_path / "job", cwd=worktree,
+            log=tmp_path / "x.log", writes=True)
+        written = worktree.parent / "_copilot" / "101-x" / "settings.json"
+        policy = json.loads(written.read_text())["sandbox"] if written.is_file() else None
+        return calls[0][0], calls[0][1], policy, main
+
+    def test_the_builder_gets_a_policy_that_it_cannot_leave(self, tmp_path, monkeypatch):
+        args, env, policy, main = self.ran(tmp_path, monkeypatch, "builder", builder=True, read=["../shared"],
+                                           write=["cache"], deny=["api/local.json"])
+        files = policy["userPolicy"]["filesystem"]
+        assert "--sandbox" in args and policy["enabled"] and policy["allowBypass"] is False
+        assert env["COPILOT_HOME"] == str(tmp_path / "wt" / "_copilot" / "101-x") and env["GIT_AUTHOR_NAME"] == "Sam"
+        assert files["readonlyPaths"] == [str(tmp_path / "job"), str(main), str(tmp_path / "python"),
+                                          str((tmp_path / "shared").resolve())]
+        assert files["readwritePaths"] == [str((main / "cache").resolve())]
+        assert files["deniedPaths"] == [str(main / "api" / ".env.local"), str((main / "api" / "local.json").resolve())]
+
+    @pytest.mark.parametrize("role, settings", [("builder", {}), ("spec", {"builder": True})])
+    def test_without_the_setting_and_for_other_roles_nothing_changes(self, tmp_path, monkeypatch, role, settings):
+        args, env, policy, _ = self.ran(tmp_path, monkeypatch, role, **settings)
+        assert "--sandbox" not in args and policy is None and env.get("COPILOT_HOME") == os.environ.get("COPILOT_HOME")
+
+    @pytest.mark.parametrize("trouble", ["", "A command wrote a file there."])
+    def test_the_doctor_tells_and_remembers_whether_it_holds(self, tmp_path, monkeypatch, capsys, trouble):
+        project = Project(tmp_path, tmp_path, complete({"name": "x", "repo": "me/x", "sandbox": {"builder": True}}))
+        monkeypatch.setattr(cli, "project", lambda: project)
+        monkeypatch.setattr(cli, "_copilot_version", lambda: "Copilot 9")
+        monkeypatch.setattr(sandbox, "probe", lambda *_: [("A commit works", ""), ("Main can't be changed", trouble)])
+        assert cli.doctor_sandbox() == (1 if trouble else 0)
+        said = capsys.readouterr().out
+        assert "ok    A commit works" in said
+        assert ("FAIL  Main can't be changed: A command wrote" in said) == bool(trouble)
+        assert sandbox.remembered(project.state).get("copilot") == (None if trouble else "Copilot 9")
+
+
 class TestGit:
     @pytest.fixture
     def repo(self, tmp_path):
@@ -1874,6 +1933,30 @@ class TestGit:
         git("reset", "--hard", head, cwd=tree)
         git("apply", str(patch), cwd=tree)
         assert (tree / "c.txt").is_file() and b"not committed \xe9" in (tree / "d.txt").read_bytes()
+
+    def test_our_git_refuses_a_checkout_that_a_builder_pointed_elsewhere(self, repo):
+        git, _, trusted, job = repo
+        trusted.add_worktree(job)
+        worktree = Path(job["worktree"])
+        data = Path(git("rev-parse", "--path-format=absolute", "--git-dir", cwd=worktree))
+        for path, text in ((data / "commondir", "../../../elsewhere\n"), (worktree / ".git", "gitdir: elsewhere\n")):
+            before = path.read_text()
+            with open(path, "r+") as handle:  # Windows hides .git, and refuses to make a hidden file anew
+                handle.truncate()
+                handle.write(text)
+            with pytest.raises(FactoryError, match="isn't a checkout"):
+                trusted.head(worktree)
+            with open(path, "r+") as handle:
+                handle.truncate()
+                handle.write(before)
+        assert trusted.head(worktree)
+        git("config", "extensions.worktreeConfig", "true", cwd=trusted.repo)
+        again = Git(Processes(), "main", trusted.repo)
+        (data / "config.worktree").write_text("[core]\n\tsparseCheckout = true\n")
+        assert again.head(worktree)
+        (data / "config.worktree").write_text("[core]\n\tfsmonitor = ./evil\n")
+        with pytest.raises(FactoryError, match="core.fsmonitor"):
+            again.head(worktree)
 
     def test_a_guarded_file_cannot_hide_behind_a_rename(self, repo):
         git, _, tool, job = repo
