@@ -18,15 +18,15 @@ FINISHED = ("done", "rejected")
 
 TRANSITIONS = {
     "intake": {"spec", "build", "needs-info", "planned", "rejected"},
-    "needs-info": {"intake", "deploy", "rejected"},
+    "needs-info": {"intake", "spec", "deploy", "rejected"},
     "planned": {"intake", "spec", "build", "done", "deploy", "rejected"},
-    "spec": {"build", "needs-info", "planned", "deploy", "rejected"},
+    "spec": {"intake", "build", "needs-info", "planned", "deploy", "rejected"},
     # From build on, a person can merge the PR on GitHub at any moment.
-    "build": {"gate", "needs-human", "deploy", "rejected"},
-    "gate": {"review", "build", "spec", "needs-human", "deploy", "rejected"},
-    "review": {"approve", "build", "needs-human", "deploy", "rejected"},
+    "build": {"gate", "spec", "needs-info", "needs-human", "deploy", "rejected"},
+    "gate": {"review", "build", "spec", "needs-info", "needs-human", "deploy", "rejected"},
+    "review": {"approve", "build", "spec", "needs-info", "needs-human", "deploy", "rejected"},
     "approve": {"merging", "build", "needs-human", "deploy", "rejected"},
-    "merging": {"deploy", "build", "needs-human", "rejected"},
+    "merging": {"deploy", "build", "spec", "needs-human", "rejected"},
     "needs-human": {"build", "merging", "deploy", "rejected"},
     "deploy": {"deploying", "done"},
     "deploying": {"deploy", "deploy-failed", "done"},
@@ -59,6 +59,8 @@ PROFILES = ("express", "standard", "thorough", "critical")  # how deep a job is 
 # profile: how deep it's worked on, or none when the project doesn't use profiles, profile_why the reason, and
 # asked_profile what a person wants at least. plan: names the plan that waits for a person, and plan_approved the one
 # that got a yes. replan: why the plan is written again. idle_round: a round in which the builder may commit nothing.
+# failures: why each round failed, and where the job went. failing: names how the checks failed last. replans: how
+# often a failure led to a new plan since a person last asked for a round. tries: how often it tried again by itself.
 ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
          "follow_ups": [], "landed": False, "notices": {}, "left_out": "", "left_issue": None,
          "suggestions": [], "evidence": False, "hve": [], "resume": None, "more_credits": 0,
@@ -66,7 +68,7 @@ ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [
          "talk": {"requests": 0, "rounds": 0, "reviewed": None, "asked": [], "answers": {}, "old": []},
          "open_comments": 0, "blocked_by": [], "anyway": False, "profile": None, "profile_why": "",
          "asked_profile": None, "plan": None, "plan_approved": None, "replan": None, "idle_round": 0,
-         "more_minutes": 0, "worked": 0}
+         "more_minutes": 0, "worked": 0, "failures": [], "failing": "", "replans": 0, "tries": None}
 
 # Whoever changes these changes what the factory or its agents may do, so a person always merges them.
 # Lowercase, and compared that way: on Windows, agents.md is read as AGENTS.md.
@@ -90,6 +92,10 @@ class LimitReached(FactoryError):
     def __init__(self, message: str, session: str | None = None, need: int = 0, time: bool = False):
         super().__init__(message)
         self.session, self.need, self.time = session, need or LEAST_CREDITS, time
+
+
+class Passing(FactoryError):
+    """A connection or a service failed. The same step may well work a little later."""
 
 
 class Stopped(FactoryError):
@@ -187,12 +193,14 @@ class Models:
         self.path = Path(path)
         self._lock = threading.Lock()
         deep = config["execution"]["profile"] != "off"
+        # A failure can need facts, also where no job starts with research.
         planners = config["hve"]["rpi"] or deep
+        recovers = config["recovery"]["on"]
         # These run before intake has rated the risk, so they can't have a model for each.
         unrated = ["intake", "breakdown"]
-        roles = [*unrated, *(["challenger"] if deep else []), *(["researcher"] if planners else []), "spec",
-                 *(["critic"] if planners else []), *(["tester"] if config["acceptance_tests"]["run"] else []),
-                 "builder",
+        roles = [*unrated, *(["challenger"] if deep else []), *(["researcher"] if planners or recovers else []),
+                 "spec", *(["critic"] if planners else []), *(["tester"] if config["acceptance_tests"]["run"] else []),
+                 "builder", *(["diagnoser"] if recovers else []),
                  *(f"reviewer-{name}" for name in route(config, list(config["surface_reviewers"]),
                                                         next(iter(config["second_opinion"]["risks"]), ""))),
                  *(["refiner"] if deep else []), "approver"]

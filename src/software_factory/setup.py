@@ -15,6 +15,8 @@ SENSITIVE = ["*auth*", "*secret*", "*credential*", "*payment*", "*billing*", "*m
              "*.tf", "*.bicep"]
 # Small jobs took 27 to 220 credits, so these stop only what has gone wrong.
 NEW_LIMITS = {"job_credits": 2000, "day_credits": 6000, "job_minutes": 480}
+NEW_RECOVERY = {"on": True, "max_replans": 2}
+NEW_RETRIES = {"times": 2, "wait_seconds": [60, 300]}
 NEW_EVIDENCE = {"require": ["built", "reviewed"], "critical": ["built", "tested", "reviewed"]}
 NEW_EXECUTION = {"profile": "auto", "research": "adaptive", "critique": "adaptive", "refine": "adaptive"}
 SKIP = {"node_modules", "vendor", "dist", "build", "target", "bin", "obj", "factory"}
@@ -102,6 +104,7 @@ def init(root: Path) -> list[str]:
               "human_required": {"paths": SENSITIVE}, "limits": NEW_LIMITS, "sandbox": {"builder": True},
               "second_opinion": {"risks": ["medium", "high"]}, "decisions": {"write": True},
               "execution": NEW_EXECUTION, "evidence": NEW_EVIDENCE,
+              "recovery": NEW_RECOVERY, "retries": NEW_RETRIES,
               **({"acceptance_tests": tests} if tests else {}),
               "deploy": {"environments": [], "targets": []}}
     files = {

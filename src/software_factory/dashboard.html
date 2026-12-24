@@ -364,7 +364,7 @@ const finished = job => ['done','rejected'].includes(job.stage);
 const creditsText = job => `${credits(job).toFixed(0)}${job.agents.some(run => run.cost_unknown) ? ' or more' : ''} credits`;
 const needsYou = job => !finished(job) && (job.error || ['needs-info','needs-human','planned','deploy','deploy-failed'].includes(job.stage));
 const idle = job => job.stage in AT && !['needs-info','planned'].includes(job.stage) && !job.live && !job.error && !job.held;
-const HELD = {day:'waiting for tomorrow’s credits', reserved:'waiting for credits that running agents may still use'};
+const HELD = {day:'waiting for tomorrow’s credits', reserved:'waiting for credits that running agents may still use', later:'waiting to try again'};
 
 function lastStation(job) {
   // Intake and Spec can both ask, so a question belongs to the stop before it.
@@ -397,7 +397,7 @@ function track(job) {
     } else if (index === at) {
       if (job.stage === 'rejected' || job.error) [kind, mark, note] = ['bad', '!', job.error ? 'Stopped' : 'Dropped'];
       else if (job.live) [kind, note] = ['now', Object.keys(job.activity).map(role => role.replace('reviewer-', '') + (job.quiet[role] ? ' (quiet)' : '')).join(', ')];
-      else [kind, note] = ['hold', ['needs-human','needs-info','planned'].includes(job.stage) ? 'Waiting' : job.held ? 'No credits' : job.waits ? `After #${job.waits.issue}` : job.wanted ? 'Next' : 'Paused'];
+      else [kind, note] = ['hold', ['needs-human','needs-info','planned'].includes(job.stage) ? 'Waiting' : job.held === 'later' ? 'Tries again' : job.held ? 'No credits' : job.waits ? `After #${job.waits.issue}` : job.wanted ? 'Next' : 'Paused'];
     }
     if (index === 2 && job.round > 1 && !note) note = `Round ${job.round}`;
     return h('div', {class:'stop ' + kind}, h('i', {}, mark), note && h('em', {}, note));
@@ -450,7 +450,11 @@ const DETOURS = {
   'decision-build':['M672 49C672 10 650 0 610 0H420C360 0 346 10 346 39','your follow-up',560,0],
   'you-intake':['M680 182C672 192 660 192 640 192H230C170 192 165 170 165 127','answered',420,192,'dashed'],
   'intake-build':['M176 87C200 20 300 14 336 39','small work',250,22],
-  'tests-spec':['M470 51C450 150 280 152 256 85','went deeper',362,132],
+  'tests-spec':['M470 51C450 150 280 152 256 85','needs a new plan',362,132],
+  'build-spec':['M340 79C330 118 270 118 258 85','needs a new plan',300,122],
+  'review-spec':['M565 83C550 160 280 160 254 85','needs a new plan',410,152],
+  'merge-spec':['M780 117C770 226 300 226 253 85','needs a new plan',520,214],
+  'spec-intake':['M240 79C232 112 206 116 186 116','rate again',222,122],
   'you-spec':['M684 182C678 236 640 236 600 236H330C262 236 253 160 253 85','your feedback',470,236,'dashed'],
   'you-build':['M692 182C688 212 670 212 640 212H400C326 212 330 150 330 85','your feedback',500,212,'dashed'],
   'you-deploy':['M712 172C800 196 882 190 882 123','merged on GitHub',806,186,'dashed'],
@@ -499,7 +503,7 @@ function roundText(job, steps, next) {
   return `${stageText(job).replace(/\.$/, '')}.`;
 }
 // What ran at a stop of a round. Agents and files carry the round they belong to; Intake and Spec are part of the first.
-const RUNS_AT = {intake:/^intake$/, spec:/^(challenger|researcher|spec|critic)$/, build:/^(tester|builder)$/, review:/^(reviewer-|refiner$|copilot-review)/, decision:/^approver$/};
+const RUNS_AT = {intake:/^intake$/, spec:/^(challenger|researcher|spec|critic)$/, build:/^(tester|builder)$/, tests:/^diagnoser$/, review:/^(reviewer-|refiner$|copilot-review)/, decision:/^approver$/};
 function filesAt(job, node, number, steps) {
   const names = job.files.map(file => file.name), round = `round-${number}/`;
   const has = pattern => names.filter(name => pattern.test(name));
@@ -516,7 +520,7 @@ function filesAt(job, node, number, steps) {
     intake:() => [...only('intake.md'), ...only(...told), ...agent('intake')],
     spec:() => [...only('spec.md', 'challenge.md', 'research.md', 'critique.md'), ...has(/^earlier\//), ...only(...told), ...agent('challenger|researcher|spec|critic')],
     build:() => [...only(round + 'build.md'), ...only(...told), ...only(round + 'tests.md', round + 'tests-before.md', round + 'tests-before.log'), ...agent('tester|builder'), ...only('logs/setup.log')],
-    tests:() => only(round + 'checks.md', round + 'checks.log'),
+    tests:() => [...only(round + 'checks.md', round + 'checks.log', round + 'diagnosis.md'), ...agent('diagnoser')],
     review:() => [...has(new RegExp(`^${round}review-.*\\.md$`)), ...only(round + 'refine.md'), ...only(...told), ...agent('reviewer-[a-z0-9-]+?|refiner')],
     decision:() => [...(said.length || !judged ? said : only('decision.md')), ...only(...told), ...agent('approver')],
     merge:() => only(round + 'merge-checks.md', round + 'merge-checks.log', round + 'ci.log'),
@@ -577,6 +581,7 @@ function drawRound(job, steps, next, number) {
     state[node] = wrong ? 'bad' : 'done';
     if (to && to !== node) taken.set(`${node}-${to}`, wrong ? 'back' : '');
     if (after.note === FOLLOW_UP) relabel[`${node}-${to}`] = 'your follow-up';
+    if (after.stage === 'spec' && after.note?.startsWith('It went deeper')) relabel[`${node}-${to}`] = 'went deeper';
     if (after.stage === 'planned') relabel[`${node}-${to}`] = 'a plan to approve';
     if (step.stage === 'planned' && after.stage === 'build') relabel[`${node}-${to}`] = 'plan approved';
   });
@@ -784,10 +789,10 @@ function actions(job) {
     h('div', {class:'row'}, button('Send back to the builder', () => send('feedback', {...id, text:text.value}, 'Sent back.')), drop));
   if (job.stage === 'deploying') return h('div', {class:'panel'}, h('h3', {}, 'Deploying'), h('p', {}, 'This can’t be stopped halfway. Follow it in the deploy log below.'));
   const select = h('select', {onchange:event => act('set-deploy', {...id, choice:event.target.value}, 'Saved.')}, deployOptions(job.deploy.choice));
-  return h('div', {class:'panel'}, quietText(job), job.held && h('p', {}, `It’s ${HELD[job.held]}, and goes on by itself.${job.held === 'day' ? ' You can allow more for today at the top of the board.' : ''}`), job.waits && h('p', {}, job.waits.blocks ? 'GitHub says that ' : 'It builds on ', link(job.waits.url, `#${job.waits.issue} ${job.waits.title}`), job.waits.blocks ? `${job.blocked_by.length > 1 ? ` and ${job.blocked_by.length - 1} more` : ''} comes first. It starts when that is closed.` : ', and starts when that has merged.'),
+  return h('div', {class:'panel'}, quietText(job), job.held === 'later' ? h('p', {}, `A connection failed, so it tries again by itself at ${new Date(job.hold.until).toLocaleTimeString([], {timeStyle:'short'})}. It said: ${job.hold.why}`) : job.held && h('p', {}, `It’s ${HELD[job.held]}, and goes on by itself.${job.held === 'day' ? ' You can allow more for today at the top of the board.' : ''}`), job.waits && h('p', {}, job.waits.blocks ? 'GitHub says that ' : 'It builds on ', link(job.waits.url, `#${job.waits.issue} ${job.waits.title}`), job.waits.blocks ? `${job.blocked_by.length > 1 ? ` and ${job.blocked_by.length - 1} more` : ''} comes first. It starts when that is closed.` : ', and starts when that has merged.'),
     data.environments.length ? h('label', {}, 'After the merge', select) : null,
     job.deeper.length ? h('label', {}, 'How thoroughly', h('select', {onchange:event => event.target.value && act('set-profile', {...id, profile:event.target.value}, 'It goes deeper at the next plan, or once this build is done.')}, h('option', {value:''}, depthText(job)), job.deeper.map(name => h('option', {value:name}, DEPTHS[name])))) : null,
-    h('div', {class:'row'}, job.waits ? [job.waits.blocks && button('Build it anyway', () => act('build-anyway', id, 'Building it.')), drop].filter(Boolean) : job.held ? [button('Stop this job', () => act('stop', id, 'Stopped.'), 'danger'), drop] : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
+    h('div', {class:'row'}, job.waits ? [job.waits.blocks && button('Build it anyway', () => act('build-anyway', id, 'Building it.')), drop].filter(Boolean) : job.held ? [job.held === 'later' && button('Try now', () => act('retry', id, 'Trying again.')), button('Stop this job', () => act('stop', id, 'Stopped.'), 'danger'), drop].filter(Boolean) : job.live ? button('Stop this job', () => act('stop', id, 'Stopping.'), 'danger') : [button('Resume', () => act('retry', id, 'Resuming.'), 'primary'), drop]));
 }
 
 const PROOF = {built:'built', tested:'tested', reviewed:'accepted by the code reviewer'};
@@ -811,7 +816,7 @@ function proofTable(job) {
       h('td', {}, item.has.length ? `${capital(inWords(item.has.map(kind => PROOF[kind])))}. ` : 'Nothing yet. ', item.lacks.length && !job.live ? h('span', {class:'fail'}, `Still needed: ${inWords(item.lacks.map(kind => PROOF[kind]))}. `) : '', item.exception ? `You let it go: ${item.exception.reason}` : '')))))));
 }
 
-const JUDGES = /^(challenger|critic|refiner|approver|reviewer-.*)$/;
+const JUDGES = /^(challenger|critic|diagnoser|refiner|approver|reviewer-.*)$/;
 const listed = roles => new Intl.ListFormat('en').format(roles.map(stageName));
 // Who hears it when a stopped job is told something.
 function tellHint(job) {
@@ -923,10 +928,10 @@ function sections(text) {
   }
   return found.map(({title, lines}) => ({title, text:lines.join('\n').trim()}));
 }
-const VERDICTS = {PASS:['Passed','good'], FAIL:['Failed','bad'], CHANGES:['Wants changes','bad'], REVISE:['Wants changes','bad'], BLOCKED:['Blocked','bad'], ASK:['Asked a question',''], READY:['Ready','good'], ACCEPT:['Accepted','good'], 'NEEDS-INFO':['Asked a question',''], REJECT:['Turned down','bad'], APPROVE:['Approved','good'], ESCALATE:['Left to you',''], TAKEN:['Taken','good'], NONE:['None','']};
+const VERDICTS = {PASS:['Passed','good'], FAIL:['Failed','bad'], CHANGES:['Wants changes','bad'], REVISE:['Wants changes','bad'], BLOCKED:['Blocked','bad'], REPLAN:['Needs another plan','bad'], ASK:['Asked a question',''], READY:['Ready','good'], ACCEPT:['Accepted','good'], 'NEEDS-INFO':['Asked a question',''], REJECT:['Turned down','bad'], APPROVE:['Approved','good'], ESCALATE:['Left to you',''], TAKEN:['Taken','good'], NONE:['None','']};
 // What a reader is after. The other parts of a report start folded.
-const OPEN_PARTS = ['Blocking','Blocked','Findings','Question','Questions','Reason','Left out','Open points'];
-const REPORT_TITLES = {'issue.md':'The request', 'intake.md':'Intake', 'challenge.md':'Doubts', 'research.md':'Research', 'refine.md':'What could go', 'breakdown.md':'Proposed parts', 'spec.md':'Plan', 'critique.md':'Critique', 'tests.md':'Acceptance tests', 'tests-before.md':'Those tests without the change', 'build.md':'Build', 'checks.md':'Checks', 'decision.md':'Decision', 'merge-checks.md':'Checks before the merge', 'pictures.md':'Pictures', 'comments.md':'Comments on the pull request'};
+const OPEN_PARTS = ['Blocking','Blocked','Findings','Question','Questions','Reason','Left out','Open points','Replan'];
+const REPORT_TITLES = {'issue.md':'The request', 'intake.md':'Intake', 'challenge.md':'Doubts', 'research.md':'Research', 'refine.md':'What could go', 'breakdown.md':'Proposed parts', 'spec.md':'Plan', 'critique.md':'Critique', 'tests.md':'Acceptance tests', 'tests-before.md':'Those tests without the change', 'build.md':'Build', 'checks.md':'Checks', 'diagnosis.md':'Diagnosis', 'decision.md':'Decision', 'merge-checks.md':'Checks before the merge', 'pictures.md':'Pictures', 'comments.md':'Comments on the pull request'};
 function reportTitle(name) {
   const short = name.replace(/^round-\d+\//, ''), reviewer = short.match(/^review-(.+)\.md$/)?.[1];
   return reviewer ? stageName(`reviewer-${reviewer}`) : REPORT_TITLES[short] || fileName(short).replace('feedback-', 'Your feedback ');
@@ -973,6 +978,13 @@ function phaseGroup(job, phase, group, current) {
   }
   return kids;
 }
+const CAUSES = {defect:'A mistake in the code', conflict:'A conflict with newer code', 'missing-facts':'The plan lacked facts', 'wrong-design':'The plan can’t work', 'unclear-requirement':'The request is unclear', 'weak-tests':'The tests ask for the wrong thing', repeated:'The same failure again'};
+const WAYS = {builder:'The builder', tester:'The tester', spec:'A new plan', research:'More research', question:'A question on the issue', person:'You'};
+function failureTable(job) {
+  if (!job.failures.length) return null;
+  return h('section', {}, h('h3', {}, 'Why rounds failed'), h('div', {class:'wide', tabindex:'0', role:'region', 'aria-label':'Why rounds failed'}, h('table', {class:'proof'}, h('thead', {}, h('tr', {}, ['Round','Cause','Found by','Went to'].map(text => h('th', {scope:'col'}, text)))),
+    h('tbody', {}, job.failures.map(found => h('tr', {}, h('td', {}, String(found.round)), h('td', {}, h('b', {}, CAUSES[found.cause] || found.cause), h('div', {}, markdown(found.why))), h('td', {}, {script:'A rule', builder:'The builder', diagnoser:'The diagnoser'}[found.by]), h('td', {}, WAYS[found.to])))))));
+}
 const PHASE_STATES = {waiting:'Not started', active:'In progress', 'needs-you':'Needs you', 'sent-back':'Sent back', done:'Done', skipped:'Skipped', dropped:'Dropped'};
 const phaseState = (job, phase) => (phase.state === 'waiting' && phase.groups.some(group => group.reports.length) ? 'Waiting' : PHASE_STATES[phase.state]) + (phase.rounds > 1 ? `, ${phase.rounds} rounds` : '');
 const firstPhase = job => (['needs-you','active','dropped'].map(state => job.phases.find(phase => phase.state === state)).find(Boolean)
@@ -994,7 +1006,7 @@ function phaseView(job) {
     h('b', {}, phase.title), h('span', {}, phaseState(job, phase)))));
   const running = chosen.state === 'active' ? Object.entries(job.activity).map(([role, since]) => h('p', {}, `Running now: ${stageName(role)}, since ${new Date(since).toLocaleTimeString([], {timeStyle:'short'})}.`)) : [];
   const groups = chosen.groups.filter(group => group.reports.length || group.files.length || group.runs.length);
-  const extra = chosen.key === 'follow-up' ? [followUps(job), nextSteps(job)].filter(Boolean) : chosen.key === 'review' ? [proofTable(job)].filter(Boolean) : [];
+  const extra = chosen.key === 'follow-up' ? [followUps(job), nextSteps(job)].filter(Boolean) : chosen.key === 'review' ? [proofTable(job)].filter(Boolean) : chosen.key === 'implementation' ? [failureTable(job)].filter(Boolean) : [];
   const [latest, ...earlier] = groups;
   const kids = !groups.length || chosen.state === 'skipped' && !groups.some(group => group.reports.length)
     ? extra.length || running.length || chosen.note ? [] : [h('p', {class:'meta'}, chosen.state === 'skipped' ? 'This job ended without it.' : 'Nothing here yet.')]
@@ -1007,7 +1019,7 @@ function drawSheet() {
   const job = data.jobs.find(found => found.id === openJob);
   if (!job) return;
   // Leave typed text alone: redraw only when something the sheet shows has changed.
-  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.at_limit, job.open_comments, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, job.profile, job.asked_profile, job.plan, job.proof, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
+  const key = JSON.stringify([job.id, job.stage, job.error, job.waiting, job.head, job.live, job.deploy, job.reviews, job.agents.map(run => [run.outcome, run.cost_unknown]), job.listeners, job.quiet, job.held, job.hold, job.failures, job.at_limit, job.open_comments, job.history.length, job.wanted, job.waits, job.follow_ups, job.notices, job.left_issue, job.suggestions, job.hve, job.profile, job.asked_profile, job.plan, job.proof, nextJobs(job).map(other => [other.id, stageText(other)]), Object.keys(job.activity), job.phases]);
   if (key === sheetKey) {
     if (job.live) for (const reader of $('sheet').querySelectorAll('.files')) reader.follow(job.files);
     return;
@@ -1074,7 +1086,7 @@ $('open-compose').addEventListener('click', () => { if (!data) return;
 $('compose-close').addEventListener('click', () => $('compose').close());
 $('toggle').addEventListener('click', async () => { $('toggle').disabled = true; await act(data.running ? 'pause' : 'start'); $('toggle').disabled = false; });
 
-const STAGES = {intake:'Intake', breakdown:'Breakdown', challenger:'Doubts about the request', refiner:'What could go', researcher:'Research', spec:'Spec', critic:'Plan critique', tester:'Acceptance tests', builder:'Build', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', 'reviewer-rubber-duck':'Second opinion', approver:'Decision', tests:'Tests', setup:'Setup', merge:'Merge', 'copilot-review':'GitHub Copilot’s review', pictures:'Pictures'};
+const STAGES = {intake:'Intake', breakdown:'Breakdown', challenger:'Doubts about the request', refiner:'What could go', researcher:'Research', spec:'Spec', critic:'Plan critique', tester:'Acceptance tests', builder:'Build', diagnoser:'Diagnosis', 'reviewer-code':'Code review', 'reviewer-ux':'UX review', 'reviewer-ui':'UI review', 'reviewer-security':'Security review', 'reviewer-rubber-duck':'Second opinion', approver:'Decision', tests:'Tests', setup:'Setup', merge:'Merge', 'copilot-review':'GitHub Copilot’s review', pictures:'Pictures'};
 const stageName = key => { const [role, risk] = key.split('.'); return (STAGES[role] || role) + (risk ? `, ${risk} risk` : ''); };
 const selects = () => [...$('models-list').querySelectorAll('select')];
 async function openModels() {
