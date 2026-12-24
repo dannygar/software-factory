@@ -10,6 +10,7 @@ import subprocess
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .core import LEAST_CREDITS, RISKS, FactoryError
 
@@ -259,7 +260,8 @@ def complete(given: dict, *, repo: str = "", folder: str = "") -> dict:
         preview[key] = argv(preview[key], f"preview.{key}") if preview[key] else []
         _known(preview[key], names, f"preview.{key}")
     _known([preview["url"]], {"port"}, "preview.url")
-    need(re.match(r"http://(127\.0\.0\.1|localhost)[:/]", preview["url"] + "/"),
+    at = urlsplit(preview["url"].replace("{port}", "1"))
+    need(at.scheme == "http" and at.hostname in ("127.0.0.1", "localhost") and "@" not in at.netloc,
          "preview.url must be on this computer, as in http://127.0.0.1:{port}.")
     _strings(preview["pages"], "preview.pages")
     need(type(preview["wait_seconds"]) is int and preview["wait_seconds"] > 0,

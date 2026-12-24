@@ -28,13 +28,13 @@ REPORT = re.compile(r"^<<<REPORT[ \t]*\r?\n(.*?)^REPORT>>>", re.S | re.M)
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 REVIEWER = "copilot-pull-request-reviewer"
 THREADS = """
-query($owner:String!,$name:String!,$number:Int!,$after:String){
+query($owner:String!,$name:String!,$number:Int!,$comments:String,$reviews:String,$reviewThreads:String){
   viewer{login}
   repository(owner:$owner,name:$name){pullRequest(number:$number){
-    comments(last:100){nodes{id body author{login __typename}}}
-    reviews(last:100){nodes{id body state author{login __typename}}}
-    reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{
-      id isResolved path line comments(first:100){nodes{body author{login __typename}}}}}}}}
+    comments(first:100,after:$comments){pageInfo{hasNextPage endCursor} nodes{id body author{login __typename}}}
+    reviews(first:100,after:$reviews){pageInfo{hasNextPage endCursor} nodes{id body state author{login __typename}}}
+    reviewThreads(first:100,after:$reviewThreads){pageInfo{hasNextPage endCursor} nodes{
+      id isResolved path line comments(last:100){nodes{body author{login __typename}}}}}}}}
 """
 
 
@@ -380,12 +380,19 @@ class Git:
     def dirty(self, worktree) -> str:
         return self("status", "--porcelain", cwd=worktree)
 
-    def restore(self, worktree, head: str) -> str:
-        """Put a checkout back to a commit. Returns what was changed or left there."""
+    def ignored(self, worktree) -> set[str]:
+        listed = self("ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", cwd=worktree)
+        return {name for name in listed.split("\0") if name}
+
+    def restore(self, worktree, head: str, ignored: set[str]) -> str:
+        """Put a checkout back to a commit, with the ignored files it had. Returns what was changed or left there."""
         left = self.dirty(worktree)
         self("reset", "--hard", "--quiet", head, cwd=worktree)
         self("clean", "-fd", "--quiet", cwd=worktree)
-        return left
+        new = sorted(self.ignored(worktree) - ignored)
+        if new:
+            self("clean", "-fdx", "--quiet", "--", *(f":(literal){name}" for name in new), cwd=worktree)
+        return "\n".join(filter(None, (left, *(f"!! {name}" for name in new))))
 
     def ahead(self, worktree) -> int:
         return int(self("rev-list", "--count", f"{self.upstream}..HEAD", cwd=worktree))
@@ -597,14 +604,16 @@ class GitHub:
         """
         owner, name = self.repo.split("/")
         self._writers = {}  # someone may have lost access since the last time
-        threads, after = [], None
-        while True:
-            data = self._graphql(THREADS, owner=owner, name=name, number=number, after=after)
-            pr, me = data["repository"]["pullRequest"], data["viewer"]["login"]
-            threads += pr["reviewThreads"]["nodes"]
-            if not pr["reviewThreads"]["pageInfo"]["hasNextPage"]:
-                break
-            after = pr["reviewThreads"]["pageInfo"]["endCursor"]
+        # Three lists, each with pages of its own. A list that is done keeps answering with an empty page.
+        lists: dict[str, list[dict]] = {"comments": [], "reviews": [], "reviewThreads": []}
+        after, more = dict.fromkeys(lists), True
+        while more:
+            data = self._graphql(THREADS, owner=owner, name=name, number=number, **after)
+            pr, me, more = data["repository"]["pullRequest"], data["viewer"]["login"], False
+            for key, nodes in lists.items():
+                nodes += pr[key]["nodes"]
+                after[key] = pr[key]["pageInfo"]["endCursor"] or after[key]
+                more = more or pr[key]["pageInfo"]["hasNextPage"]
 
         def ours(comment):
             # The marker alone proves nothing: anyone can write it.
@@ -615,7 +624,7 @@ class GitHub:
             return not ours(comment) and bool(comment["body"].strip()) and (
                 self._is_copilot(author) or self._can_write(author.get("login")))
         found = []
-        for thread in threads:
+        for thread in lists["reviewThreads"]:
             said = thread["comments"]["nodes"]
             heard = [index for index, comment in enumerate(said) if counts(comment)]
             if thread["isResolved"] or not heard:
@@ -628,7 +637,7 @@ class GitHub:
                 "text": "\n\n".join(said[index]["body"] for index in heard),
                 "answered": any(ours(comment) for comment in said[heard[-1] + 1:])})
         # An approval with a kind word isn't a request.
-        loose = [*pr["comments"]["nodes"], *(one for one in pr["reviews"]["nodes"] if one["state"] != "APPROVED")]
+        loose = [*lists["comments"], *(one for one in lists["reviews"] if one["state"] != "APPROVED")]
         answers = "\n".join(comment["body"] for comment in loose if ours(comment))
         # Copilot's own summary only repeats its threads.
         found += [{"id": comment["id"], "thread": False, "path": "", "line": None, "author": comment["author"]["login"],

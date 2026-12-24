@@ -896,6 +896,10 @@ class Engine:
             self.store.update(job["id"], lambda saved: saved["talk"].update(fields))
 
         with self._doing(job["id"], "Copilot review"):
+            # GitHub takes a moment to see a push. Asked before that, Copilot reviews the commit before.
+            while self.github.pr(job["pr"])["head"] != head:
+                if not later():
+                    return "" if self._queued(job["id"]) else "GitHub didn't show the new commit."
             if not self.github.copilot_reviewed(job["pr"], head):
                 self._spend(job, "copilot-review", rules["effort"], REVIEW_CREDITS[rules["effort"]])
                 trouble, again = self.github.ask_copilot(job["pr"], rules["effort"])
@@ -991,7 +995,7 @@ class Engine:
             shutil.rmtree(place, ignore_errors=True)
             left, trouble = "", ["This project has no preview set up."]
             if self.preview and self.config["preview"]["run"]:
-                head = self.git.head(job["worktree"])
+                head, ignored = self.git.head(job["worktree"]), self.git.ignored(job["worktree"])
                 try:
                     with self._doing(job["id"], "pictures"):
                         trouble = self.preview.take(job_id=job["id"], worktree=Path(job["worktree"]), folder=place,
@@ -1001,7 +1005,7 @@ class Engine:
                 except FactoryError as error:
                     trouble = [str(error)]
                 finally:
-                    left = self.git.restore(job["worktree"], head)
+                    left = self.git.restore(job["worktree"], head, ignored)
             count = len(list(place.glob("*.png")))
             summary = (f"The factory ran the branch and took {counted(count, 'picture')}." if count else
                        "The UI was reviewed without pictures.")

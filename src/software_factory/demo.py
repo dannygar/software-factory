@@ -276,7 +276,10 @@ class DemoWorld:
     def dirty(self, worktree):
         return ""
 
-    def restore(self, worktree, head):
+    def ignored(self, worktree):
+        return set()
+
+    def restore(self, worktree, head, ignored):
         return ""
 
     def ahead(self, worktree):
