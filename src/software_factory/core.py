@@ -42,7 +42,8 @@ PROFILES = ("express", "standard", "thorough", "critical")  # how deep a job is 
 
 # Fields that came later, so jobs saved before them still load.
 # kind: "change", or "breakdown" for a document that becomes other jobs. spec: the file it came from.
-# part: names the piece of that file. after: the job that has to merge first. parts: what a breakdown
+# part: names the piece of that file. needs: the jobs that have to merge first. touches: where in the repository it
+# will change something, or nothing when nobody said. parts: what a breakdown
 # proposes. steps: what the Spec stop has finished. follow_ups: what the operator added while it ran, and
 # which agent has taken each. landed: the factory merged it, not a person. notices: what the operator should
 # know about it, by topic. left_out: what intake cut from the issue, and left_issue the issue that keeps it.
@@ -64,7 +65,7 @@ PROFILES = ("express", "standard", "thorough", "critical")  # how deep a job is 
 # planned_on: the commit that the plan was written for.
 # failures: why each round failed, and where the job went. failing: names how the checks failed last. replans: how
 # often a failure led to a new plan since a person last asked for a round. tries: how often it tried again by itself.
-ADDED = {"kind": "change", "spec": None, "part": None, "after": None, "parts": [], "steps": {},
+ADDED = {"kind": "change", "spec": None, "part": None, "needs": [], "touches": [], "parts": [], "steps": {},
          "follow_ups": [], "landed": False, "notices": {}, "left_out": "", "left_issue": None,
          "suggestions": [], "evidence": False, "hve": [], "resume": None, "more_credits": 0,
          "at_limit": False, "hold": None, "notified": None,
@@ -143,6 +144,13 @@ def ran_on(run: dict, day: date) -> bool:
 def matches(path: str, patterns) -> bool:
     """fnmatch, where ``*`` also crosses folders. Case-sensitive on every OS."""
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
+
+
+def overlap(ours, theirs) -> list[str]:
+    """Which of our paths or patterns could mean the same files as theirs. Only the part before a ``*`` is certain."""
+    starts = [pattern.split("*")[0] for pattern in theirs]
+    return [pattern for pattern in ours if any(
+        start.startswith(fixed) or fixed.startswith(start) for fixed in [pattern.split("*")[0]] for start in starts)]
 
 
 def slugify(title: str) -> str:
@@ -302,7 +310,8 @@ class Store:
 
     def _read(self, job_id: str) -> dict:
         saved = json.loads((self.folder(job_id) / "job.json").read_text(encoding="utf-8"))
-        return {**copy.deepcopy(ADDED), **saved}
+        after = saved.pop("after", None)  # before 0.3.2, a job could wait for one other at most
+        return {**copy.deepcopy(ADDED), **({"needs": [after]} if after else {}), **saved}
 
     def _write(self, job: dict) -> None:
         job["updated"] = now()

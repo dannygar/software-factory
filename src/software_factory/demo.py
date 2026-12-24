@@ -108,7 +108,7 @@ TOUR = {
 
 def tour(world: DemoWorld) -> None:
     """Give the demo's jobs something for each step to deal with."""
-    world.answers = True
+    world.answers = world.side_by_side = True
     world.remarks = {301: [[{
         "id": "T1", "thread": True, "path": "web/src/orders.js", "line": 42, "copilot": True, "answered": False,
         "author": "copilot-pull-request-reviewer",
@@ -205,6 +205,7 @@ class DemoWorld:
         self.answers = False  # whether the builder answers comments by itself
         self.spent: dict[str, float] = {}
         self.sizes: dict[int, int] = {}  # how many lines a job changes
+        self.side_by_side = False  # whether a breakdown has parts that don't need each other
         self.causes: list[str] = []  # what the diagnoser finds next. Without any, a mistake in the code
         self.contents: dict[str, str] = {}  # what someone changed in an acceptance test, by its file
         self.passes = lambda name, without: not without  # whether an acceptance test passes, also without the change
@@ -517,6 +518,13 @@ class DemoWorld:
             return (f"{head}no\n\n## Summary\n- Worth building.\n- {title}.\n\n## Scope\nOnly what the issue asks "
                     "for." + ("\n\n## Acceptance criteria\n1. The change is visible where the issue asks."
                               if size == "small" else ""))
+        if role == "breakdown" and self.side_by_side:
+            return ("DECISION: ACCEPT\n\n## Summary\n- Two slices side by side, then a check of both.\n\n## Parts\n\n"
+                    "### 1. Buy a gift card\nCovers: FR-001\nNeeds: none\nTouches: api/cards/*\n\nA customer picks an "
+                    "amount and pays for it.\n\n### 2. Pay with a gift card\nCovers: FR-002, FR-003\nNeeds: none\n"
+                    "Touches: web/checkout/*\n\nCheckout takes the code and shows what is left.\n\n"
+                    "### 3. Check both together\nCovers: FR-001, FR-002\nNeeds: 1, 2\nTouches: tests/*\n\nA card that "
+                    "was bought pays for an order.")
         if role == "breakdown":
             return ("DECISION: ACCEPT\n\n## Summary\n- Two slices, each useful by itself.\n\n## Parts\n\n"
                     "### 1. Buy a gift card\nCovers: FR-001\n\nA customer picks an amount and pays for it.\n\n"
